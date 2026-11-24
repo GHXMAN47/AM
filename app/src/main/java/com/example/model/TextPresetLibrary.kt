@@ -161,7 +161,7 @@ object TextPresetLibrary {
                             TextAnimatorPropertyType.SCALE,
                             TextAnimatorPropertyType.OPACITY
                         ),
-                        tracking = AnimatedProperty(0.42f),
+                        tracking = AnimatedProperty(28f),
                         scaleX = AnimatedProperty(1.18f),
                         scaleY = AnimatedProperty(1.18f),
                         opacity = AnimatedProperty(0f)
@@ -255,7 +255,7 @@ object TextPresetLibrary {
                         posY = AnimatedProperty(-78f),
                         posZ = AnimatedProperty(-120f),
                         blur = AnimatedProperty(22f),
-                        tracking = AnimatedProperty(0.32f),
+                        tracking = AnimatedProperty(22f),
                         opacity = AnimatedProperty(0f)
                     )
                 )
@@ -427,7 +427,7 @@ object TextPresetLibrary {
                             TextAnimatorPropertyType.OPACITY
                         ),
                         blur = AnimatedProperty(20f),
-                        tracking = AnimatedProperty(0.24f),
+                        tracking = AnimatedProperty(16f),
                         opacity = AnimatedProperty(0.32f)
                     )
                 )
@@ -439,46 +439,52 @@ object TextPresetLibrary {
             id = "preset_3d_random_spike_tumble_in",
             name = "3D Random Spike Tumble In",
             category = TextPresetCategory.THREE_D_TEXT,
-            subtitle = "Randomized 3D Z-spike dive with X/Y/Z tumble rotation & snap settle",
-            tags = listOf("3d", "spike", "tumble", "random", "in", "camera"),
+            subtitle = "Randomized 3D 360° X-tumble, 800% Y-spike stretch, golden #FFCC00 flash & 200px vertical blur streak",
+            tags = listOf("3d", "spike", "tumble", "random", "in", "blur", "gold", "scale"),
             is3D = true,
-            previewDurationMs = 1900L
+            previewDurationMs = 2250L
         ) { s, idx ->
             TextPresetBuildResult(
                 enablePerChar3D = true,
                 anchorGrouping = AnchorPointGrouping.CHARACTER,
                 animators = listOf(
                     TextAnimator(
-                        name = "Animator $idx (3D Spike Tumble In)",
+                        name = "Animator $idx",
                         enable3D = true,
                         rangeSelector = RangeSelector(
                             start = AnimatedProperty(0f),
                             end = AnimatedProperty(100f),
-                            offset = easeProp(s, -100f, s + 1700L, 100f, EasingPreset.EXPO_OUT),
+                            offset = easeProp(s, -100f, s + 2000L, 100f, EasingPreset.LINEAR),
                             basedOn = RangeBasedOn.CHARACTERS_EXCLUDING_SPACES,
                             shape = RangeShape.RAMP_UP,
-                            easeHigh = AnimatedProperty(85f),
-                            easeLow = AnimatedProperty(15f),
+                            easeHigh = AnimatedProperty(0f),
+                            easeLow = AnimatedProperty(0f),
                             randomizeOrder = true,
                             randomSeed = AnimatedProperty(23f)
                         ),
                         enabledProperties = setOf(
-                            TextAnimatorPropertyType.POSITION,
                             TextAnimatorPropertyType.SCALE,
                             TextAnimatorPropertyType.ROTATION_X,
                             TextAnimatorPropertyType.ROTATION_Y,
                             TextAnimatorPropertyType.ROTATION_Z,
-                            TextAnimatorPropertyType.OPACITY
+                            TextAnimatorPropertyType.OPACITY,
+                            TextAnimatorPropertyType.FILL_COLOR,
+                            TextAnimatorPropertyType.TRACKING,
+                            TextAnimatorPropertyType.BLUR
                         ),
-                        posY = AnimatedProperty(-155f),
-                        posZ = AnimatedProperty(420f),
-                        scaleX = AnimatedProperty(0.28f),
-                        scaleY = AnimatedProperty(1.65f),
-                        scaleZ = AnimatedProperty(1.35f),
-                        rotX = AnimatedProperty(-165f),
-                        rotY = AnimatedProperty(130f),
-                        rotZ = AnimatedProperty(-55f),
-                        opacity = AnimatedProperty(0f)
+                        scaleLinked = false,
+                        scaleX = AnimatedProperty(1.0f),   // 100%
+                        scaleY = AnimatedProperty(8.0f),   // 800%
+                        scaleZ = AnimatedProperty(1.0f),   // 100%
+                        rotX = AnimatedProperty(360f),     // 1x+0°
+                        rotY = AnimatedProperty(0f),
+                        rotZ = AnimatedProperty(0f),
+                        opacity = AnimatedProperty(0f),    // 0.0%
+                        fillColor = AnimatedColorProperty(0xFFFFCC00), // Golden Yellow (#FFCC00)
+                        tracking = AnimatedProperty(5f),   // Tracking Amount = 5
+                        blurUnlinked = true,
+                        blur = AnimatedProperty(5f),       // Blur X = 5
+                        blurY = AnimatedProperty(200f)     // Blur Y = 200
                     )
                 )
             )
@@ -815,7 +821,7 @@ object TextPresetLibrary {
                         fillColor = AnimatedColorProperty(0x00000000),
                         strokeColor = AnimatedColorProperty(0xFF06B6D4),
                         strokeWidth = AnimatedProperty(5.5f),
-                        tracking = AnimatedProperty(0.16f)
+                        tracking = AnimatedProperty(11f)
                     )
                 )
             )
@@ -890,7 +896,7 @@ object TextPresetLibrary {
                         ),
                         scaleX = AnimatedProperty(1.42f),
                         scaleY = AnimatedProperty(1.42f),
-                        tracking = AnimatedProperty(0.38f),
+                        tracking = AnimatedProperty(26f),
                         blur = AnimatedProperty(18f),
                         fillColor = AnimatedColorProperty(0xFFFFF3C4),
                         opacity = AnimatedProperty(0f)
@@ -1075,7 +1081,7 @@ object TextPresetLibrary {
                             TextAnimatorPropertyType.SCALE,
                             TextAnimatorPropertyType.OPACITY
                         ),
-                        tracking = AnimatedProperty(0.32f),
+                        tracking = AnimatedProperty(22f),
                         scaleX = AnimatedProperty(0.84f),
                         scaleY = AnimatedProperty(0.84f),
                         opacity = AnimatedProperty(0f)
@@ -1153,7 +1159,7 @@ object TextPresetLibrary {
                         posY = AnimatedProperty(-44f),
                         scaleY = AnimatedProperty(1.24f),
                         skew = AnimatedProperty(-14f),
-                        tracking = AnimatedProperty(0.12f)
+                        tracking = AnimatedProperty(8f)
                     )
                 )
             )

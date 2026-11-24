@@ -327,6 +327,7 @@ fun allLayerKeyframeTimes(layer: LayerNode): List<Long> = buildSet {
         anim.opacity.keyframes.forEach { add(it.timeMs) }
         anim.tracking.keyframes.forEach { add(it.timeMs) }
         anim.blur.keyframes.forEach { add(it.timeMs) }
+        anim.blurY.keyframes.forEach { add(it.timeMs) }
         anim.fillColor.keyframes.forEach { add(it.timeMs) }
     }
 }.sorted()

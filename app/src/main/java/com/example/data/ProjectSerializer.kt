@@ -605,6 +605,7 @@ object ProjectSerializer {
         put("posX", encodeAnimProp(a.posX))
         put("posY", encodeAnimProp(a.posY))
         put("posZ", encodeAnimProp(a.posZ))
+        put("scaleLinked", a.scaleLinked)
         put("scaleX", encodeAnimProp(a.scaleX))
         put("scaleY", encodeAnimProp(a.scaleY))
         put("scaleZ", encodeAnimProp(a.scaleZ))
@@ -616,7 +617,9 @@ object ProjectSerializer {
         put("opacity", encodeAnimProp(a.opacity))
         put("tracking", encodeAnimProp(a.tracking))
         put("trackingType", a.trackingType.name)
+        put("blurUnlinked", a.blurUnlinked)
         put("blur", encodeAnimProp(a.blur))
+        put("blurY", encodeAnimProp(a.blurY))
         put("fillColor", encodeAnimColor(a.fillColor))
         put("strokeColor", encodeAnimColor(a.strokeColor))
         put("strokeWidth", encodeAnimProp(a.strokeWidth))
@@ -664,6 +667,7 @@ object ProjectSerializer {
             posX = decodeAnimProp(o.optJSONObject("posX"), 0f),
             posY = decodeAnimProp(o.optJSONObject("posY"), 0f),
             posZ = decodeAnimProp(o.optJSONObject("posZ"), 0f),
+            scaleLinked = o.optBoolean("scaleLinked", false),
             scaleX = decodeAnimProp(o.optJSONObject("scaleX"), 1f),
             scaleY = decodeAnimProp(o.optJSONObject("scaleY"), 1f),
             scaleZ = decodeAnimProp(o.optJSONObject("scaleZ"), 1f),
@@ -675,7 +679,9 @@ object ProjectSerializer {
             opacity = decodeAnimProp(o.optJSONObject("opacity"), 0f),
             tracking = decodeAnimProp(o.optJSONObject("tracking"), 0f),
             trackingType = enumOrDefault(o.optString("trackingType"), TextTrackingType.BEFORE_AND_AFTER),
+            blurUnlinked = o.optBoolean("blurUnlinked", false),
             blur = decodeAnimProp(o.optJSONObject("blur"), 0f),
+            blurY = decodeAnimProp(o.optJSONObject("blurY"), 0f),
             fillColor = decodeAnimColor(o.optJSONObject("fillColor"), 0xFF00E676),
             strokeColor = decodeAnimColor(o.optJSONObject("strokeColor"), 0xFF22D3EE),
             strokeWidth = decodeAnimProp(o.optJSONObject("strokeWidth"), 0f),

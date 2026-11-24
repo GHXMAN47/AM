@@ -547,8 +547,8 @@ private fun LiveAnimatorMiniCanvas(
                 chars[i] = tc
                 val cw = fillPaint.measureText(tc.toString())
                 widths[i] = cw
-                val before = a.trackingBeforeAdd * fontSizePx
-                val after = a.trackingAfterAdd * fontSizePx
+                val before = a.trackingBeforeAdd * (fontSizePx * 0.014f)
+                val after = a.trackingAfterAdd * (fontSizePx * 0.014f)
                 relX[i] = cursor + before
                 cursor = relX[i] + cw + after
                 charIdx++
@@ -567,19 +567,23 @@ private fun LiveAnimatorMiniCanvas(
                 val dy = a.posY * miniScale
                 val dz = if (use3D) a.posZ * miniScale else 0f
 
-                val blur = if (a.blurPx > 0.6f) {
-                    BlurMaskFilter((a.blurPx * miniScale).coerceIn(1f, 12f), BlurMaskFilter.Blur.NORMAL)
+                val isDirectionalBlur = kotlin.math.abs(a.blurXPx - a.blurYPx) > 4f && (a.blurYPx > 14f || a.blurXPx > 14f)
+                val baseBlurRad = if (isDirectionalBlur) kotlin.math.min(a.blurXPx, a.blurYPx) else a.blurPx
+                val blur = if (baseBlurRad > 0.6f) {
+                    BlurMaskFilter((baseBlurRad * miniScale).coerceIn(1f, 10f), BlurMaskFilter.Blur.NORMAL)
                 } else null
 
                 fillPaint.maskFilter = blur
+                val baseFillAlpha: Int
                 if (a.fillColorOverride != null) {
                     fillPaint.color = a.fillColorOverride.toInt()
                     val ovA = ((a.fillColorOverride ushr 24) and 0xFFL).toFloat() / 255f
-                    fillPaint.alpha = (255f * ovA * a.opacityMult).toInt().coerceIn(0, 255)
+                    baseFillAlpha = (255f * ovA * a.opacityMult).toInt().coerceIn(0, 255)
                 } else {
                     fillPaint.color = 0xFFF4F6FA.toInt()
-                    fillPaint.alpha = (255f * a.opacityMult).toInt().coerceIn(0, 255)
+                    baseFillAlpha = (255f * a.opacityMult).toInt().coerceIn(0, 255)
                 }
+                fillPaint.alpha = baseFillAlpha
 
                 native.save()
                 if (use3D) {
@@ -623,8 +627,21 @@ private fun LiveAnimatorMiniCanvas(
                     strokePaint.maskFilter = blur
                     native.drawText(glyphStr, drawX, baselineY, strokePaint)
                 }
-                if (fillPaint.alpha > 0) {
-                    native.drawText(glyphStr, drawX, baselineY, fillPaint)
+                if (baseFillAlpha > 0) {
+                    if (isDirectionalBlur) {
+                        // Smooth directional Gaussian streak veil in mini preview (zero bitmap allocations on UI thread)
+                        val streakX = (a.blurXPx * miniScale * 0.28f).coerceAtMost(12f)
+                        val streakY = (a.blurYPx * miniScale * 0.22f).coerceAtMost(26f)
+                        val offsets = floatArrayOf(-1.0f, -0.66f, -0.33f, 0f, 0.33f, 0.66f, 1.0f)
+                        val weights = floatArrayOf(0.08f, 0.16f, 0.24f, 0.32f, 0.24f, 0.16f, 0.08f)
+                        for (k in offsets.indices) {
+                            fillPaint.alpha = (baseFillAlpha * weights[k]).toInt().coerceIn(1, 255)
+                            native.drawText(glyphStr, drawX + offsets[k] * streakX, baselineY + offsets[k] * streakY, fillPaint)
+                        }
+                        fillPaint.alpha = baseFillAlpha
+                    } else {
+                        native.drawText(glyphStr, drawX, baselineY, fillPaint)
+                    }
                 }
                 native.restore()
             }

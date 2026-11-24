@@ -953,8 +953,8 @@ class RenderEngine(
 
                 val baseBefore = if (idxInLine > 0) baseGapPx * 0.5f else 0f
                 val baseAfter = if (idxInLine < n - 1) baseGapPx * 0.5f else 0f
-                val animBefore = anim.trackingBeforeAdd * glyphMeasurePaint.textSize
-                val animAfter = anim.trackingAfterAdd * glyphMeasurePaint.textSize
+                val animBefore = anim.trackingBeforeAdd * (glyphMeasurePaint.textSize * 0.014f)
+                val animAfter = anim.trackingAfterAdd * (glyphMeasurePaint.textSize * 0.014f)
 
                 val alignShift = when (anim.charAlignment) {
                     TextCharacterAlignment.ADJUST_KERNING, TextCharacterAlignment.LEFT -> 0f
@@ -1108,6 +1108,8 @@ class RenderEngine(
             TextInterCharBlending.MULTIPLY -> PorterDuffXfermode(PorterDuff.Mode.MULTIPLY)
         }
 
+        val bitmapGlyphPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+
         for (u in orderedUnits) {
             val a = u.anim
             val dx = a.posX * scaleToProject + u.pathDx
@@ -1123,13 +1125,20 @@ class RenderEngine(
                 (layer.strokeShadowGlow.strokeWidth.evaluate(timeMs).coerceAtLeast(2.5f)) * scaleToProject
             } else 0f
 
-            val blurFilter = if (a.blurPx > 0.5f) {
+            val useDirectionalBlur = (a.blurXPx > 0.5f || a.blurYPx > 0.5f) &&
+                (abs(a.blurXPx - a.blurYPx) > 1.2f || a.blurXPx > 24f || a.blurYPx > 24f)
+
+            val blurFilter = if (!useDirectionalBlur && a.blurPx > 0.5f) {
                 BlurMaskFilter((a.blurPx * scaleToProject).coerceIn(1f, 36f), BlurMaskFilter.Blur.NORMAL)
-            } else tp.maskFilter
+            } else if (!useDirectionalBlur) {
+                tp.maskFilter
+            } else {
+                null
+            }
 
             // Prepare fill paint
             fillGlyphPaint.set(tp)
-            fillGlyphPaint.xfermode = interXfer
+            fillGlyphPaint.xfermode = if (useDirectionalBlur) null else interXfer
             fillGlyphPaint.maskFilter = blurFilter
             if (a.fillColorOverride != null && basePaint.style != Paint.Style.STROKE) {
                 fillGlyphPaint.shader = null
@@ -1151,7 +1160,7 @@ class RenderEngine(
                 strokeGlyphPaint.strokeWidth = strokePx
                 strokeGlyphPaint.alpha = (255f * a.opacityMult).toInt().coerceIn(0, 255)
                 strokeGlyphPaint.maskFilter = blurFilter
-                strokeGlyphPaint.xfermode = interXfer
+                strokeGlyphPaint.xfermode = if (useDirectionalBlur) null else interXfer
             }
 
             canvas.save()
@@ -1160,7 +1169,7 @@ class RenderEngine(
                 camera3D.save()
                 val camDist = (-7.5f * scaleToProject).coerceIn(-10.5f, -3.5f)
                 camera3D.setLocation(0f, 0f, camDist)
-                val zScaleBoost = a.scaleZ.coerceIn(0.2f, 3f)
+                val zScaleBoost = a.scaleZ.coerceIn(0.2f, 12f)
                 val effectiveZ = if (abs(dz) > 0.5f) {
                     dz * zScaleBoost
                 } else {
@@ -1200,7 +1209,25 @@ class RenderEngine(
                 canvas.translate(-u.anchorX, -u.anchorY)
             }
 
-            if (hasAnimatorStroke && strokePx > 0.2f) {
+            if (useDirectionalBlur) {
+                bitmapGlyphPaint.xfermode = interXfer
+                drawDirectionalBlurredGlyph(
+                    canvas = canvas,
+                    glyph = u.glyph,
+                    drawX = u.drawX,
+                    baselineY = u.baselineY,
+                    glyphW = glyphMeasurePaint.measureText(u.glyph).coerceAtLeast(8f),
+                    ascent = fm.ascent,
+                    descent = fm.descent,
+                    blurXPx = a.blurXPx * scaleToProject,
+                    blurYPx = a.blurYPx * scaleToProject,
+                    fillPaint = fillGlyphPaint,
+                    strokePaint = if (hasAnimatorStroke && strokePx > 0.2f) strokeGlyphPaint else null,
+                    strokePx = strokePx,
+                    fillAndStrokeOrder = td.fillAndStrokeOrder,
+                    blitPaint = bitmapGlyphPaint
+                )
+            } else if (hasAnimatorStroke && strokePx > 0.2f) {
                 when (td.fillAndStrokeOrder) {
                     TextFillStrokeOrder.STROKE_OVER_FILL -> {
                         if (fillGlyphPaint.alpha > 0) canvas.drawText(u.glyph, u.drawX, u.baselineY, fillGlyphPaint)
@@ -1215,6 +1242,217 @@ class RenderEngine(
                 if (fillGlyphPaint.alpha > 0) canvas.drawText(u.glyph, u.drawX, u.baselineY, fillGlyphPaint)
             }
             canvas.restore()
+        }
+    }
+
+    /**
+     * Renders a single animated character glyph with genuine independent horizontal (Blur X) and
+     * vertical (Blur Y) Gaussian-approximated directional blur via a 3-pass separable premultiplied
+     * box blur, strictly recycling the temporary glyph bitmap in a finally block.
+     */
+    private fun drawDirectionalBlurredGlyph(
+        canvas: Canvas,
+        glyph: String,
+        drawX: Float,
+        baselineY: Float,
+        glyphW: Float,
+        ascent: Float,
+        descent: Float,
+        blurXPx: Float,
+        blurYPx: Float,
+        fillPaint: Paint,
+        strokePaint: Paint?,
+        strokePx: Float,
+        fillAndStrokeOrder: TextFillStrokeOrder,
+        blitPaint: Paint
+    ) {
+        if (fillPaint.alpha <= 0 && (strokePaint == null || strokePaint.alpha <= 0)) return
+
+        val glyphH = (descent - ascent).coerceAtLeast(8f)
+        val strokePad = ceil(strokePx * 0.6f).toInt().coerceAtLeast(0)
+        val rxTarget = (blurXPx * 0.42f).roundToInt().coerceIn(0, 64)
+        val ryTarget = (blurYPx * 0.36f).roundToInt().coerceIn(0, 128)
+        val rPassX = if (rxTarget > 0) max(1, (rxTarget * 0.45f).roundToInt()) else 0
+        val rPassY = if (ryTarget > 0) max(1, (ryTarget * 0.45f).roundToInt()) else 0
+
+        val padX = (rPassX * 3 + 6 + strokePad).coerceIn(6, 128)
+        val padY = (rPassY * 3 + 6 + strokePad).coerceIn(6, 220)
+
+        val rawW = ceil(glyphW).toInt() + padX * 2
+        val rawH = ceil(glyphH).toInt() + padY * 2
+
+        val maxW = 420f
+        val maxH = 680f
+        val downScale = min(1f, min(maxW / rawW.coerceAtLeast(1), maxH / rawH.coerceAtLeast(1)))
+        val bmpW = (rawW * downScale).roundToInt().coerceIn(8, 420)
+        val bmpH = (rawH * downScale).roundToInt().coerceIn(8, 680)
+
+        val scaledPassX = if (rPassX > 0) max(1, (rPassX * downScale).roundToInt()) else 0
+        val scaledPassY = if (rPassY > 0) max(1, (rPassY * downScale).roundToInt()) else 0
+
+        val glyphBmp = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888)
+        try {
+            val gCanvas = Canvas(glyphBmp)
+            gCanvas.scale(downScale, downScale)
+            val gx = padX.toFloat()
+            val gy = padY.toFloat() - ascent
+
+            if (strokePaint != null) {
+                when (fillAndStrokeOrder) {
+                    TextFillStrokeOrder.STROKE_OVER_FILL -> {
+                        if (fillPaint.alpha > 0) gCanvas.drawText(glyph, gx, gy, fillPaint)
+                        gCanvas.drawText(glyph, gx, gy, strokePaint)
+                    }
+                    else -> {
+                        gCanvas.drawText(glyph, gx, gy, strokePaint)
+                        if (fillPaint.alpha > 0) gCanvas.drawText(glyph, gx, gy, fillPaint)
+                    }
+                }
+            } else if (fillPaint.alpha > 0) {
+                gCanvas.drawText(glyph, gx, gy, fillPaint)
+            }
+
+            if (scaledPassX > 0 || scaledPassY > 0) {
+                val px = IntArray(bmpW * bmpH)
+                glyphBmp.getPixels(px, 0, bmpW, 0, 0, bmpW, bmpH)
+                applyAnisotropicBoxBlur3Pass(px, bmpW, bmpH, scaledPassX, scaledPassY)
+                glyphBmp.setPixels(px, 0, bmpW, 0, 0, bmpW, bmpH)
+            }
+
+            val dst = RectF(
+                drawX - padX,
+                baselineY + ascent - padY,
+                drawX - padX + rawW,
+                baselineY + ascent - padY + rawH
+            )
+            canvas.drawBitmap(glyphBmp, null, dst, blitPaint)
+        } finally {
+            if (!glyphBmp.isRecycled) glyphBmp.recycle()
+        }
+    }
+
+    /**
+     * Fast zero-padded 3-pass separable anisotropic box blur on premultiplied ARGB channels
+     * (approximating a smooth C^2 directional Gaussian blur with independent horizontal radius rx
+     * and vertical radius ry, without dark fringes on bright/golden glyphs).
+     */
+    private fun applyAnisotropicBoxBlur3Pass(
+        pixels: IntArray,
+        w: Int,
+        h: Int,
+        rx: Int,
+        ry: Int
+    ) {
+        val n = w * h
+        val aA = FloatArray(n)
+        val rA = FloatArray(n)
+        val gA = FloatArray(n)
+        val bA = FloatArray(n)
+
+        for (i in 0 until n) {
+            val c = pixels[i]
+            val a = ((c ushr 24) and 0xFF).toFloat()
+            val aNorm = a / 255f
+            aA[i] = a
+            rA[i] = ((c ushr 16) and 0xFF) * aNorm
+            gA[i] = ((c ushr 8) and 0xFF) * aNorm
+            bA[i] = (c and 0xFF) * aNorm
+        }
+
+        val tmpA = FloatArray(n)
+        val tmpR = FloatArray(n)
+        val tmpG = FloatArray(n)
+        val tmpB = FloatArray(n)
+
+        if (rx > 0) {
+            val invX = 1f / (2 * rx + 1)
+            repeat(3) {
+                for (y in 0 until h) {
+                    val rowOff = y * w
+                    var sA = 0f
+                    var sR = 0f
+                    var sG = 0f
+                    var sB = 0f
+                    val initEnd = min(w - 1, rx)
+                    for (x in 0..initEnd) {
+                        val idx = rowOff + x
+                        sA += aA[idx]; sR += rA[idx]; sG += gA[idx]; sB += bA[idx]
+                    }
+                    for (x in 0 until w) {
+                        val outIdx = rowOff + x
+                        tmpA[outIdx] = sA * invX
+                        tmpR[outIdx] = sR * invX
+                        tmpG[outIdx] = sG * invX
+                        tmpB[outIdx] = sB * invX
+                        val addX = x + rx + 1
+                        if (addX < w) {
+                            val idx = rowOff + addX
+                            sA += aA[idx]; sR += rA[idx]; sG += gA[idx]; sB += bA[idx]
+                        }
+                        val subX = x - rx
+                        if (subX >= 0) {
+                            val idx = rowOff + subX
+                            sA -= aA[idx]; sR -= rA[idx]; sG -= gA[idx]; sB -= bA[idx]
+                        }
+                    }
+                }
+                System.arraycopy(tmpA, 0, aA, 0, n)
+                System.arraycopy(tmpR, 0, rA, 0, n)
+                System.arraycopy(tmpG, 0, gA, 0, n)
+                System.arraycopy(tmpB, 0, bA, 0, n)
+            }
+        }
+
+        if (ry > 0) {
+            val invY = 1f / (2 * ry + 1)
+            repeat(3) {
+                for (x in 0 until w) {
+                    var sA = 0f
+                    var sR = 0f
+                    var sG = 0f
+                    var sB = 0f
+                    val initEnd = min(h - 1, ry)
+                    for (y in 0..initEnd) {
+                        val idx = y * w + x
+                        sA += aA[idx]; sR += rA[idx]; sG += gA[idx]; sB += bA[idx]
+                    }
+                    for (y in 0 until h) {
+                        val outIdx = y * w + x
+                        tmpA[outIdx] = sA * invY
+                        tmpR[outIdx] = sR * invY
+                        tmpG[outIdx] = sG * invY
+                        tmpB[outIdx] = sB * invY
+                        val addY = y + ry + 1
+                        if (addY < h) {
+                            val idx = addY * w + x
+                            sA += aA[idx]; sR += rA[idx]; sG += gA[idx]; sB += bA[idx]
+                        }
+                        val subY = y - ry
+                        if (subY >= 0) {
+                            val idx = subY * w + x
+                            sA -= aA[idx]; sR -= rA[idx]; sG -= gA[idx]; sB -= bA[idx]
+                        }
+                    }
+                }
+                System.arraycopy(tmpA, 0, aA, 0, n)
+                System.arraycopy(tmpR, 0, rA, 0, n)
+                System.arraycopy(tmpG, 0, gA, 0, n)
+                System.arraycopy(tmpB, 0, bA, 0, n)
+            }
+        }
+
+        for (i in 0 until n) {
+            val aF = aA[i].coerceIn(0f, 255f)
+            val aInt = aF.roundToInt()
+            if (aInt <= 0) {
+                pixels[i] = 0
+            } else {
+                val invA = 255f / aF
+                val rInt = (rA[i] * invA).roundToInt().coerceIn(0, 255)
+                val gInt = (gA[i] * invA).roundToInt().coerceIn(0, 255)
+                val bInt = (bA[i] * invA).roundToInt().coerceIn(0, 255)
+                pixels[i] = (aInt shl 24) or (rInt shl 16) or (gInt shl 8) or bInt
+            }
         }
     }
 
@@ -1426,13 +1664,26 @@ class RenderEngine(
         if (layer.effects.any { it.enabled && it.definitionId in setOf("ae_drop_shadow", "ae_saber", "ae_turbulent_displace", "ae_s_glow", "ae_looks_haze_flare") }) {
             pad += 145f * scale
         }
+        var hasExtremeTextAnim = false
         if (layer.type == LayerType.TEXT) {
             val td = layer.textData
-            if (td != null && (td.enablePerChar3D || td.animators.any { it.enabled } || td.pathOptions.pathShape != TextPathShape.NONE || abs(td.letterSpacing) > 0.1f || layer.effects.any { it.enabled && it.definitionId == "text_spacing" })) {
-                pad += 155f * scale
+            if (td != null) {
+                hasExtremeTextAnim = td.animators.any { anim ->
+                    anim.enabled && (
+                        anim.scaleY.evaluate(timeMs) > 2.2f ||
+                        anim.scaleX.evaluate(timeMs) > 2.2f ||
+                        anim.blurY.evaluate(timeMs) > 36f ||
+                        anim.blur.evaluate(timeMs) > 36f
+                    )
+                }
+                if (hasExtremeTextAnim) {
+                    pad += 280f * scale
+                } else if (td.enablePerChar3D || td.animators.any { it.enabled } || td.pathOptions.pathShape != TextPathShape.NONE || abs(td.letterSpacing) > 0.1f || layer.effects.any { it.enabled && it.definitionId == "text_spacing" }) {
+                    pad += 155f * scale
+                }
             }
         }
-        val maxPad = if (deepGlowFx != null) 520f else 260f
+        val maxPad = if (deepGlowFx != null || hasExtremeTextAnim) 520f else 260f
         return pad.coerceAtMost(maxPad)
     }
 

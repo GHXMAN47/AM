@@ -141,6 +141,7 @@ data class TextAnimator(
     val posX: AnimatedProperty = AnimatedProperty(0f),
     val posY: AnimatedProperty = AnimatedProperty(0f),
     val posZ: AnimatedProperty = AnimatedProperty(0f),
+    val scaleLinked: Boolean = false,
     val scaleX: AnimatedProperty = AnimatedProperty(1f),
     val scaleY: AnimatedProperty = AnimatedProperty(1f),
     val scaleZ: AnimatedProperty = AnimatedProperty(1f),
@@ -150,9 +151,11 @@ data class TextAnimator(
     val rotY: AnimatedProperty = AnimatedProperty(0f),
     val rotZ: AnimatedProperty = AnimatedProperty(0f),
     val opacity: AnimatedProperty = AnimatedProperty(1f),          // Target opacity when weight=1 (0..1)
-    val tracking: AnimatedProperty = AnimatedProperty(0f),         // Additional tracking when weight=1
+    val tracking: AnimatedProperty = AnimatedProperty(0f),         // AE Tracking Amount units when weight=1
     val trackingType: TextTrackingType = TextTrackingType.BEFORE_AND_AFTER,
-    val blur: AnimatedProperty = AnimatedProperty(0f),             // Blur px when weight=1 (0..36)
+    val blurUnlinked: Boolean = false,
+    val blur: AnimatedProperty = AnimatedProperty(0f),             // Linked Blur or Blur X when weight=1 (0..250)
+    val blurY: AnimatedProperty = AnimatedProperty(0f),            // Unlinked Blur Y when weight=1 (0..250)
     val fillColor: AnimatedColorProperty = AnimatedColorProperty(0xFF00E676),
     val strokeColor: AnimatedColorProperty = AnimatedColorProperty(0xFF22D3EE),
     val strokeWidth: AnimatedProperty = AnimatedProperty(0f),      // 0..30 px
@@ -180,6 +183,7 @@ data class TextAnimator(
         opacity.keyframes.forEach { add(it.timeMs) }
         tracking.keyframes.forEach { add(it.timeMs) }
         blur.keyframes.forEach { add(it.timeMs) }
+        blurY.keyframes.forEach { add(it.timeMs) }
         fillColor.keyframes.forEach { add(it.timeMs) }
         strokeColor.keyframes.forEach { add(it.timeMs) }
         strokeWidth.keyframes.forEach { add(it.timeMs) }
@@ -213,6 +217,8 @@ object TextAnimatorEvaluator {
         val trackingBeforeAdd: Float = 0f,
         val trackingAfterAdd: Float = 0f,
         val blurPx: Float = 0f,
+        val blurXPx: Float = 0f,
+        val blurYPx: Float = 0f,
         val fillColorOverride: Long? = null,
         val fillColorMix: Float = 0f,
         val strokeColorOverride: Long? = null,
@@ -403,7 +409,8 @@ object TextAnimatorEvaluator {
         var tr = 0f
         var trBefore = 0f
         var trAfter = 0f
-        var bl = 0f
+        var blX = 0f
+        var blY = 0f
         var curColor = baseColor
         var colorTouched = false
         var curStrokeColor = baseStrokeColor
@@ -480,7 +487,10 @@ object TextAnimatorEvaluator {
                 }
             }
             if (TextAnimatorPropertyType.BLUR in props) {
-                bl += anim.blur.evaluate(timeMs).coerceAtLeast(0f) * w
+                val bx = anim.blur.evaluate(timeMs).coerceAtLeast(0f) * w
+                val by = (if (anim.blurUnlinked) anim.blurY.evaluate(timeMs) else anim.blur.evaluate(timeMs)).coerceAtLeast(0f) * w
+                blX += bx
+                blY += by
             }
             if (TextAnimatorPropertyType.FILL_COLOR in props) {
                 val targetCol = anim.fillColor.evaluate(timeMs)
@@ -515,9 +525,9 @@ object TextAnimatorEvaluator {
         return UnitAnimResult(
             anchorX = ax, anchorY = ay, anchorZ = az,
             posX = px, posY = py, posZ = pz,
-            scaleX = sx.coerceIn(0.02f, 5f),
-            scaleY = sy.coerceIn(0.02f, 5f),
-            scaleZ = sz.coerceIn(0.02f, 5f),
+            scaleX = sx.coerceIn(0.02f, 12f),
+            scaleY = sy.coerceIn(0.02f, 12f),
+            scaleZ = sz.coerceIn(0.02f, 12f),
             skewDeg = sk.coerceIn(-80f, 80f),
             skewAxisDeg = skAxis,
             rotX = rx, rotY = ry, rotZ = rz,
@@ -525,7 +535,9 @@ object TextAnimatorEvaluator {
             trackingAdd = tr,
             trackingBeforeAdd = trBefore,
             trackingAfterAdd = trAfter,
-            blurPx = bl.coerceIn(0f, 36f),
+            blurPx = max(blX, blY).coerceIn(0f, 250f),
+            blurXPx = blX.coerceIn(0f, 250f),
+            blurYPx = blY.coerceIn(0f, 250f),
             fillColorOverride = if (colorTouched) curColor else null,
             fillColorMix = if (colorTouched) 1f else 0f,
             strokeColorOverride = if (strokeColorTouched) curStrokeColor else null,
@@ -635,7 +647,7 @@ enum class TextAnimatorPreset(val label: String, val subtitle: String) {
                     TextAnimatorPropertyType.OPACITY
                 ),
                 posY = AnimatedProperty(52f),
-                tracking = AnimatedProperty(0.26f),
+                tracking = AnimatedProperty(18f),
                 opacity = AnimatedProperty(0f)
             )
 

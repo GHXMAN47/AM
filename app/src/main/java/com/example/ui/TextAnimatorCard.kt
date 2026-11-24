@@ -406,10 +406,40 @@ private fun AnimatorPropertyControls(
     }
 
     if (TextAnimatorPropertyType.SCALE in props) {
-        AnimSlider("Scale X", animator.scaleX, playheadMs, 0.05f..3.0f, "x", viewModel, "${animator.name} · Scale X", "text_scale_x") { r, p -> onUpdate(r) { it.copy(scaleX = p) } }
-        AnimSlider("Scale Y", animator.scaleY, playheadMs, 0.05f..3.0f, "x", viewModel, "${animator.name} · Scale Y", "text_scale_y") { r, p -> onUpdate(r) { it.copy(scaleY = p) } }
-        if (is3DActive) {
-            AnimSlider("Scale Z (3D)", animator.scaleZ, playheadMs, 0.2f..3.0f, "x", viewModel, "${animator.name} · Scale Z", "text_scale_z") { r, p -> onUpdate(r) { it.copy(scaleZ = p) } }
+        val sxPct = (animator.scaleX.evaluate(playheadMs) * 100f).toInt()
+        val syPct = (animator.scaleY.evaluate(playheadMs) * 100f).toInt()
+        val szPct = (animator.scaleZ.evaluate(playheadMs) * 100f).toInt()
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = if (is3DActive) "SCALE (3D: $sxPct% · $syPct% · $szPct%)" else "SCALE ($sxPct% · $syPct%)",
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                color = EmeraldAccent
+            )
+            StudioChoiceChip(
+                label = if (animator.scaleLinked) "Linked" else "Unlinked",
+                selected = !animator.scaleLinked,
+                onClick = { onUpdate(true) { it.copy(scaleLinked = !it.scaleLinked) } }
+            )
+        }
+        AnimSlider("Scale X (1.0=100%)", animator.scaleX, playheadMs, 0.05f..10.0f, "x", viewModel, "${animator.name} · Scale X", "text_scale_x") { r, p ->
+            onUpdate(r) { cur ->
+                if (cur.scaleLinked) cur.copy(scaleX = p, scaleY = p, scaleZ = if (is3DActive) p else cur.scaleZ)
+                else cur.copy(scaleX = p)
+            }
+        }
+        if (!animator.scaleLinked) {
+            AnimSlider("Scale Y (8.0=800%)", animator.scaleY, playheadMs, 0.05f..10.0f, "x", viewModel, "${animator.name} · Scale Y", "text_scale_y") { r, p ->
+                onUpdate(r) { it.copy(scaleY = p) }
+            }
+            if (is3DActive) {
+                AnimSlider("Scale Z (3D)", animator.scaleZ, playheadMs, 0.05f..10.0f, "x", viewModel, "${animator.name} · Scale Z", "text_scale_z") { r, p ->
+                    onUpdate(r) { it.copy(scaleZ = p) }
+                }
+            }
         }
     }
 
@@ -422,17 +452,17 @@ private fun AnimatorPropertyControls(
 
     val hasAnyRotation = ALL_ROTATION_PROPERTIES.any { it in props }
     if (is3DActive && (TextAnimatorPropertyType.ROTATION_X in props || hasAnyRotation)) {
-        AnimSlider("X Rotation", animator.rotX, playheadMs, -360f..360f, "°", viewModel, "${animator.name} · X Rotation", "text_rot_x") { r, p ->
+        AnimSlider("X Rotation", animator.rotX, playheadMs, -720f..720f, "°", viewModel, "${animator.name} · X Rotation", "text_rot_x") { r, p ->
             onUpdate(r) { it.copy(rotX = p, enabledProperties = it.enabledProperties + TextAnimatorPropertyType.ROTATION_X) }
         }
     }
     if (is3DActive && (TextAnimatorPropertyType.ROTATION_Y in props || hasAnyRotation)) {
-        AnimSlider("Y Rotation", animator.rotY, playheadMs, -360f..360f, "°", viewModel, "${animator.name} · Y Rotation", "text_rot_y") { r, p ->
+        AnimSlider("Y Rotation", animator.rotY, playheadMs, -720f..720f, "°", viewModel, "${animator.name} · Y Rotation", "text_rot_y") { r, p ->
             onUpdate(r) { it.copy(rotY = p, enabledProperties = it.enabledProperties + TextAnimatorPropertyType.ROTATION_Y) }
         }
     }
     if (TextAnimatorPropertyType.ROTATION_Z in props || (is3DActive && hasAnyRotation)) {
-        AnimSlider(if (is3DActive) "Z Rotation" else "Rotation", animator.rotZ, playheadMs, -360f..360f, "°", viewModel, "${animator.name} · Z Rotation", "text_rot_z") { r, p ->
+        AnimSlider(if (is3DActive) "Z Rotation" else "Rotation", animator.rotZ, playheadMs, -720f..720f, "°", viewModel, "${animator.name} · Z Rotation", "text_rot_z") { r, p ->
             onUpdate(r) { it.copy(rotZ = p, enabledProperties = it.enabledProperties + TextAnimatorPropertyType.ROTATION_Z) }
         }
     }
@@ -479,7 +509,7 @@ private fun AnimatorPropertyControls(
                 )
             }
         }
-        AnimSlider("Tracking Amount", animator.tracking, playheadMs, -0.35f..1.5f, "", viewModel, "${animator.name} · Tracking", "text_tracking") { r, p -> onUpdate(r) { it.copy(tracking = p) } }
+        AnimSlider("Tracking Amount", animator.tracking, playheadMs, -50f..150f, "", viewModel, "${animator.name} · Tracking", "text_tracking") { r, p -> onUpdate(r) { it.copy(tracking = p) } }
     }
 
     if (TextAnimatorPropertyType.CHARACTER_OFFSET in props) {
@@ -515,7 +545,33 @@ private fun AnimatorPropertyControls(
     }
 
     if (TextAnimatorPropertyType.BLUR in props) {
-        AnimSlider("Blur", animator.blur, playheadMs, 0f..36f, "px", viewModel, "${animator.name} · Blur", "text_blur") { r, p -> onUpdate(r) { it.copy(blur = p) } }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = if (animator.blurUnlinked) "BLUR (UNLINKED X / Y)" else "BLUR (LINKED)",
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                color = EmeraldAccent
+            )
+            StudioChoiceChip(
+                label = if (animator.blurUnlinked) "Unlinked X/Y" else "Linked",
+                selected = animator.blurUnlinked,
+                onClick = {
+                    onUpdate(true) { cur ->
+                        if (!cur.blurUnlinked) cur.copy(blurUnlinked = true, blurY = if (cur.blurY.baseValue == 0f && cur.blurY.keyframes.isEmpty()) cur.blur else cur.blurY)
+                        else cur.copy(blurUnlinked = false)
+                    }
+                }
+            )
+        }
+        if (animator.blurUnlinked) {
+            AnimSlider("Blur X", animator.blur, playheadMs, 0f..250f, "px", viewModel, "${animator.name} · Blur X", "text_blur_x") { r, p -> onUpdate(r) { it.copy(blur = p) } }
+            AnimSlider("Blur Y", animator.blurY, playheadMs, 0f..250f, "px", viewModel, "${animator.name} · Blur Y", "text_blur_y") { r, p -> onUpdate(r) { it.copy(blurY = p) } }
+        } else {
+            AnimSlider("Blur", animator.blur, playheadMs, 0f..250f, "px", viewModel, "${animator.name} · Blur", "text_blur") { r, p -> onUpdate(r) { it.copy(blur = p) } }
+        }
     }
 }
 

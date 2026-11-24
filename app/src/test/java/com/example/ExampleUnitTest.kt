@@ -319,6 +319,111 @@ class ExampleUnitTest {
       renderer.processTurbulentNoisePixels(srcPx, w, h, turbCycle360, 0L, 1f)
     )
   }
+
+  @Test
+  fun textPreset_3dRandomSpikeTumbleIn_matchesExactSpec() {
+    val preset = com.example.model.TextPresetLibrary.allPresets.firstOrNull {
+      it.name == "3D Random Spike Tumble In" && it.category == com.example.model.TextPresetCategory.THREE_D_TEXT
+    }
+    assertNotNull("3D Random Spike Tumble In must exist in 3D Text category", preset)
+    val applied = preset!!.builder(0L, 1)
+
+    // 1. Auto-enable Per-character 3D + populate Animator 1 -> Range Selector 1
+    assertTrue("Per-character 3D must auto-enable", applied.enablePerChar3D)
+    assertEquals(1, applied.animators.size)
+    val anim = applied.animators.first()
+    assertEquals("Animator 1", anim.name)
+
+    // 2. Exact Range Selector 1 settings
+    val sel = anim.rangeSelector
+    assertEquals(0f, sel.start.evaluate(0L), 0.001f)
+    assertEquals(100f, sel.end.evaluate(0L), 0.001f)
+    assertEquals(com.example.model.RangeShape.RAMP_UP, sel.shape)
+    assertTrue("Randomize Order must be ON", sel.randomizeOrder)
+    assertEquals(2, sel.offset.keyframes.size)
+    assertEquals(0L, sel.offset.keyframes[0].timeMs)
+    assertEquals(-100f, sel.offset.keyframes[0].value, 0.001f)
+    assertEquals(2000L, sel.offset.keyframes[1].timeMs)
+    assertEquals(100f, sel.offset.keyframes[1].value, 0.001f)
+
+    // 3. Exact Animator 1 property values
+    assertFalse("Scale must be unlinked 3D", anim.scaleLinked)
+    assertEquals(1.0f, anim.scaleX.baseValue, 0.001f)
+    assertEquals(8.0f, anim.scaleY.baseValue, 0.001f)
+    assertEquals(1.0f, anim.scaleZ.baseValue, 0.001f)
+    assertEquals(360f, anim.rotX.baseValue, 0.001f)
+    assertEquals(0f, anim.rotY.baseValue, 0.001f)
+    assertEquals(0f, anim.rotZ.baseValue, 0.001f)
+    assertEquals(0f, anim.opacity.baseValue, 0.001f)
+    assertEquals(0xFFFFCC00L, anim.fillColor.baseColor)
+    assertEquals(5f, anim.tracking.baseValue, 0.001f)
+    assertTrue("Blur must be unlinked X/Y", anim.blurUnlinked)
+    assertEquals(5f, anim.blur.baseValue, 0.001f)
+    assertEquals(200f, anim.blurY.baseValue, 0.001f)
+
+    // 4. Evaluate across 0.0s (100% influence), 1.0s (mid-tumble), and 2.0s (settled)
+    val baseWhite = 0xFFFFFFFFL
+    val evalAt = { charIdx: Int, tMs: Long ->
+      com.example.model.TextAnimatorEvaluator.accumulateAnimators(
+        animators = applied.animators,
+        charIndex = charIdx,
+        totalChars = 5,
+        charNoSpaceIndex = charIdx,
+        totalCharsNoSpace = 5,
+        wordIndex = 0,
+        totalWords = 1,
+        lineIndex = 0,
+        totalLines = 1,
+        timeMs = tMs,
+        baseColor = baseWhite,
+        baseStrokeColor = 0xFF000000L,
+        layerEnable3D = applied.enablePerChar3D
+      )
+    }
+
+    // t = 0.0s: 100% Range Selector influence
+    val rStart = evalAt(0, 0L)
+    assertEquals(1.0f, rStart.scaleX, 0.001f)
+    assertEquals(8.0f, rStart.scaleY, 0.001f)
+    assertEquals(1.0f, rStart.scaleZ, 0.001f)
+    assertEquals(360f, rStart.rotX, 0.01f)
+    assertEquals(0f, rStart.rotY, 0.01f)
+    assertEquals(0f, rStart.rotZ, 0.01f)
+    assertEquals(0f, rStart.opacityMult, 0.001f)
+    assertEquals(0xFFFFCC00L, rStart.fillColorOverride)
+    assertEquals(5f, rStart.trackingBeforeAdd + rStart.trackingAfterAdd, 0.01f)
+    assertEquals(5f, rStart.blurXPx, 0.01f)
+    assertEquals(200f, rStart.blurYPx, 0.01f)
+
+    // t = 1.0s: Randomized per-character Ramp Up progression with directional blur & golden-to-white blend
+    val midResults = (0 until 5).map { evalAt(it, 1000L) }
+    val midScalesY = midResults.map { it.scaleY }
+    assertTrue("Characters must animate at independent progress values", midScalesY.toSet().size == 5)
+    assertTrue(
+      "Randomize Order must scramble character sequence (not strictly sorted)",
+      midScalesY != midScalesY.sorted() && midScalesY != midScalesY.sortedDescending()
+    )
+    midResults.forEach { m ->
+      assertTrue("Mid-tumble vertical blur must far exceed horizontal blur", m.blurYPx > m.blurXPx * 10f)
+      assertTrue("Mid-tumble scaleY must lie between 1.0x and 8.0x", m.scaleY in 1.01f..7.99f)
+      assertTrue("Mid-tumble rotX must lie between 0° and 360°", m.rotX in 1f..359f)
+      val c = m.fillColorOverride
+      assertNotNull("Mid-tumble fill color should smoothly interpolate between gold and white", c)
+      val blue = (c!! and 0xFFL).toInt()
+      assertTrue("Interpolated blue channel should lie between 0 (gold) and 255 (white)", blue in 1..254)
+    }
+
+    // t = 2.0s: Settled cleanly back to base text state
+    val rEnd = evalAt(2, 2000L)
+    assertEquals(1.0f, rEnd.scaleX, 0.001f)
+    assertEquals(1.0f, rEnd.scaleY, 0.001f)
+    assertEquals(1.0f, rEnd.scaleZ, 0.001f)
+    assertEquals(0f, rEnd.rotX, 0.01f)
+    assertEquals(1.0f, rEnd.opacityMult, 0.001f)
+    assertEquals(0f, rEnd.trackingBeforeAdd + rEnd.trackingAfterAdd, 0.01f)
+    assertEquals(0f, rEnd.blurXPx, 0.01f)
+    assertEquals(0f, rEnd.blurYPx, 0.01f)
+  }
 }
 
 
