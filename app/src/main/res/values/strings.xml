@@ -1,0 +1,19 @@
+<resources>
+    <string name="app_name">After Effects</string>
+    <string name="nav_home">Home</string>
+    <string name="nav_templates">Templates</string>
+    <string name="nav_projects">Projects</string>
+    <string name="nav_create">Create</string>
+    <string name="nav_elements">Elements</string>
+    <string name="create_project_title">New Project</string>
+    <string name="create_project_button">Create Project</string>
+    <string name="export_title">Export Composition</string>
+    <string name="add_layer_title">Add Layer</string>
+    <string name="effects_browser_title">Effects Library</string>
+    <string name="easing_editor_title">Easing &amp; Speed Graph</string>
+    <string name="import_package">Import Package</string>
+    <string name="empty_projects_title">No Projects Yet</string>
+    <string name="empty_projects_body">Tap the emerald + button below to create your first motion composition.</string>
+    <string name="empty_elements_title">No Saved Elements</string>
+    <string name="empty_elements_body">Select any layer or group inside the editor and save it as a reusable Element.</string>
+</resources>

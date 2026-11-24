@@ -1,0 +1,1971 @@
+package com.example.viewmodel
+
+import android.app.Application
+import android.content.Intent
+import android.graphics.Bitmap
+import android.net.Uri
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import androidx.core.content.FileProvider
+import com.example.data.*
+import com.example.engine.*
+import com.example.model.*
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.util.UUID
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToLong
+
+enum class StudioDestination {
+    DASHBOARD,
+    CREATE_PROJECT,
+    EDITOR
+}
+
+enum class DashboardTab {
+    HOME,
+    TEMPLATES,
+    PROJECTS,
+    ELEMENTS
+}
+
+enum class PreviewQuality(val label: String, val shortLabel: String, val maxLongEdge: Int) {
+    FULL_HD("Full HD", "HD", 1920),
+    BALANCED("Balanced", "BAL", 1080)
+}
+
+enum class InspectorTab(val label: String) {
+    TRANSFORM("Transform"),
+    COLOR_FILL("Color & Fill"),
+    BORDER_SHADOW("Border & Glow"),
+    BLENDING("Blending"),
+    EFFECTS("Effects"),
+    CONTENT("Edit")
+}
+
+data class EasingEditTarget(
+    val title: String,
+    val curve: EasingCurve,
+    val onApply: (EasingCurve) -> Unit
+)
+
+sealed interface ExportUiState {
+    data object Idle : ExportUiState
+    data class Running(
+        val progress: Float,
+        val currentFrame: Int,
+        val totalFrames: Int,
+        val message: String
+    ) : ExportUiState
+    data class Success(val result: ExportResult) : ExportUiState
+    data class Error(val message: String) : ExportUiState
+}
+
+data class StudioUiState(
+    val destination: StudioDestination = StudioDestination.DASHBOARD,
+    val dashboardTab: DashboardTab = DashboardTab.HOME,
+    val projects: List<Project> = emptyList(),
+    val elements: List<SavedElementItem> = emptyList(),
+    val activeProject: Project? = null,
+    val editingGroupId: String? = null,
+    val playheadMs: Long = 0L,
+    val isPlaying: Boolean = false,
+    val multiSelectMode: Boolean = false,
+    val selectedLayerIds: Set<String> = emptySet(),
+    val activeInspectorTab: InspectorTab = InspectorTab.TRANSFORM,
+    val showInspector: Boolean = false,
+    val showAddLayerSheet: Boolean = false,
+    val showEffectsBrowser: Boolean = false,
+    val showExportDialog: Boolean = false,
+    val showProjectSettings: Boolean = false,
+    val showVectorDrawDialog: Boolean = false,
+    val showReplaceMediaType: LayerType? = null,
+    val vectorEditMode: Boolean = false,
+    val selectedVectorPointId: String? = null,
+    val easingTarget: EasingEditTarget? = null,
+    val canUndo: Boolean = false,
+    val canRedo: Boolean = false,
+    val hasClipboardLayer: Boolean = false,
+    val hasClipboardEffects: Boolean = false,
+    val availableFonts: List<FontOption> = emptyList(),
+    val previewBitmap: Bitmap? = null,
+    val previewQuality: PreviewQuality = PreviewQuality.FULL_HD,
+    val cameraPreviewEnabled: Boolean = true,
+    val isInteracting: Boolean = false,
+    val isScrubbing: Boolean = false,
+    val xmlImportBanner: String? = null,
+    val exportState: ExportUiState = ExportUiState.Idle,
+    val isSavingToGallery: Boolean = false,
+    val snackbarMessage: String? = null
+) {
+    val editingGroup: LayerNode?
+        get() = editingGroupId?.let { gid ->
+            activeProject?.layers?.firstOrNull { it.id == gid && it.type == LayerType.GROUP }
+        }
+
+    val currentTimelineLayers: List<LayerNode>
+        get() = editingGroup?.children ?: activeProject?.layers.orEmpty()
+
+    val primarySelectedLayer: LayerNode?
+        get() {
+            val id = selectedLayerIds.firstOrNull() ?: return null
+            return currentTimelineLayers.firstOrNull { it.id == id }
+        }
+}
+
+class StudioViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val database = StudioDatabase.getInstance(application)
+    private val repository = StudioRepository(database.studioDao())
+    val fontManager = FontManager(application)
+    val mediaCache = MediaCache(application)
+    val renderEngine = RenderEngine(mediaCache, fontManager)
+    private val exportEngine = ExportEngine(application, renderEngine)
+    private val audioSync = AudioSyncController(application)
+
+    private val _uiState = MutableStateFlow(StudioUiState(availableFonts = fontManager.listAllFonts()))
+    val uiState: StateFlow<StudioUiState> = _uiState.asStateFlow()
+
+    private val undoStack = ArrayDeque<Project>()
+    private val redoStack = ArrayDeque<Project>()
+    private var clipboardLayer: LayerNode? = null
+    private var clipboardEffects: List<EffectInstance>? = null
+    private var clipboardStyle: Pair<FillStyle, StrokeShadowGlow>? = null
+
+    private val renderRequests = MutableSharedFlow<Long>(
+        replay = 1,
+        extraBufferCapacity = 0,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST
+    )
+    private var renderRequestSeq = 0L
+    private var exportJob: Job? = null
+    private var saveDebounceJob: Job? = null
+    private var thumbnailJob: Job? = null
+    private var preDragProjectSnapshot: Project? = null
+    private var viewportWidthPx: Int = 1080
+    private var viewportHeightPx: Int = 1920
+    private var viewportZoom: Float = 1f
+
+    init {
+        viewModelScope.launch {
+            repository.ensureStarterData()
+        }
+        viewModelScope.launch {
+            repository.projects.collect { list ->
+                _uiState.update { it.copy(projects = list) }
+            }
+        }
+        viewModelScope.launch {
+            repository.elements.collect { list ->
+                _uiState.update { it.copy(elements = list) }
+            }
+        }
+        // Single latest-only conflated off-main-thread preview render pipeline:
+        // Immediately cancels any stale in-flight render when playhead/sliders/layers change,
+        // uses fast draft resolution during active scrubbing/dragging, and upgrades to crisp HD when idle.
+        viewModelScope.launch(Dispatchers.Default) {
+            renderRequests.collectLatest {
+                val st = _uiState.value
+                val proj = st.activeProject ?: return@collectLatest
+                val t = st.playheadMs
+                val playing = st.isPlaying
+                val interacting = st.isInteracting
+                val scrubbing = st.isScrubbing
+                val useCamera = st.cameraPreviewEnabled
+                val quality = st.previewQuality
+                val vpLongEdge = (max(viewportWidthPx, viewportHeightPx) * viewportZoom.coerceIn(1f, 1.85f)).toInt()
+
+                val projMax = max(proj.width, proj.height).coerceAtLeast(720)
+                val isFastDraft = interacting || scrubbing
+                val targetMaxEdge = when {
+                    isFastDraft -> if (quality == PreviewQuality.FULL_HD) 540 else 440
+                    playing -> if (quality == PreviewQuality.FULL_HD) 720 else 560
+                    else -> {
+                        val minCrisp = if (quality == PreviewQuality.FULL_HD) 1280 else 900
+                        vpLongEdge.coerceIn(minCrisp, min(quality.maxLongEdge, max(projMax, 1080)))
+                    }
+                }
+                val scale = targetMaxEdge.toFloat() / projMax
+                val pw = (proj.width * scale).toInt().coerceIn(240, 1920)
+                val ph = (proj.height * scale).toInt().coerceIn(240, 1920)
+                val ctx = currentCoroutineContext()
+
+                val bmp = runCatching {
+                    renderEngine.renderFrame(
+                        project = proj,
+                        timeMs = t,
+                        outWidth = pw,
+                        outHeight = ph,
+                        drawTransparentChecker = true,
+                        useCamera = useCamera,
+                        interactiveFastPath = isFastDraft || playing,
+                        shouldCancel = { !ctx.isActive }
+                    )
+                }.getOrNull() ?: return@collectLatest
+
+                if (!ctx.isActive) {
+                    if (!bmp.isRecycled) bmp.recycle()
+                    return@collectLatest
+                }
+                _uiState.update { it.copy(previewBitmap = bmp) }
+            }
+        }
+    }
+
+    // ==================== NAVIGATION ====================
+
+    fun selectDashboardTab(tab: DashboardTab) {
+        _uiState.update { it.copy(dashboardTab = tab) }
+    }
+
+    fun openCreateProject() {
+        _uiState.update { it.copy(destination = StudioDestination.CREATE_PROJECT) }
+    }
+
+    fun backToDashboard() {
+        val current = _uiState.value.activeProject
+        val playhead = _uiState.value.playheadMs
+        val useCam = _uiState.value.cameraPreviewEnabled
+        saveDebounceJob?.cancel()
+        audioSync.releaseAll()
+        if (current != null) {
+            viewModelScope.launch {
+                val thumbPath = ThumbnailManager.captureProjectThumbnail(
+                    context = getApplication(),
+                    project = current,
+                    renderEngine = renderEngine,
+                    preferredTimeMs = playhead,
+                    useCamera = useCam
+                )
+                val updated = if (thumbPath != null) {
+                    current.copy(thumbnailPath = thumbPath, updatedAt = System.currentTimeMillis())
+                } else current
+                repository.saveProject(updated)
+            }
+        }
+        _uiState.update {
+            it.copy(
+                destination = StudioDestination.DASHBOARD,
+                editingGroupId = null,
+                isPlaying = false,
+                isInteracting = false,
+                isScrubbing = false,
+                showInspector = false,
+                showAddLayerSheet = false,
+                showEffectsBrowser = false,
+                showReplaceMediaType = null,
+                showExportDialog = false,
+                exportState = ExportUiState.Idle,
+                vectorEditMode = false,
+                easingTarget = null
+            )
+        }
+    }
+
+    fun createProject(
+        name: String,
+        aspectRatio: AspectRatioPreset,
+        resolution: ResolutionPreset,
+        fps: Int,
+        background: BackgroundStyle,
+        customBackgroundColor: Long? = null
+    ) {
+        val cleanName = name.trim().ifEmpty { "Motion Comp ${_uiState.value.projects.size + 1}" }
+        val project = Project(
+            name = cleanName,
+            aspectRatio = aspectRatio,
+            resolution = resolution,
+            fps = fps,
+            background = background,
+            customBackgroundColor = if (background == BackgroundStyle.TRANSPARENT) null else customBackgroundColor,
+            durationMs = 6000L,
+            layers = emptyList()
+        )
+        viewModelScope.launch { repository.saveProject(project) }
+        openProject(project)
+    }
+
+    fun openProject(project: Project, importBanner: String? = null) {
+        undoStack.clear()
+        redoStack.clear()
+        _uiState.update {
+            it.copy(
+                destination = StudioDestination.EDITOR,
+                activeProject = project,
+                editingGroupId = null,
+                playheadMs = 0L,
+                isPlaying = false,
+                selectedLayerIds = emptySet(),
+                multiSelectMode = false,
+                showInspector = false,
+                showExportDialog = false,
+                exportState = ExportUiState.Idle,
+                vectorEditMode = false,
+                xmlImportBanner = importBanner,
+                canUndo = false,
+                canRedo = false
+            )
+        }
+        requestPreviewRender()
+    }
+
+    fun dismissXmlImportBanner() {
+        _uiState.update { it.copy(xmlImportBanner = null) }
+    }
+
+    fun duplicateProject(project: Project) {
+        val copy = project.copy(
+            id = UUID.randomUUID().toString(),
+            name = "${project.name} Copy",
+            createdAt = System.currentTimeMillis(),
+            updatedAt = System.currentTimeMillis()
+        )
+        viewModelScope.launch {
+            repository.saveProject(copy)
+            showSnackbar("Duplicated \"${project.name}\"")
+        }
+    }
+
+    fun deleteProject(projectId: String) {
+        viewModelScope.launch {
+            repository.deleteProject(projectId)
+            showSnackbar("Project deleted")
+        }
+    }
+
+    fun deleteElement(elementId: String) {
+        viewModelScope.launch {
+            repository.deleteElement(elementId)
+            showSnackbar("Element removed")
+        }
+    }
+
+    fun createFromTemplate(templateIndex: Int) {
+        val proj = when (templateIndex) {
+            0 -> StarterLibrary.createKineticShowcaseTemplate("Emerald Kinetic ${System.currentTimeMillis() % 100}")
+            1 -> StarterLibrary.create3DCameraRigTemplate("3D Camera Scene ${System.currentTimeMillis() % 100}")
+            else -> StarterLibrary.create3DTextAnimatorTemplate("3D Text Reel ${System.currentTimeMillis() % 100}")
+        }
+        viewModelScope.launch { repository.saveProject(proj) }
+        openProject(proj)
+    }
+
+    // ==================== MUTATION & UNDO/REDO ====================
+
+    fun beginInteractiveDrag() {
+        if (preDragProjectSnapshot == null) {
+            preDragProjectSnapshot = _uiState.value.activeProject
+        }
+        if (!_uiState.value.isInteracting) {
+            _uiState.update { it.copy(isInteracting = true) }
+        }
+    }
+
+    fun endInteractiveDrag() {
+        val snap = preDragProjectSnapshot
+        preDragProjectSnapshot = null
+        val current = _uiState.value.activeProject
+        if (snap != null && current != null && snap != current) {
+            undoStack.addLast(snap)
+            while (undoStack.size > 40) undoStack.removeFirst()
+            redoStack.clear()
+        }
+        _uiState.update {
+            it.copy(
+                isInteracting = false,
+                canUndo = undoStack.isNotEmpty(),
+                canRedo = redoStack.isNotEmpty()
+            )
+        }
+        if (current != null) {
+            scheduleDebouncedSave(current, immediate = true)
+        }
+        requestPreviewRender()
+    }
+
+    fun setTimelineScrubbing(scrubbing: Boolean) {
+        val prev = _uiState.value.isScrubbing
+        if (prev == scrubbing) return
+        _uiState.update { it.copy(isScrubbing = scrubbing) }
+        if (!scrubbing) {
+            // Immediately upgrade paused frame from draft scrub resolution to crisp Full HD
+            requestPreviewRender()
+        }
+    }
+
+    fun toggleCameraPreview() {
+        val next = !_uiState.value.cameraPreviewEnabled
+        _uiState.update { it.copy(cameraPreviewEnabled = next) }
+        showSnackbar(if (next) "Camera Preview: Active" else "Camera Preview: Off (Comp View)")
+        requestPreviewRender()
+    }
+
+    fun openReplaceMediaBrowser(type: LayerType) {
+        _uiState.update { it.copy(showReplaceMediaType = type) }
+    }
+
+    fun closeReplaceMediaBrowser() {
+        _uiState.update { it.copy(showReplaceMediaType = null) }
+    }
+
+    fun captureCurrentFrameAsThumbnail(showToast: Boolean = true) {
+        val project = _uiState.value.activeProject ?: return
+        val playhead = _uiState.value.playheadMs
+        val useCam = _uiState.value.cameraPreviewEnabled
+        thumbnailJob?.cancel()
+        thumbnailJob = viewModelScope.launch {
+            val path = ThumbnailManager.captureProjectThumbnail(
+                context = getApplication(),
+                project = project,
+                renderEngine = renderEngine,
+                preferredTimeMs = playhead,
+                useCamera = useCam
+            )
+            if (path != null) {
+                val updated = (_uiState.value.activeProject ?: project).let { cur ->
+                    if (cur.id == project.id) cur.copy(thumbnailPath = path, updatedAt = System.currentTimeMillis()) else project.copy(thumbnailPath = path)
+                }
+                if (_uiState.value.activeProject?.id == updated.id) {
+                    _uiState.update { it.copy(activeProject = updated) }
+                }
+                repository.saveProject(updated)
+                if (showToast) showSnackbar("Project thumbnail updated from current frame")
+            }
+        }
+    }
+
+    private fun scheduleDebouncedSave(project: Project, immediate: Boolean) {
+        saveDebounceJob?.cancel()
+        saveDebounceJob = viewModelScope.launch {
+            if (!immediate) delay(360L)
+            repository.saveProject(project)
+        }
+    }
+
+    private fun mutateProject(recordUndo: Boolean = true, transform: (Project) -> Project) {
+        val current = _uiState.value.activeProject ?: return
+        if (recordUndo) {
+            undoStack.addLast(current)
+            while (undoStack.size > 40) undoStack.removeFirst()
+            redoStack.clear()
+        }
+        val next = transform(current).copy(updatedAt = System.currentTimeMillis())
+        _uiState.update {
+            it.copy(
+                activeProject = next,
+                canUndo = undoStack.isNotEmpty(),
+                canRedo = redoStack.isNotEmpty()
+            )
+        }
+        val interacting = _uiState.value.isInteracting || !recordUndo
+        scheduleDebouncedSave(next, immediate = !interacting)
+        requestPreviewRender()
+    }
+
+    private fun mutateCurrentLayers(recordUndo: Boolean = true, transform: (List<LayerNode>) -> List<LayerNode>) {
+        val groupId = _uiState.value.editingGroupId
+        mutateProject(recordUndo = recordUndo) { p ->
+            if (groupId == null) {
+                p.copy(layers = transform(p.layers))
+            } else {
+                p.copy(
+                    layers = p.layers.map { layer ->
+                        if (layer.id == groupId && layer.type == LayerType.GROUP) {
+                            layer.copy(children = transform(layer.children))
+                        } else {
+                            layer
+                        }
+                    }
+                )
+            }
+        }
+    }
+
+    fun undo() {
+        val current = _uiState.value.activeProject ?: return
+        if (undoStack.isEmpty()) return
+        redoStack.addLast(current)
+        val prev = undoStack.removeLast()
+        _uiState.update {
+            it.copy(
+                activeProject = prev,
+                canUndo = undoStack.isNotEmpty(),
+                canRedo = redoStack.isNotEmpty()
+            )
+        }
+        viewModelScope.launch { repository.saveProject(prev) }
+        requestPreviewRender()
+    }
+
+    fun redo() {
+        val current = _uiState.value.activeProject ?: return
+        if (redoStack.isEmpty()) return
+        undoStack.addLast(current)
+        val next = redoStack.removeLast()
+        _uiState.update {
+            it.copy(
+                activeProject = next,
+                canUndo = undoStack.isNotEmpty(),
+                canRedo = redoStack.isNotEmpty()
+            )
+        }
+        viewModelScope.launch { repository.saveProject(next) }
+        requestPreviewRender()
+    }
+
+    fun updateProjectSettings(
+        name: String,
+        aspectRatio: AspectRatioPreset,
+        resolution: ResolutionPreset,
+        fps: Int,
+        background: BackgroundStyle,
+        durationMs: Long,
+        customBackgroundColor: Long? = _uiState.value.activeProject?.customBackgroundColor
+    ) {
+        mutateProject { p ->
+            p.copy(
+                name = name.trim().ifEmpty { p.name },
+                aspectRatio = aspectRatio,
+                resolution = resolution,
+                fps = fps,
+                background = background,
+                customBackgroundColor = if (background == BackgroundStyle.TRANSPARENT) null else customBackgroundColor,
+                durationMs = durationMs.coerceIn(1000L, 120_000L)
+            )
+        }
+        _uiState.update { it.copy(showProjectSettings = false) }
+    }
+
+    // ==================== TRANSPORT & PLAYBACK ====================
+
+    fun setPlayhead(timeMs: Long, snapToBookmarks: Boolean = true) {
+        val proj = _uiState.value.activeProject ?: return
+        var clamped = timeMs.coerceIn(0L, proj.durationMs)
+        if (snapToBookmarks && !_uiState.value.isPlaying) {
+            val snapThreshold = 75L
+            val nearest = proj.bookmarks.minByOrNull { abs(it.timeMs - clamped) }
+            if (nearest != null && abs(nearest.timeMs - clamped) <= snapThreshold) {
+                clamped = nearest.timeMs
+            }
+        }
+        _uiState.update { it.copy(playheadMs = clamped) }
+        audioSync.sync(proj.layers, clamped, _uiState.value.isPlaying)
+        requestPreviewRender()
+    }
+
+    fun togglePlayPause() {
+        val next = !_uiState.value.isPlaying
+        _uiState.update { it.copy(isPlaying = next) }
+        _uiState.value.activeProject?.let { p ->
+            audioSync.sync(p.layers, _uiState.value.playheadMs, next)
+        }
+        if (!next) {
+            // Immediately upgrade paused preview frame to full crisp HD
+            requestPreviewRender()
+        }
+    }
+
+    fun stepFrame(deltaFrames: Int) {
+        val proj = _uiState.value.activeProject ?: return
+        _uiState.update { it.copy(isPlaying = false) }
+        val nextMs = (_uiState.value.playheadMs + deltaFrames * proj.frameDurationMs).coerceIn(0L, proj.durationMs)
+        setPlayhead(nextMs, snapToBookmarks = false)
+    }
+
+    fun toggleBookmarkAtPlayhead() {
+        val t = _uiState.value.playheadMs
+        mutateProject { p ->
+            val existing = p.bookmarks.firstOrNull { abs(it.timeMs - t) < 80L }
+            if (existing != null) {
+                showSnackbar("Bookmark removed")
+                p.copy(bookmarks = p.bookmarks.filterNot { it.id == existing.id })
+            } else {
+                showSnackbar("Bookmark dropped at ${formatTimecode(t, p.fps)}")
+                p.copy(bookmarks = (p.bookmarks + Bookmark(timeMs = t, label = "Beat ${p.bookmarks.size + 1}")).sortedBy { it.timeMs })
+            }
+        }
+    }
+
+    fun jumpBookmark(forward: Boolean) {
+        val proj = _uiState.value.activeProject ?: return
+        val t = _uiState.value.playheadMs
+        val target = if (forward) {
+            proj.bookmarks.map { it.timeMs }.filter { it > t + 30L }.minOrNull()
+        } else {
+            proj.bookmarks.map { it.timeMs }.filter { it < t - 30L }.maxOrNull()
+        }
+        if (target != null) setPlayhead(target, snapToBookmarks = false)
+    }
+
+    // ==================== SELECTION & LAYER CRUD ====================
+
+    fun toggleMultiSelect() {
+        _uiState.update { st ->
+            val next = !st.multiSelectMode
+            st.copy(
+                multiSelectMode = next,
+                showInspector = if (next) false else st.showInspector,
+                selectedLayerIds = if (!next && st.selectedLayerIds.size > 1) setOf(st.selectedLayerIds.first()) else st.selectedLayerIds
+            )
+        }
+    }
+
+    fun enterMultiSelectWithLayer(layerId: String) {
+        _uiState.update { st ->
+            val nextSet = st.selectedLayerIds + layerId
+            st.copy(
+                multiSelectMode = true,
+                selectedLayerIds = nextSet,
+                showInspector = false,
+                vectorEditMode = false
+            )
+        }
+    }
+
+    fun toggleLayerInMultiSelect(layerId: String) {
+        _uiState.update { st ->
+            val nextSet = if (layerId in st.selectedLayerIds) st.selectedLayerIds - layerId else st.selectedLayerIds + layerId
+            st.copy(
+                multiSelectMode = nextSet.isNotEmpty() || st.multiSelectMode,
+                selectedLayerIds = nextSet,
+                showInspector = false,
+                vectorEditMode = false
+            )
+        }
+    }
+
+    fun selectLayer(layerId: String, openInspector: Boolean = false) {
+        _uiState.update { st ->
+            val nextSet = if (st.multiSelectMode) {
+                if (layerId in st.selectedLayerIds) st.selectedLayerIds - layerId else st.selectedLayerIds + layerId
+            } else {
+                setOf(layerId)
+            }
+            val stillMulti = st.multiSelectMode && nextSet.isNotEmpty()
+            st.copy(
+                multiSelectMode = stillMulti,
+                selectedLayerIds = nextSet,
+                showInspector = if (openInspector && !stillMulti && nextSet.size == 1) true else st.showInspector && nextSet.size == 1,
+                vectorEditMode = if (nextSet.size != 1) false else st.vectorEditMode
+            )
+        }
+    }
+
+    fun clearSelection() {
+        _uiState.update {
+            it.copy(
+                selectedLayerIds = emptySet(),
+                showInspector = false,
+                vectorEditMode = false,
+                multiSelectMode = false
+            )
+        }
+    }
+
+    fun enterEditGroup(groupId: String) {
+        val group = _uiState.value.activeProject?.layers?.firstOrNull { it.id == groupId && it.type == LayerType.GROUP } ?: return
+        _uiState.update {
+            it.copy(
+                editingGroupId = group.id,
+                selectedLayerIds = emptySet(),
+                multiSelectMode = false,
+                showInspector = false,
+                vectorEditMode = false
+            )
+        }
+        showSnackbar("Editing Group: ${group.name}")
+    }
+
+    fun exitEditGroup() {
+        val prevGroupId = _uiState.value.editingGroupId ?: return
+        _uiState.update {
+            it.copy(
+                editingGroupId = null,
+                selectedLayerIds = setOf(prevGroupId),
+                multiSelectMode = false,
+                showInspector = false,
+                vectorEditMode = false
+            )
+        }
+    }
+
+    fun setShowInspector(show: Boolean) {
+        _uiState.update { it.copy(showInspector = show) }
+    }
+
+    fun setInspectorTab(tab: InspectorTab) {
+        _uiState.update { it.copy(activeInspectorTab = tab, showInspector = true) }
+    }
+
+    fun setShowAddLayerSheet(show: Boolean) = _uiState.update { it.copy(showAddLayerSheet = show) }
+    fun setShowEffectsBrowser(show: Boolean) = _uiState.update { it.copy(showEffectsBrowser = show) }
+    fun setShowExportDialog(show: Boolean) = _uiState.update { it.copy(showExportDialog = show, exportState = if (!show) ExportUiState.Idle else it.exportState) }
+    fun setShowProjectSettings(show: Boolean) = _uiState.update { it.copy(showProjectSettings = show) }
+    fun setShowVectorDrawDialog(show: Boolean) = _uiState.update { it.copy(showVectorDrawDialog = show) }
+
+    fun toggleVectorEditMode() {
+        val layer = _uiState.value.primarySelectedLayer
+        if (layer?.type == LayerType.VECTOR_PATH) {
+            _uiState.update { it.copy(vectorEditMode = !it.vectorEditMode, selectedVectorPointId = layer.vectorData?.points?.firstOrNull()?.id) }
+        }
+    }
+
+    fun addShapeLayer(preset: ShapePreset) {
+        val proj = _uiState.value.activeProject ?: return
+        val start = _uiState.value.playheadMs
+        val end = (start + 4000L).coerceAtMost(proj.durationMs)
+        val layer = LayerNode(
+            name = preset.label,
+            type = LayerType.SHAPE,
+            startTimeMs = start,
+            endTimeMs = end.coerceAtLeast(start + 500L),
+            shapePreset = preset,
+            fillStyle = FillStyle(primaryColor = AnimatedColorProperty(0xFF8B5CF6))
+        )
+        insertLayer(layer)
+    }
+
+    fun addTextLayer(initialText: String = "KINETIC TEXT") {
+        val proj = _uiState.value.activeProject ?: return
+        val start = _uiState.value.playheadMs
+        val layer = LayerNode(
+            name = "Text ${proj.layers.count { it.type == LayerType.TEXT } + 1}",
+            type = LayerType.TEXT,
+            startTimeMs = start,
+            endTimeMs = (start + 4000L).coerceAtMost(proj.durationMs).coerceAtLeast(start + 500L),
+            baseWidth = 760f,
+            baseHeight = 200f,
+            fillStyle = FillStyle(primaryColor = AnimatedColorProperty(0xFFF3F4F8)),
+            textData = TextLayerData(text = initialText, fontSize = 74f)
+        )
+        insertLayer(layer)
+    }
+
+    fun addVectorPathLayer(points: List<VectorPoint> = VectorPathData.defaultStarWavePath(), closed: Boolean = false) {
+        val proj = _uiState.value.activeProject ?: return
+        val start = _uiState.value.playheadMs
+        val layer = LayerNode(
+            name = "Vector ${proj.layers.count { it.type == LayerType.VECTOR_PATH } + 1}",
+            type = LayerType.VECTOR_PATH,
+            startTimeMs = start,
+            endTimeMs = (start + 4000L).coerceAtMost(proj.durationMs).coerceAtLeast(start + 500L),
+            baseWidth = 620f,
+            baseHeight = 460f,
+            fillStyle = FillStyle(primaryColor = AnimatedColorProperty(0xFF00E676)),
+            strokeShadowGlow = StrokeShadowGlow(
+                strokeEnabled = true,
+                strokeColor = 0xFF00E676,
+                strokeWidth = AnimatedProperty(12f)
+            ),
+            vectorData = VectorPathData(points = points, closed = closed)
+        )
+        insertLayer(layer)
+        _uiState.update { it.copy(vectorEditMode = true, selectedVectorPointId = points.firstOrNull()?.id) }
+    }
+
+    fun addNullOrAdjustmentLayer(asCopyBgAdjustment: Boolean = false) {
+        val proj = _uiState.value.activeProject ?: return
+        val start = _uiState.value.playheadMs
+        val layer = if (asCopyBgAdjustment) {
+            LayerNode(
+                name = "Adjustment (Copy BG)",
+                type = LayerType.SHAPE,
+                startTimeMs = start,
+                endTimeMs = proj.durationMs,
+                baseWidth = proj.width.toFloat(),
+                baseHeight = proj.height.toFloat(),
+                fillStyle = FillStyle(primaryColor = AnimatedColorProperty(0x00000000)),
+                effects = listOf(
+                    EffectCatalog.findById("copy_background")!!.createInstance(),
+                    EffectCatalog.findById("exposure_gamma")!!.createInstance()
+                )
+            )
+        } else {
+            LayerNode(
+                name = "Null Rig ${proj.layers.count { it.type == LayerType.NULL_ADJUSTMENT } + 1}",
+                type = LayerType.NULL_ADJUSTMENT,
+                startTimeMs = start,
+                endTimeMs = proj.durationMs
+            )
+        }
+        insertLayer(layer)
+    }
+
+    fun addCameraLayer() {
+        val proj = _uiState.value.activeProject ?: return
+        val layer = LayerNode(
+            name = "Camera ${proj.layers.count { it.type == LayerType.CAMERA } + 1}",
+            type = LayerType.CAMERA,
+            startTimeMs = 0L,
+            endTimeMs = proj.durationMs,
+            cameraData = CameraLayerData(active = true)
+        )
+        insertLayer(layer)
+    }
+
+    fun addMediaLayer(uri: Uri, isVideo: Boolean) {
+        val ctx = getApplication<Application>()
+        runCatching {
+            ctx.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        val projSnapshot = _uiState.value.activeProject ?: return
+        val start = _uiState.value.playheadMs
+        _uiState.update { it.copy(showAddLayerSheet = false) }
+
+        viewModelScope.launch {
+            val (name, info) = withContext(Dispatchers.IO) {
+                val displayName = mediaCache.resolveDisplayName(uri, if (isVideo) "Video Clip" else "Image")
+                val probed = mediaCache.probeMediaInfo(uri, isVideo)
+                displayName to probed
+            }
+            val proj = _uiState.value.activeProject ?: projSnapshot
+            val mediaDur = if (isVideo) (info?.durationMs ?: 5000L).coerceIn(300L, 120_000L) else 4500L
+            val end = (start + mediaDur).coerceAtMost(120_000L).coerceAtLeast(start + 300L)
+
+            // Compute exact aspect-ratio-preserving Fit-Inside box from native rotation-adjusted dimensions
+            val natW = (info?.width ?: proj.width).coerceAtLeast(1).toFloat()
+            val natH = (info?.height ?: proj.height).coerceAtLeast(1).toFloat()
+            val fitScale = min(proj.width.toFloat() / natW, proj.height.toFloat() / natH)
+            val fittedW = (natW * fitScale).coerceIn(64f, proj.width * 2f)
+            val fittedH = (natH * fitScale).coerceIn(64f, proj.height * 2f)
+
+            val layer = LayerNode(
+                name = name.substringBeforeLast('.').take(24),
+                type = if (isVideo) LayerType.VIDEO else LayerType.IMAGE,
+                startTimeMs = start,
+                endTimeMs = end,
+                baseWidth = fittedW,
+                baseHeight = fittedH,
+                mediaData = MediaLayerData(
+                    uriString = uri.toString(),
+                    displayName = name,
+                    mediaDurationMs = mediaDur
+                )
+            )
+            val groupId = _uiState.value.editingGroupId
+            mutateProject { p ->
+                val updatedLayers = if (groupId == null) {
+                    p.layers + layer
+                } else {
+                    p.layers.map { l ->
+                        if (l.id == groupId && l.type == LayerType.GROUP) l.copy(children = l.children + layer) else l
+                    }
+                }
+                p.copy(
+                    durationMs = max(p.durationMs, end),
+                    layers = updatedLayers
+                )
+            }
+            _uiState.update {
+                it.copy(selectedLayerIds = setOf(layer.id))
+            }
+            val dimLabel = info?.let { " (${it.width}×${it.height})" }.orEmpty()
+            showSnackbar("Imported ${layer.name}$dimLabel")
+        }
+    }
+
+    fun addAudioLayer(uri: Uri) {
+        val ctx = getApplication<Application>()
+        runCatching {
+            ctx.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        val projSnapshot = _uiState.value.activeProject ?: return
+        val start = _uiState.value.playheadMs
+        _uiState.update { it.copy(showAddLayerSheet = false) }
+
+        viewModelScope.launch {
+            val (name, dur, peaks) = withContext(Dispatchers.IO) {
+                val n = mediaCache.resolveDisplayName(uri, "Audio Track")
+                val d = mediaCache.probeMediaDurationMs(uri, projSnapshot.durationMs)
+                val wf = mediaCache.generateWaveformPeaks(uri)
+                Triple(n, d, wf)
+            }
+            val end = (start + dur).coerceAtMost(120_000L).coerceAtLeast(start + 300L)
+            val layer = LayerNode(
+                name = name.substringBeforeLast('.').take(24),
+                type = LayerType.AUDIO,
+                startTimeMs = start,
+                endTimeMs = end,
+                mediaData = MediaLayerData(
+                    uriString = uri.toString(),
+                    displayName = name,
+                    mediaDurationMs = dur,
+                    waveformSamples = peaks
+                )
+            )
+            mutateProject { p ->
+                p.copy(
+                    durationMs = max(p.durationMs, end),
+                    layers = p.layers + layer
+                )
+            }
+            _uiState.update { it.copy(selectedLayerIds = setOf(layer.id)) }
+            showSnackbar("Added audio track \"${layer.name}\"")
+        }
+    }
+
+    fun insertSavedElement(item: SavedElementItem) {
+        val proj = _uiState.value.activeProject ?: return
+        val start = _uiState.value.playheadMs
+        val dur = (item.layer.endTimeMs - item.layer.startTimeMs).coerceAtLeast(1000L)
+        val cloned = cloneLayerWithNewIds(item.layer).copy(
+            startTimeMs = start,
+            endTimeMs = (start + dur).coerceAtMost(max(proj.durationMs, start + 1000L))
+        )
+        insertLayer(cloned)
+        showSnackbar("Inserted Element \"${item.name}\"")
+    }
+
+    private fun insertLayer(layer: LayerNode) {
+        mutateCurrentLayers { list -> list + layer }
+        _uiState.update {
+            it.copy(
+                selectedLayerIds = setOf(layer.id),
+                showAddLayerSheet = false,
+                showInspector = false
+            )
+        }
+    }
+
+    // ==================== TIMELINE & BATCH ACTIONS ====================
+
+    fun toggleLayerVisibility(layerId: String) {
+        mutateCurrentLayers { list ->
+            list.map { if (it.id == layerId) it.copy(visible = !it.visible) else it }
+        }
+    }
+
+    fun toggleLayerLocked(layerId: String) {
+        val current = _uiState.value.currentTimelineLayers.firstOrNull { it.id == layerId } ?: return
+        val nextLocked = !current.locked
+        mutateCurrentLayers { list ->
+            list.map { if (it.id == layerId) it.copy(locked = nextLocked) else it }
+        }
+        showSnackbar(if (nextLocked) "Locked \"${current.name}\"" else "Unlocked \"${current.name}\"")
+    }
+
+    fun trimLayer(layerId: String, newStartMs: Long, newEndMs: Long) {
+        val target = _uiState.value.currentTimelineLayers.firstOrNull { it.id == layerId } ?: return
+        if (target.locked) return
+        val maxTimelineMs = 120_000L
+        val e = newEndMs.coerceIn(120L, maxTimelineMs)
+        val s = newStartMs.coerceIn(0L, (e - 120L).coerceAtLeast(0L))
+        val finalEnd = e.coerceAtLeast(s + 120L)
+        if (s == target.startTimeMs && finalEnd == target.endTimeMs) return
+        val groupId = _uiState.value.editingGroupId
+        mutateProject(recordUndo = false) { p ->
+            val updatedLayers = if (groupId == null) {
+                p.layers.map { if (it.id == layerId) it.copy(startTimeMs = s, endTimeMs = finalEnd) else it }
+            } else {
+                p.layers.map { l ->
+                    if (l.id == groupId && l.type == LayerType.GROUP) {
+                        l.copy(children = l.children.map { if (it.id == layerId) it.copy(startTimeMs = s, endTimeMs = finalEnd) else it })
+                    } else l
+                }
+            }
+            p.copy(
+                durationMs = max(p.durationMs, finalEnd),
+                layers = updatedLayers
+            )
+        }
+    }
+
+    fun shiftLayerTiming(layerId: String, deltaMs: Long) {
+        val target = _uiState.value.currentTimelineLayers.firstOrNull { it.id == layerId } ?: return
+        if (target.locked || deltaMs == 0L) return
+        val clipDur = (target.endTimeMs - target.startTimeMs).coerceAtLeast(120L)
+        val maxStart = (120_000L - clipDur).coerceAtLeast(0L)
+        val newStart = (target.startTimeMs + deltaMs).coerceIn(0L, maxStart)
+        val newEnd = newStart + clipDur
+        if (newStart == target.startTimeMs && newEnd == target.endTimeMs) return
+        val groupId = _uiState.value.editingGroupId
+        mutateProject(recordUndo = false) { p ->
+            val updatedLayers = if (groupId == null) {
+                p.layers.map { if (it.id == layerId) it.copy(startTimeMs = newStart, endTimeMs = newEnd) else it }
+            } else {
+                p.layers.map { l ->
+                    if (l.id == groupId && l.type == LayerType.GROUP) {
+                        l.copy(children = l.children.map { if (it.id == layerId) it.copy(startTimeMs = newStart, endTimeMs = newEnd) else it })
+                    } else l
+                }
+            }
+            p.copy(
+                durationMs = max(p.durationMs, newEnd),
+                layers = updatedLayers
+            )
+        }
+    }
+
+    fun splitSelectedAtPlayhead() {
+        val layer = _uiState.value.primarySelectedLayer ?: return
+        if (layer.locked) {
+            showSnackbar("Unlock layer to split")
+            return
+        }
+        val t = _uiState.value.playheadMs
+        if (t <= layer.startTimeMs + 100L || t >= layer.endTimeMs - 100L) {
+            showSnackbar("Move playhead inside the layer to split")
+            return
+        }
+        val firstPart = layer.copy(endTimeMs = t)
+        val secondPart = cloneLayerWithNewIds(layer).copy(
+            name = "${layer.name} (2)",
+            startTimeMs = t,
+            endTimeMs = layer.endTimeMs,
+            mediaData = layer.mediaData?.let { md ->
+                md.copy(mediaTrimOffsetMs = md.mediaTrimOffsetMs + (t - layer.startTimeMs))
+            }
+        )
+        mutateCurrentLayers { list ->
+            val idx = list.indexOfFirst { it.id == layer.id }
+            if (idx < 0) list else {
+                val mutable = list.toMutableList()
+                mutable[idx] = firstPart
+                mutable.add(idx + 1, secondPart)
+                mutable
+            }
+        }
+        _uiState.update { it.copy(selectedLayerIds = setOf(secondPart.id)) }
+        showSnackbar("Split layer at playhead")
+    }
+
+    fun duplicateSelectedLayers() {
+        val ids = _uiState.value.selectedLayerIds
+        if (ids.isEmpty()) return
+        val newIds = mutableSetOf<String>()
+        mutateCurrentLayers { list ->
+            val additions = list.filter { it.id in ids }.map { src ->
+                cloneLayerWithNewIds(src).copy(
+                    name = "${src.name} Copy",
+                    transform = src.transform.copy(
+                        posX = src.transform.posX.copy(baseValue = src.transform.posX.baseValue + 32f),
+                        posY = src.transform.posY.copy(baseValue = src.transform.posY.baseValue + 32f)
+                    )
+                ).also { newIds += it.id }
+            }
+            list + additions
+        }
+        _uiState.update { it.copy(selectedLayerIds = newIds, multiSelectMode = newIds.size > 1) }
+        showSnackbar("Duplicated ${newIds.size} layer(s)")
+    }
+
+    fun deleteSelectedLayers() {
+        val ids = _uiState.value.selectedLayerIds
+        if (ids.isEmpty()) return
+        mutateCurrentLayers { list ->
+            list.filterNot { it.id in ids }
+                .map { if (it.parentId in ids) it.copy(parentId = null) else it }
+        }
+        _uiState.update {
+            it.copy(
+                selectedLayerIds = emptySet(),
+                multiSelectMode = false,
+                showInspector = false,
+                vectorEditMode = false
+            )
+        }
+        showSnackbar("Deleted ${ids.size} layer(s) · Tap Undo to restore")
+    }
+
+    fun groupSelectedLayers(maskMode: GroupMaskMode) {
+        val currentLayers = _uiState.value.currentTimelineLayers
+        val ids = _uiState.value.selectedLayerIds
+        val targets = currentLayers.filter { it.id in ids }
+        if (targets.size < 2 && maskMode != GroupMaskMode.NONE) {
+            showSnackbar("Select 2+ layers to create a ${maskMode.label}")
+            return
+        }
+        if (targets.isEmpty()) return
+        val minStart = targets.minOf { it.startTimeMs }
+        val maxEnd = targets.maxOf { it.endTimeMs }
+        val groupName = when (maskMode) {
+            GroupMaskMode.NONE -> "Group (${targets.size})"
+            GroupMaskMode.CLIPPING_MASK -> "Clip Mask (${targets.size})"
+            GroupMaskMode.INVERTED_MASK -> "Invert Mask (${targets.size})"
+        }
+        val groupLayer = LayerNode(
+            name = groupName,
+            type = LayerType.GROUP,
+            startTimeMs = minStart,
+            endTimeMs = maxEnd,
+            groupMaskMode = maskMode,
+            children = targets
+        )
+        mutateCurrentLayers { list ->
+            val firstIdx = list.indexOfFirst { it.id in ids }.coerceAtLeast(0)
+            val remaining = list.filterNot { it.id in ids }.toMutableList()
+            remaining.add(firstIdx.coerceAtMost(remaining.size), groupLayer)
+            remaining
+        }
+        _uiState.update { it.copy(selectedLayerIds = setOf(groupLayer.id), multiSelectMode = false) }
+        showSnackbar("Created $groupName")
+    }
+
+    fun createMaskWithLayerBelow(maskMode: GroupMaskMode) {
+        if (maskMode == GroupMaskMode.NONE) return
+        val currentLayers = _uiState.value.currentTimelineLayers
+        val selected = _uiState.value.primarySelectedLayer ?: return
+        val idx = currentLayers.indexOfFirst { it.id == selected.id }
+        if (idx <= 0) {
+            showSnackbar("Place a layer underneath to create a ${maskMode.label}")
+            return
+        }
+        val belowLayer = currentLayers[idx - 1]
+        val pair = listOf(belowLayer, selected)
+        val minStart = pair.minOf { it.startTimeMs }
+        val maxEnd = pair.maxOf { it.endTimeMs }
+        val groupName = when (maskMode) {
+            GroupMaskMode.CLIPPING_MASK -> "Mask Group (${selected.name})"
+            GroupMaskMode.INVERTED_MASK -> "Inverted Mask (${selected.name})"
+            GroupMaskMode.NONE -> "Group (2)"
+        }
+        val groupLayer = LayerNode(
+            name = groupName,
+            type = LayerType.GROUP,
+            startTimeMs = minStart,
+            endTimeMs = maxEnd,
+            groupMaskMode = maskMode,
+            children = pair
+        )
+        mutateCurrentLayers { list ->
+            val curIdx = list.indexOfFirst { it.id == selected.id }
+            if (curIdx <= 0) list else {
+                val mutable = list.toMutableList()
+                mutable.removeAt(curIdx)
+                mutable.removeAt(curIdx - 1)
+                mutable.add(curIdx - 1, groupLayer)
+                mutable
+            }
+        }
+        _uiState.update { it.copy(selectedLayerIds = setOf(groupLayer.id), multiSelectMode = false) }
+        showSnackbar("Created $groupName")
+    }
+
+    fun ungroupSelected() {
+        val layer = _uiState.value.primarySelectedLayer ?: return
+        if (layer.type != LayerType.GROUP) return
+        val restoredIds = layer.children.map { it.id }.toSet()
+        mutateCurrentLayers { list ->
+            val idx = list.indexOfFirst { it.id == layer.id }
+            if (idx < 0) list else {
+                val mutable = list.toMutableList()
+                mutable.removeAt(idx)
+                mutable.addAll(idx, layer.children)
+                mutable
+            }
+        }
+        _uiState.update {
+            it.copy(
+                selectedLayerIds = restoredIds.take(1).toSet(),
+                multiSelectMode = false,
+                showInspector = false
+            )
+        }
+        showSnackbar("Ungrouped ${layer.children.size} layer(s)")
+    }
+
+    fun moveLayerOrder(layerId: String, moveUp: Boolean) {
+        mutateCurrentLayers { list ->
+            val mutable = list.toMutableList()
+            val idx = mutable.indexOfFirst { it.id == layerId }
+            if (idx < 0) return@mutateCurrentLayers list
+            val targetIdx = if (moveUp) idx + 1 else idx - 1
+            if (targetIdx !in mutable.indices) return@mutateCurrentLayers list
+            val item = mutable.removeAt(idx)
+            mutable.add(targetIdx, item)
+            mutable
+        }
+    }
+
+    fun moveLayerByDelta(layerId: String, deltaStackSteps: Int) {
+        if (deltaStackSteps == 0) return
+        mutateCurrentLayers { list ->
+            val mutable = list.toMutableList()
+            val idx = mutable.indexOfFirst { it.id == layerId }
+            if (idx < 0) return@mutateCurrentLayers list
+            val targetIdx = (idx + deltaStackSteps).coerceIn(0, mutable.lastIndex)
+            if (targetIdx == idx) return@mutateCurrentLayers list
+            val item = mutable.removeAt(idx)
+            mutable.add(targetIdx, item)
+            mutable
+        }
+    }
+
+    fun copySelectedLayer() {
+        val layer = _uiState.value.primarySelectedLayer ?: return
+        clipboardLayer = layer
+        _uiState.update { it.copy(hasClipboardLayer = true) }
+        showSnackbar("Copied layer \"${layer.name}\"")
+    }
+
+    fun pasteLayer() {
+        val src = clipboardLayer ?: return
+        val cloned = cloneLayerWithNewIds(src).copy(name = "${src.name} Pasted")
+        insertLayer(cloned)
+        showSnackbar("Pasted layer \"${cloned.name}\"")
+    }
+
+    fun copySelectedEffectsAndStyle() {
+        val layer = _uiState.value.primarySelectedLayer ?: return
+        clipboardEffects = layer.effects
+        clipboardStyle = layer.fillStyle to layer.strokeShadowGlow
+        _uiState.update { it.copy(hasClipboardEffects = true) }
+        showSnackbar("Copied ${layer.effects.size} effect(s) & style")
+    }
+
+    fun pasteEffectsAndStyleToSelected() {
+        val fx = clipboardEffects ?: return
+        val style = clipboardStyle
+        val ids = _uiState.value.selectedLayerIds
+        if (ids.isEmpty()) return
+        mutateCurrentLayers { list ->
+            list.map { l ->
+                if (l.id in ids) {
+                    val copiedFx = fx.map { it.copy(id = UUID.randomUUID().toString()) }
+                    l.copy(
+                        effects = l.effects + copiedFx,
+                        fillStyle = style?.first ?: l.fillStyle,
+                        strokeShadowGlow = style?.second ?: l.strokeShadowGlow
+                    )
+                } else l
+            }
+        }
+        showSnackbar("Pasted effects & style to ${ids.size} layer(s)")
+    }
+
+    fun saveSelectedAsElement() {
+        val layer = _uiState.value.primarySelectedLayer ?: return
+        val elem = SavedElementItem(
+            name = layer.name,
+            category = layer.type.label,
+            accentColor = layer.fillStyle.primaryColor.baseColor,
+            layer = cloneLayerWithNewIds(layer)
+        )
+        viewModelScope.launch {
+            repository.saveElement(elem)
+            showSnackbar("Saved \"${layer.name}\" to Elements")
+        }
+    }
+
+    // ==================== LAYER PROPERTY & KEYFRAME MUTATIONS ====================
+
+    fun updateSelectedLayer(recordUndo: Boolean = true, updater: (LayerNode) -> LayerNode) {
+        val id = _uiState.value.selectedLayerIds.firstOrNull() ?: return
+        mutateCurrentLayers(recordUndo = recordUndo) { list ->
+            list.map { if (it.id == id) updater(it) else it }
+        }
+    }
+
+    fun setParentForSelected(parentId: String?) {
+        val currentLayers = _uiState.value.currentTimelineLayers
+        val child = _uiState.value.primarySelectedLayer ?: return
+        if (RiggingSolver.wouldCreateCycle(child.id, parentId, currentLayers)) {
+            showSnackbar("Cannot create circular parent link")
+            return
+        }
+        updateSelectedLayer { it.copy(parentId = parentId) }
+        val parentName = currentLayers.firstOrNull { it.id == parentId }?.name ?: "None"
+        showSnackbar("Parent set to $parentName")
+    }
+
+    fun dragSelectedLayerOnCanvas(dxProjectPx: Float, dyProjectPx: Float) {
+        val sel = _uiState.value.primarySelectedLayer ?: return
+        if (sel.locked) return
+        val t = _uiState.value.playheadMs
+        updateSelectedLayer(recordUndo = false) { l ->
+            val curX = l.transform.posX.evaluate(t)
+            val curY = l.transform.posY.evaluate(t)
+            l.copy(
+                transform = l.transform.copy(
+                    posX = l.transform.posX.setValueAt(t, curX + dxProjectPx),
+                    posY = l.transform.posY.setValueAt(t, curY + dyProjectPx)
+                )
+            )
+        }
+    }
+
+    fun scaleSelectedLayerOnCanvas(scaleDelta: Float) {
+        val sel = _uiState.value.primarySelectedLayer ?: return
+        if (sel.locked) return
+        val t = _uiState.value.playheadMs
+        updateSelectedLayer(recordUndo = false) { l ->
+            val sx = (l.transform.scaleX.evaluate(t) + scaleDelta).coerceIn(0.1f, 5f)
+            val sy = if (l.transform.lockScaleAspect) sx else (l.transform.scaleY.evaluate(t) + scaleDelta).coerceIn(0.1f, 5f)
+            l.copy(
+                transform = l.transform.copy(
+                    scaleX = l.transform.scaleX.setValueAt(t, sx),
+                    scaleY = l.transform.scaleY.setValueAt(t, sy)
+                )
+            )
+        }
+    }
+
+    fun rotateSelectedLayerOnCanvas(degDelta: Float) {
+        val sel = _uiState.value.primarySelectedLayer ?: return
+        if (sel.locked) return
+        val t = _uiState.value.playheadMs
+        updateSelectedLayer(recordUndo = false) { l ->
+            val rot = (l.transform.rotation.evaluate(t) + degDelta).coerceIn(-720f, 720f)
+            l.copy(
+                transform = l.transform.copy(
+                    rotation = l.transform.rotation.setValueAt(t, rot)
+                )
+            )
+        }
+    }
+
+    fun openEasingEditor(title: String, curve: EasingCurve, onApply: (EasingCurve) -> Unit) {
+        _uiState.update { it.copy(easingTarget = EasingEditTarget(title, curve, onApply)) }
+    }
+
+    fun closeEasingEditor() {
+        _uiState.update { it.copy(easingTarget = null) }
+    }
+
+    // ==================== VECTOR POINT EDITING ====================
+
+    fun selectVectorPoint(pointId: String?) {
+        _uiState.update { it.copy(selectedVectorPointId = pointId) }
+    }
+
+    fun updateVectorPoint(pointId: String, updater: (VectorPoint) -> VectorPoint) {
+        updateSelectedLayer(recordUndo = false) { layer ->
+            val vd = layer.vectorData ?: return@updateSelectedLayer layer
+            layer.copy(vectorData = vd.copy(points = vd.points.map { if (it.id == pointId) updater(it) else it }))
+        }
+    }
+
+    fun addVectorPoint(nx: Float, ny: Float) {
+        val newPt = VectorPoint(x = nx.coerceIn(-1f, 1f), y = ny.coerceIn(-1f, 1f), handleInX = -0.12f, handleOutX = 0.12f)
+        updateSelectedLayer { layer ->
+            val vd = layer.vectorData ?: VectorPathData(emptyList())
+            layer.copy(vectorData = vd.copy(points = vd.points + newPt))
+        }
+        _uiState.update { it.copy(selectedVectorPointId = newPt.id) }
+    }
+
+    fun deleteSelectedVectorPoint() {
+        val ptId = _uiState.value.selectedVectorPointId ?: return
+        updateSelectedLayer { layer ->
+            val vd = layer.vectorData ?: return@updateSelectedLayer layer
+            if (vd.points.size <= 2) return@updateSelectedLayer layer
+            layer.copy(vectorData = vd.copy(points = vd.points.filterNot { it.id == ptId }))
+        }
+        _uiState.update { it.copy(selectedVectorPointId = null) }
+    }
+
+    fun toggleVectorClosed() {
+        updateSelectedLayer { layer ->
+            val vd = layer.vectorData ?: return@updateSelectedLayer layer
+            layer.copy(vectorData = vd.copy(closed = !vd.closed))
+        }
+    }
+
+    // ==================== EFFECTS STACK ====================
+
+    fun addEffectToSelected(definition: EffectDefinition) {
+        val instance = definition.createInstance()
+        updateSelectedLayer { layer ->
+            layer.copy(effects = layer.effects + instance)
+        }
+        _uiState.update { it.copy(showEffectsBrowser = false, activeInspectorTab = InspectorTab.EFFECTS, showInspector = true) }
+        showSnackbar("Added ${definition.name}")
+    }
+
+    fun updateEffect(effectId: String, recordUndo: Boolean = false, updater: (EffectInstance) -> EffectInstance) {
+        updateSelectedLayer(recordUndo = recordUndo) { layer ->
+            layer.copy(effects = layer.effects.map { if (it.id == effectId) updater(it) else it })
+        }
+    }
+
+    fun removeEffect(effectId: String) {
+        updateSelectedLayer { layer ->
+            layer.copy(effects = layer.effects.filterNot { it.id == effectId })
+        }
+    }
+
+    fun moveEffect(effectId: String, moveUp: Boolean) {
+        updateSelectedLayer { layer ->
+            val list = layer.effects.toMutableList()
+            val idx = list.indexOfFirst { it.id == effectId }
+            if (idx < 0) return@updateSelectedLayer layer
+            val target = if (moveUp) idx - 1 else idx + 1
+            if (target !in list.indices) return@updateSelectedLayer layer
+            val item = list.removeAt(idx)
+            list.add(target, item)
+            layer.copy(effects = list)
+        }
+    }
+
+    /**
+     * Multi-instance effect stacking: clones an existing effect instance with a brand-new unique ID
+     * and independent keyframeable parameters directly below the original.
+     */
+    fun duplicateEffect(effectId: String) {
+        val sel = _uiState.value.primarySelectedLayer ?: return
+        val src = sel.effects.firstOrNull { it.id == effectId } ?: return
+        val defName = EffectCatalog.findById(src.definitionId)?.name ?: "Effect"
+        val clonedParams = src.params.mapValues { (_, prop) ->
+            prop.copy(keyframes = prop.keyframes.map { it.copy(id = UUID.randomUUID().toString()) })
+        }
+        val copy = src.copy(
+            id = UUID.randomUUID().toString(),
+            params = clonedParams,
+            colors = src.colors.toMap()
+        )
+        updateSelectedLayer { layer ->
+            val list = layer.effects.toMutableList()
+            val idx = list.indexOfFirst { it.id == effectId }
+            if (idx >= 0) list.add(idx + 1, copy) else list.add(copy)
+            layer.copy(effects = list)
+        }
+        showSnackbar("Stacked another $defName")
+    }
+
+    // ==================== VIDEO EDITING & SPEED / VELOCITY TOOLS ====================
+
+    fun setVideoConstantSpeed(newSpeed: Float, adjustDuration: Boolean = true) {
+        val clamped = newSpeed.coerceIn(0.1f, 10f)
+        val layer = _uiState.value.primarySelectedLayer ?: return
+        val md = layer.mediaData ?: return
+        val proj = _uiState.value.activeProject ?: return
+        val newDur = if (adjustDuration) {
+            val availSrc = (md.mediaDurationMs - md.mediaTrimOffsetMs).coerceAtLeast(300L)
+            (availSrc / clamped).roundToLong().coerceIn(250L, 120_000L)
+        } else {
+            (layer.endTimeMs - layer.startTimeMs).coerceAtLeast(250L)
+        }
+        val newEnd = layer.startTimeMs + newDur
+        mutateProject(recordUndo = false) { p ->
+            val updatedLayers = p.layers.map { l ->
+                if (l.id == layer.id) {
+                    l.copy(
+                        endTimeMs = newEnd,
+                        mediaData = md.copy(speed = clamped, useVelocityCurve = false, timeRemapEnabled = false)
+                    )
+                } else l
+            }
+            p.copy(durationMs = max(p.durationMs, newEnd), layers = updatedLayers)
+        }
+    }
+
+    fun toggleVideoReverse() {
+        val layer = _uiState.value.primarySelectedLayer ?: return
+        val nextRev = !(layer.mediaData?.reverse ?: false)
+        updateSelectedLayer { l ->
+            l.copy(mediaData = l.mediaData?.copy(reverse = nextRev))
+        }
+        showSnackbar(if (nextRev) "Video reversed" else "Normal forward playback")
+    }
+
+    fun insertFreezeFrameAtPlayhead() {
+        val layer = _uiState.value.primarySelectedLayer ?: return
+        val md = layer.mediaData ?: return
+        val proj = _uiState.value.activeProject ?: return
+        val t = _uiState.value.playheadMs.coerceIn(layer.startTimeMs, layer.endTimeMs)
+        val srcMs = TwixtorVideoEngine.resolveSourceTimestamp(layer, t).sourceTimeMs.roundToLong().coerceIn(0L, md.mediaDurationMs)
+        val holdMs = 1500L
+        val freezeLayer = cloneLayerWithNewIds(layer).copy(
+            name = "${layer.name} (Freeze)",
+            startTimeMs = t,
+            endTimeMs = t + holdMs,
+            mediaData = md.copy(freezeFrameTimeMs = srcMs, muteAudio = true)
+        )
+        mutateProject { p ->
+            p.copy(
+                durationMs = max(p.durationMs, t + holdMs),
+                layers = p.layers + freezeLayer
+            )
+        }
+        _uiState.update { it.copy(selectedLayerIds = setOf(freezeLayer.id)) }
+        showSnackbar("Inserted 1.5s Freeze Frame at %.2fs".format(srcMs / 1000f))
+    }
+
+    fun extractAudioFromSelectedVideo() {
+        val layer = _uiState.value.primarySelectedLayer ?: return
+        val md = layer.mediaData ?: return
+        if (layer.type != LayerType.VIDEO) return
+        val uri = runCatching { Uri.parse(md.uriString) }.getOrNull()
+        val waveform = if (uri != null && md.uriString.isNotBlank()) {
+            mediaCache.generateWaveformPeaks(uri)
+        } else {
+            List(48) { 0.4f }
+        }
+        val audioLayer = LayerNode(
+            name = "${layer.name} (Audio)",
+            type = LayerType.AUDIO,
+            startTimeMs = layer.startTimeMs,
+            endTimeMs = layer.endTimeMs,
+            mediaData = md.copy(
+                muteAudio = false,
+                waveformSamples = waveform
+            )
+        )
+        mutateCurrentLayers { list ->
+            list.map { l ->
+                if (l.id == layer.id) l.copy(mediaData = md.copy(muteAudio = true)) else l
+            } + audioLayer
+        }
+        _uiState.update { it.copy(selectedLayerIds = setOf(audioLayer.id)) }
+        showSnackbar("Extracted audio track & muted source clip")
+    }
+
+    fun slipVideoContent(offsetMs: Long) {
+        updateSelectedLayer(recordUndo = false) { l ->
+            val cur = l.mediaData ?: return@updateSelectedLayer l
+            val maxOff = (cur.mediaDurationMs - 300L).coerceAtLeast(0L)
+            l.copy(mediaData = cur.copy(mediaTrimOffsetMs = offsetMs.coerceIn(0L, maxOff)))
+        }
+    }
+
+    fun trimSelectedLayerToPlayhead(trimStart: Boolean) {
+        val layer = _uiState.value.primarySelectedLayer ?: return
+        val t = _uiState.value.playheadMs
+        if (trimStart) {
+            if (t >= layer.endTimeMs - 150L) {
+                showSnackbar("Playhead must be before clip end")
+                return
+            }
+            val delta = (t - layer.startTimeMs).coerceAtLeast(0L)
+            updateSelectedLayer { l ->
+                l.copy(
+                    startTimeMs = t,
+                    mediaData = l.mediaData?.let { md ->
+                        md.copy(mediaTrimOffsetMs = (md.mediaTrimOffsetMs + (delta * md.speed).roundToLong()).coerceAtLeast(0L))
+                    }
+                )
+            }
+            showSnackbar("Trimmed clip start to playhead")
+        } else {
+            if (t <= layer.startTimeMs + 150L) {
+                showSnackbar("Playhead must be after clip start")
+                return
+            }
+            updateSelectedLayer { l -> l.copy(endTimeMs = t) }
+            showSnackbar("Trimmed clip end to playhead")
+        }
+    }
+
+    fun flipSelectedMedia(horizontal: Boolean) {
+        updateSelectedLayer { l ->
+            val cur = l.mediaData ?: return@updateSelectedLayer l
+            l.copy(
+                mediaData = if (horizontal) cur.copy(flipH = !cur.flipH) else cur.copy(flipV = !cur.flipV)
+            )
+        }
+    }
+
+    fun fitOrFillSelectedMedia(fill: Boolean) {
+        val proj = _uiState.value.activeProject ?: return
+        val layer = _uiState.value.primarySelectedLayer ?: return
+        val md = layer.mediaData
+        val uri = md?.uriString?.takeIf { it.isNotBlank() }?.let { runCatching { Uri.parse(it) }.getOrNull() }
+        val isVideo = layer.type == LayerType.VIDEO
+        val t = _uiState.value.playheadMs
+
+        viewModelScope.launch {
+            val info = withContext(Dispatchers.IO) {
+                uri?.let { mediaCache.probeMediaInfo(it, isVideo) }
+            }
+            val srcW = (info?.width ?: layer.baseWidth.toInt()).coerceAtLeast(1).toFloat()
+            val srcH = (info?.height ?: layer.baseHeight.toInt()).coerceAtLeast(1).toFloat()
+            val scaleX = proj.width / srcW
+            val scaleY = proj.height / srcH
+            val factor = if (fill) max(scaleX, scaleY) else min(scaleX, scaleY)
+            val newW = (srcW * factor).coerceIn(64f, proj.width * 3f)
+            val newH = (srcH * factor).coerceIn(64f, proj.height * 3f)
+            updateSelectedLayer { l ->
+                l.copy(
+                    baseWidth = newW,
+                    baseHeight = newH,
+                    transform = l.transform.copy(
+                        posX = l.transform.posX.setValueAt(t, 0f),
+                        posY = l.transform.posY.setValueAt(t, 0f),
+                        scaleX = l.transform.scaleX.setValueAt(t, 1f),
+                        scaleY = l.transform.scaleY.setValueAt(t, 1f)
+                    )
+                )
+            }
+            showSnackbar(if (fill) "Filled canvas frame" else "Fitted to canvas frame")
+        }
+    }
+
+    fun replaceSelectedLayerMedia(uri: Uri, isVideo: Boolean) {
+        val ctx = getApplication<Application>()
+        runCatching {
+            ctx.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        val proj = _uiState.value.activeProject ?: return
+        _uiState.update { it.copy(showReplaceMediaType = null) }
+
+        viewModelScope.launch {
+            val (name, info) = withContext(Dispatchers.IO) {
+                val n = mediaCache.resolveDisplayName(uri, if (isVideo) "Video Clip" else "Image")
+                val probed = mediaCache.probeMediaInfo(uri, isVideo)
+                n to probed
+            }
+            val dur = if (isVideo) (info?.durationMs ?: 5000L).coerceIn(300L, 120_000L) else 4500L
+            val natW = (info?.width ?: proj.width).coerceAtLeast(1).toFloat()
+            val natH = (info?.height ?: proj.height).coerceAtLeast(1).toFloat()
+            val fitScale = min(proj.width.toFloat() / natW, proj.height.toFloat() / natH)
+            val fittedW = (natW * fitScale).coerceIn(64f, proj.width * 2f)
+            val fittedH = (natH * fitScale).coerceIn(64f, proj.height * 2f)
+
+            updateSelectedLayer { l ->
+                val cur = l.mediaData ?: MediaLayerData()
+                l.copy(
+                    name = name.substringBeforeLast('.').take(24),
+                    baseWidth = fittedW,
+                    baseHeight = fittedH,
+                    mediaData = cur.copy(
+                        uriString = uri.toString(),
+                        displayName = name,
+                        mediaDurationMs = dur,
+                        mediaTrimOffsetMs = 0L,
+                        freezeFrameTimeMs = null
+                    )
+                )
+            }
+            showSnackbar("Replaced media with \"$name\"")
+        }
+    }
+
+    fun applyVelocityRampPreset(presetName: String) {
+        val layer = _uiState.value.primarySelectedLayer ?: return
+        val s = layer.startTimeMs
+        val d = (layer.endTimeMs - layer.startTimeMs).coerceAtLeast(400L)
+        val ease = EasingCurve(EasingPreset.EASE_IN_OUT, 0.42f, 0f, 0.58f, 1f)
+        fun kf(frac: Float, spd: Float) = Keyframe(timeMs = s + (d * frac).toLong(), value = spd, easingToNext = ease)
+
+        val kfs = when (presetName) {
+            "Montage" -> listOf(kf(0f, 0.4f), kf(0.22f, 3.8f), kf(0.45f, 0.35f), kf(0.72f, 4.2f), kf(1f, 0.5f))
+            "Hero" -> listOf(kf(0f, 3.5f), kf(0.30f, 0.25f), kf(0.70f, 0.25f), kf(1f, 3.8f))
+            "Bullet" -> listOf(kf(0f, 5.5f), kf(0.18f, 0.15f), kf(0.65f, 0.2f), kf(0.85f, 4.5f), kf(1f, 1.0f))
+            "Jump Cut" -> listOf(kf(0f, 1.0f), kf(0.32f, 6.5f), kf(0.42f, 0.4f), kf(0.75f, 6.5f), kf(1f, 1.0f))
+            "Flash In" -> listOf(kf(0f, 6.0f), kf(0.25f, 0.6f), kf(0.6f, 0.9f), kf(1f, 1.0f))
+            "Flash Out" -> listOf(kf(0f, 1.0f), kf(0.45f, 0.8f), kf(0.75f, 0.5f), kf(1f, 6.0f))
+            else -> listOf(kf(0f, 1f), kf(0.5f, 1f), kf(1f, 1f))
+        }
+        updateSelectedLayer { l ->
+            val cur = l.mediaData ?: return@updateSelectedLayer l
+            l.copy(
+                mediaData = cur.copy(
+                    useVelocityCurve = true,
+                    timeRemapEnabled = false,
+                    velocityCurve = AnimatedProperty(baseValue = kfs.first().value, keyframes = kfs)
+                )
+            )
+        }
+        showSnackbar("Applied $presetName velocity ramp")
+    }
+
+    // ==================== CUSTOM FONTS & PROJECT PACKAGES (XML / JSON) ====================
+
+    fun importCustomFont(uri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val res = fontManager.importFont(uri)
+            withContext(Dispatchers.Main) {
+                res.onSuccess { opt ->
+                    _uiState.update { it.copy(availableFonts = fontManager.listAllFonts()) }
+                    updateSelectedLayer { l ->
+                        l.textData?.let { td ->
+                            l.copy(textData = td.copy(fontName = opt.displayName, customFontPath = opt.customPath))
+                        } ?: l
+                    }
+                    showSnackbar("Imported font \"${opt.displayName}\"")
+                }.onFailure {
+                    showSnackbar("Could not load font file (.ttf/.otf)")
+                }
+            }
+        }
+    }
+
+    fun exportProjectPackageToUri(uri: Uri, asXml: Boolean, projectOverride: Project? = null) {
+        val project = projectOverride ?: _uiState.value.activeProject ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val payload = if (asXml) ProjectSerializer.projectToXml(project) else ProjectSerializer.projectToJson(project)
+                getApplication<Application>().contentResolver.openOutputStream(uri)?.use { os ->
+                    os.write(payload.toByteArray(Charsets.UTF_8))
+                } ?: error("Cannot write file")
+            }.onSuccess {
+                withContext(Dispatchers.Main) {
+                    showSnackbar("Exported \"${project.name}\" (${if (asXml) ".xml" else ".json"})")
+                }
+            }.onFailure { err ->
+                withContext(Dispatchers.Main) {
+                    showSnackbar("Package export failed: ${err.message}")
+                }
+            }
+        }
+    }
+
+    fun prepareXmlShareUri(project: Project, onReady: (Uri, String) -> Unit) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val ctx = getApplication<Application>()
+                val dir = File(ctx.cacheDir, "xml_exports").apply { mkdirs() }
+                val safeName = project.name.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "AfterEffects_Project" }
+                val fileName = "${safeName}.xml"
+                val outFile = File(dir, fileName)
+                outFile.writeText(ProjectSerializer.projectToXml(project), Charsets.UTF_8)
+                val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", outFile)
+                uri to fileName
+            }.onSuccess { (uri, name) ->
+                withContext(Dispatchers.Main) { onReady(uri, name) }
+            }.onFailure { err ->
+                withContext(Dispatchers.Main) { showSnackbar("XML share failed: ${err.message}") }
+            }
+        }
+    }
+
+    fun importProjectPackageFromUri(uri: Uri) {
+        viewModelScope.launch {
+            val outcome: Result<XmlImportResult> = withContext(Dispatchers.IO) {
+                try {
+                    val ctx = getApplication<Application>()
+                    val displayName = runCatching {
+                        mediaCache.resolveDisplayName(uri, "Imported XML Project")
+                            .substringBeforeLast('.')
+                            .ifBlank { "Imported XML Project" }
+                    }.getOrDefault("Imported XML Project")
+
+                    val rawBytes = ctx.contentResolver.openInputStream(uri)?.use { stream ->
+                        val maxBytes = 15 * 1024 * 1024 // 15 MB safety guard against OOM
+                        val buffer = ByteArray(16 * 1024)
+                        val out = java.io.ByteArrayOutputStream()
+                        var total = 0
+                        while (true) {
+                            val read = stream.read(buffer)
+                            if (read <= 0) break
+                            total += read
+                            if (total > maxBytes) {
+                                throw IllegalArgumentException("XML file exceeds 15 MB limit.")
+                            }
+                            out.write(buffer, 0, read)
+                        }
+                        out.toByteArray()
+                    } ?: throw IllegalArgumentException("Cannot open selected file.")
+
+                    val rawText = String(rawBytes, Charsets.UTF_8)
+                    val parsed = XmlProjectImporter.importFromString(rawText, fallbackName = displayName)
+                    val safeProj = XmlProjectImporter.sanitizeProject(parsed.project)
+
+                    // Generate initial thumbnail safely on IO/Default before opening
+                    val thumbPath = runCatching {
+                        ThumbnailManager.captureProjectThumbnail(ctx, safeProj, renderEngine, 0L, true)
+                    }.getOrNull()
+                    val finalProj = if (thumbPath != null) safeProj.copy(thumbnailPath = thumbPath) else safeProj
+
+                    repository.saveProject(finalProj)
+                    Result.success(parsed.copy(project = finalProj))
+                } catch (t: Throwable) {
+                    Result.failure(t)
+                }
+            }
+
+            withContext(Dispatchers.Main) {
+                outcome.onSuccess { result ->
+                    try {
+                        openProject(result.project, importBanner = result.summaryBanner)
+                        showSnackbar(result.summaryBanner)
+                    } catch (t: Throwable) {
+                        showSnackbar("Opened project with warnings: ${t.message ?: "check layers"}")
+                    }
+                }.onFailure { err ->
+                    val reason = err.message?.take(120)?.ifBlank { "Invalid or unsupported XML format" }
+                        ?: "Invalid or unsupported XML format"
+                    showSnackbar("XML Import Error: $reason")
+                }
+            }
+        }
+    }
+
+    // ==================== EXPORT ENGINE ====================
+
+    fun startExport(
+        format: ExportFormat,
+        resolution: ResolutionPreset,
+        fps: Int,
+        quality: Float = 0.8f
+    ) {
+        val project = _uiState.value.activeProject ?: return
+        exportJob?.cancel()
+        val estFrames = when (format) {
+            ExportFormat.STILL_FRAME -> 1
+            ExportFormat.ANIMATED_GIF -> ((project.durationMs / 1000.0) * fps.coerceIn(8, 20)).toInt().coerceIn(1, 150)
+            ExportFormat.PNG_SEQUENCE -> ((project.durationMs / 1000.0) * fps).toInt().coerceIn(1, 300)
+            ExportFormat.MP4_VIDEO -> ((project.durationMs / 1000.0) * fps.coerceIn(12, 60)).toInt().coerceIn(1, 3600)
+        }
+        _uiState.update {
+            it.copy(
+                isPlaying = false,
+                exportState = ExportUiState.Running(0f, 0, estFrames, "Preparing renderer...")
+            )
+        }
+        exportJob = viewModelScope.launch {
+            runCatching {
+                exportEngine.export(
+                    project = project,
+                    format = format,
+                    resolution = resolution,
+                    fps = fps,
+                    quality = quality,
+                    currentTimeMs = _uiState.value.playheadMs
+                ) { prog, curFrame, totalFrames, msg ->
+                    _uiState.update {
+                        it.copy(
+                            exportState = ExportUiState.Running(prog, curFrame, totalFrames, msg)
+                        )
+                    }
+                }
+            }.onSuccess { result ->
+                _uiState.update { it.copy(exportState = ExportUiState.Success(result)) }
+                captureCurrentFrameAsThumbnail(showToast = false)
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(exportState = ExportUiState.Error(err.message ?: "Export cancelled or failed"))
+                }
+            }
+        }
+    }
+
+    fun cancelExport() {
+        exportJob?.cancel()
+        _uiState.update { it.copy(exportState = ExportUiState.Idle, isSavingToGallery = false) }
+    }
+
+    fun saveCurrentExportToGallery() {
+        val success = _uiState.value.exportState as? ExportUiState.Success ?: return
+        if (success.result.savedToGallery) {
+            showSnackbar("Already saved to ${success.result.displayPath}")
+            return
+        }
+        _uiState.update { it.copy(isSavingToGallery = true) }
+        viewModelScope.launch {
+            runCatching {
+                exportEngine.saveToGallery(success.result)
+            }.onSuccess { saved ->
+                _uiState.update {
+                    it.copy(
+                        exportState = ExportUiState.Success(saved),
+                        isSavingToGallery = false
+                    )
+                }
+                showSnackbar("Saved to ${saved.displayPath}")
+            }.onFailure { err ->
+                _uiState.update { it.copy(isSavingToGallery = false) }
+                showSnackbar("Could not save to Gallery: ${err.message}")
+            }
+        }
+    }
+
+    fun prepareExportShareUri(onReady: (Uri, String, String) -> Unit) {
+        val success = _uiState.value.exportState as? ExportUiState.Success ?: return
+        val existingUri = success.result.uri
+        if (existingUri != null && existingUri.scheme == "content") {
+            onReady(existingUri, success.result.mimeType, success.result.fileName)
+            return
+        }
+        _uiState.update { it.copy(isSavingToGallery = true) }
+        viewModelScope.launch {
+            runCatching {
+                exportEngine.saveToGallery(success.result)
+            }.onSuccess { saved ->
+                _uiState.update {
+                    it.copy(
+                        exportState = ExportUiState.Success(saved),
+                        isSavingToGallery = false
+                    )
+                }
+                val uri = saved.uri
+                if (uri != null) {
+                    onReady(uri, saved.mimeType, saved.fileName)
+                } else {
+                    showSnackbar("Unable to prepare shareable file")
+                }
+            }.onFailure { err ->
+                _uiState.update { it.copy(isSavingToGallery = false) }
+                showSnackbar("Share failed: ${err.message}")
+            }
+        }
+    }
+
+    // ==================== CRISP NATIVE HD LIVE PREVIEW RENDERER ====================
+
+    fun updatePreviewViewport(widthPx: Int, heightPx: Int, zoom: Float) {
+        val w = widthPx.coerceIn(240, 2160)
+        val h = heightPx.coerceIn(240, 2160)
+        val z = zoom.coerceIn(0.25f, 5f)
+        val significant = abs(w - viewportWidthPx) > 96 || abs(h - viewportHeightPx) > 96 || abs(z - viewportZoom) > 0.35f
+        viewportWidthPx = w
+        viewportHeightPx = h
+        viewportZoom = z
+        if (significant && !_uiState.value.isPlaying) {
+            requestPreviewRender()
+        }
+    }
+
+    fun togglePreviewQuality() {
+        val next = if (_uiState.value.previewQuality == PreviewQuality.FULL_HD) {
+            PreviewQuality.BALANCED
+        } else {
+            PreviewQuality.FULL_HD
+        }
+        _uiState.update { it.copy(previewQuality = next) }
+        showSnackbar("Preview Quality: ${next.label} (${next.maxLongEdge}p)")
+        requestPreviewRender()
+    }
+
+    private fun requestPreviewRender() {
+        if (_uiState.value.activeProject == null) return
+        renderRequests.tryEmit(++renderRequestSeq)
+    }
+
+    fun showSnackbar(msg: String) {
+        _uiState.update { it.copy(snackbarMessage = msg) }
+    }
+
+    fun consumeSnackbar() {
+        _uiState.update { it.copy(snackbarMessage = null) }
+    }
+
+    private fun cloneLayerWithNewIds(layer: LayerNode): LayerNode = layer.copy(
+        id = UUID.randomUUID().toString(),
+        parentId = null,
+        textData = layer.textData?.let { td ->
+            td.copy(animators = td.animators.map { it.copy(id = UUID.randomUUID().toString()) })
+        },
+        effects = layer.effects.map { it.copy(id = UUID.randomUUID().toString()) },
+        children = layer.children.map { cloneLayerWithNewIds(it) }
+    )
+
+    override fun onCleared() {
+        super.onCleared()
+        saveDebounceJob?.cancel()
+        thumbnailJob?.cancel()
+        audioSync.releaseAll()
+        renderEngine.clearRenderCache()
+        mediaCache.clear()
+    }
+
+    companion object {
+        fun formatTimecode(timeMs: Long, fps: Int): String {
+            val totalSec = timeMs / 1000L
+            val mins = totalSec / 60L
+            val secs = totalSec % 60L
+            val frames = ((timeMs % 1000L) * fps / 1000L).toInt().coerceIn(0, (fps - 1).coerceAtLeast(0))
+            return "%02d:%02d:%02d".format(mins, secs, frames)
+        }
+    }
+}

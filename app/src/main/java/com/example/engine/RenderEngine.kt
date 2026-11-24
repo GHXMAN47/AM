@@ -1,0 +1,1480 @@
+package com.example.engine
+
+import android.graphics.*
+import android.os.Build
+import com.example.data.FontManager
+import com.example.data.MediaCache
+import com.example.model.*
+import kotlin.math.*
+
+/**
+ * Unified, lightweight, crash-free multi-layer compositor used identically by both the
+ * live Interactive Preview Canvas (at proxy resolution) and the Export Engine (at full 720p/1080p/4K).
+ */
+class RenderEngine(
+    private val mediaCache: MediaCache,
+    private val fontManager: FontManager
+) {
+
+    private val bakedLayerCacheLock = Any()
+    private val bakedLayerCache = object : android.util.LruCache<String, Bitmap>(20 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap): Int = (value.byteCount / 1024).coerceAtLeast(1)
+    }
+
+    fun clearRenderCache() {
+        synchronized(bakedLayerCacheLock) {
+            bakedLayerCache.evictAll()
+        }
+    }
+
+    fun beginExportSession() {
+        mediaCache.beginExportSession()
+    }
+
+    fun endExportSession() {
+        mediaCache.endExportSession()
+    }
+
+    fun renderFrame(
+        project: Project,
+        timeMs: Long,
+        outWidth: Int,
+        outHeight: Int,
+        drawTransparentChecker: Boolean = true,
+        useCamera: Boolean = true,
+        interactiveFastPath: Boolean = false,
+        isExport: Boolean = false,
+        shouldCancel: () -> Boolean = { false }
+    ): Bitmap {
+        val w = outWidth.coerceIn(64, 3840)
+        val h = outHeight.coerceIn(64, 3840)
+        val scaleToProject = w.toFloat() / project.width.coerceAtLeast(1)
+
+        val masterBitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val masterCanvas = Canvas(masterBitmap)
+
+        // 1. Background
+        val customBg = project.customBackgroundColor
+        when {
+            project.background == BackgroundStyle.TRANSPARENT -> {
+                if (drawTransparentChecker) drawCheckerboard(masterCanvas, w, h)
+                else masterCanvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+            }
+            customBg != null -> masterCanvas.drawColor(customBg.toInt())
+            project.background == BackgroundStyle.BLACK -> masterCanvas.drawColor(Color.BLACK)
+            project.background == BackgroundStyle.WHITE -> masterCanvas.drawColor(Color.WHITE)
+        }
+
+        // 2. Active Virtual Camera 3D (toggleable via preview HUD)
+        val activeCamera = if (useCamera) {
+            VirtualCamera3D.resolveActiveCamera(project.layers, timeMs)
+        } else {
+            ActiveCameraState(enabled = false)
+        }
+        val layerMap = project.layers.associateBy { it.id }
+
+        // 3. Render bottom-to-top (list order 0 = bottommost, last = topmost)
+        for (layer in project.layers) {
+            if (shouldCancel()) break
+            if (!layer.isActiveAt(timeMs)) continue
+            if (layer.type == LayerType.AUDIO || layer.type == LayerType.NULL_ADJUSTMENT || layer.type == LayerType.CAMERA) {
+                continue
+            }
+            renderLayerIntoCanvas(
+                targetCanvas = masterCanvas,
+                targetBitmapSnapshot = masterBitmap,
+                layer = layer,
+                layerMap = layerMap,
+                project = project,
+                timeMs = timeMs,
+                scaleToProject = scaleToProject,
+                activeCamera = activeCamera,
+                canvasW = w,
+                canvasH = h,
+                interactiveFastPath = interactiveFastPath,
+                isExport = isExport,
+                shouldCancel = shouldCancel
+            )
+        }
+
+        return masterBitmap
+    }
+
+    private fun layerContentCacheKey(
+        layer: LayerNode,
+        timeMs: Long,
+        scaleToProject: Float,
+        canvasW: Int,
+        canvasH: Int
+    ): String {
+        val qScale = (scaleToProject * 1000f).roundToInt()
+        val contentHash = arrayOf(
+            layer.type,
+            layer.baseWidth,
+            layer.baseHeight,
+            layer.fillStyle,
+            layer.strokeShadowGlow,
+            layer.shapePreset,
+            layer.cornerRadius,
+            layer.vectorData,
+            layer.textData,
+            layer.mediaData,
+            layer.groupMaskMode,
+            layer.children,
+            layer.effects
+        ).contentHashCode()
+        return "${layer.id}_${timeMs}_${qScale}_${canvasW}x${canvasH}_$contentHash"
+    }
+
+    private fun renderLayerIntoCanvas(
+        targetCanvas: Canvas,
+        targetBitmapSnapshot: Bitmap,
+        layer: LayerNode,
+        layerMap: Map<String, LayerNode>,
+        project: Project,
+        timeMs: Long,
+        scaleToProject: Float,
+        activeCamera: ActiveCameraState,
+        canvasW: Int,
+        canvasH: Int,
+        interactiveFastPath: Boolean = false,
+        isExport: Boolean = false,
+        shouldCancel: () -> Boolean = { false }
+    ) {
+        if (shouldCancel()) return
+        val world = RiggingSolver.resolveWorldTransform(layer, layerMap, timeMs)
+        if (world.opacity <= 0.005f) return
+
+        val proj = VirtualCamera3D.project(world, activeCamera)
+        val hasCopyBg = layer.effects.any { it.enabled && it.definitionId == "copy_background" }
+        val hasTextExplosion = layer.effects.any { it.enabled && it.definitionId == "ae_text_explosion" }
+        val useFullFrameTextExplosion = hasTextExplosion && layer.type == LayerType.TEXT
+        val canUseCache = !isExport && !hasCopyBg && proj.dofBlurRadius <= 1.2f && proj.fogFactor <= 0.02f && canvasW <= 1920 && canvasH <= 1920
+        val cacheKey = if (canUseCache) layerContentCacheKey(layer, timeMs, scaleToProject, canvasW, canvasH) else null
+
+        var fromCache = false
+        var layerBmp: Bitmap? = if (interactiveFastPath && cacheKey != null) {
+            synchronized(bakedLayerCacheLock) {
+                bakedLayerCache.get(cacheKey)?.takeIf { !it.isRecycled }
+            }?.also { fromCache = true }
+        } else null
+
+        if (layerBmp == null) {
+            // Render layer content into an offscreen buffer (either full-frame for Copy Background / Group / Text Explosion, or local box)
+            var renderedBmp: Bitmap = when {
+                layer.type == LayerType.GROUP -> renderGroupUnit(
+                    group = layer,
+                    layerMap = layerMap,
+                    project = project,
+                    timeMs = timeMs,
+                    scaleToProject = scaleToProject,
+                    canvasW = canvasW,
+                    canvasH = canvasH,
+                    interactiveFastPath = interactiveFastPath,
+                    isExport = isExport,
+                    shouldCancel = shouldCancel
+                )
+                hasCopyBg -> {
+                    // Full-frame buffer so Copy Background samples exact canvas pixels seamlessly
+                    Bitmap.createBitmap(canvasW, canvasH, Bitmap.Config.ARGB_8888).also { bmp ->
+                        val c = Canvas(bmp)
+                        drawPrimitiveContent(
+                            canvas = c,
+                            layer = layer,
+                            timeMs = timeMs,
+                            w = canvasW.toFloat(),
+                            h = canvasH.toFloat(),
+                            scaleToProject = scaleToProject,
+                            fullFrame = true,
+                            interactiveFastPath = interactiveFastPath,
+                            isExport = isExport
+                        )
+                    }
+                }
+                useFullFrameTextExplosion -> {
+                    // Full-frame unclipped buffer so exploding letters/words/shards can fly across the entire viewport
+                    Bitmap.createBitmap(canvasW, canvasH, Bitmap.Config.ARGB_8888).also { bmp ->
+                        val c = Canvas(bmp)
+                        val boxW = layer.baseWidth * scaleToProject
+                        val boxH = layer.baseHeight * scaleToProject
+                        c.translate((canvasW - boxW) * 0.5f, (canvasH - boxH) * 0.5f)
+                        drawPrimitiveContent(
+                            canvas = c,
+                            layer = layer,
+                            timeMs = timeMs,
+                            w = boxW,
+                            h = boxH,
+                            scaleToProject = scaleToProject,
+                            fullFrame = false,
+                            interactiveFastPath = interactiveFastPath,
+                            isExport = isExport
+                        )
+                    }
+                }
+                else -> {
+                    val pad = computePadding(layer, timeMs, scaleToProject)
+                    val bw = ((layer.baseWidth * scaleToProject) + pad * 2).toInt().coerceIn(32, canvasW * 2)
+                    val bh = ((layer.baseHeight * scaleToProject) + pad * 2).toInt().coerceIn(32, canvasH * 2)
+                    Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888).also { bmp ->
+                        val c = Canvas(bmp)
+                        c.translate(pad, pad)
+                        drawPrimitiveContent(
+                            canvas = c,
+                            layer = layer,
+                            timeMs = timeMs,
+                            w = layer.baseWidth * scaleToProject,
+                            h = layer.baseHeight * scaleToProject,
+                            scaleToProject = scaleToProject,
+                            fullFrame = false,
+                            interactiveFastPath = interactiveFastPath,
+                            isExport = isExport
+                        )
+                    }
+                }
+            }
+
+            if (shouldCancel()) {
+                if (!renderedBmp.isRecycled) renderedBmp.recycle()
+                return
+            }
+
+            // Apply stacked 12-Category Effects in exact order
+            for (fx in layer.effects) {
+                if (shouldCancel()) {
+                    if (!renderedBmp.isRecycled) renderedBmp.recycle()
+                    return
+                }
+                if (!fx.enabled) continue
+                if (fx.definitionId in SKIP_PIXEL_EFFECTS) continue
+                if (fx.definitionId == "drawing_progress" && layer.type == LayerType.VECTOR_PATH) continue
+                if (fx.definitionId == "ae_text_explosion") {
+                    if (layer.type == LayerType.TEXT) continue
+                    val exploded = TextExplosionRenderer.processNonTextLayerExplosion(
+                        src = renderedBmp,
+                        fx = fx,
+                        timeMs = timeMs,
+                        scaleToProject = scaleToProject,
+                        outW = canvasW,
+                        outH = canvasH
+                    )
+                    if (exploded !== renderedBmp) {
+                        renderedBmp.recycle()
+                        renderedBmp = exploded
+                    }
+                    continue
+                }
+
+                val next = EffectProcessorAePro.process(renderedBmp, fx, timeMs, scaleToProject)
+                    ?: EffectProcessorCat1to6.process(renderedBmp, fx, timeMs, world.velocityX * scaleToProject, world.velocityY * scaleToProject)
+                    ?: EffectProcessorCat7to12.process(renderedBmp, fx, timeMs, targetBitmapSnapshot)
+                if (next != null && next !== renderedBmp) {
+                    renderedBmp.recycle()
+                    renderedBmp = next
+                }
+            }
+
+            // Apply Camera Depth-of-Field blur if out of focus plane
+            if (proj.dofBlurRadius > 1.2f && !hasCopyBg) {
+                val dofBlurred = EffectProcessorCore.fastBoxBlur(renderedBmp, proj.dofBlurRadius.toInt(), passes = 2)
+                if (dofBlurred !== renderedBmp) {
+                    renderedBmp.recycle()
+                    renderedBmp = dofBlurred
+                }
+            }
+
+            // Apply Atmospheric Fog tint if camera fog enabled and layer sits deep in Z
+            if (proj.fogFactor > 0.02f && !hasCopyBg) {
+                val fogged = applyAtmosphericFog(renderedBmp, activeCamera.fogColor.toInt(), proj.fogFactor)
+                renderedBmp.recycle()
+                renderedBmp = fogged
+            }
+
+            layerBmp = renderedBmp
+
+            // Store baked bitmap in LRU cache so subsequent 60fps transform drags reuse it instantaneously
+            if (cacheKey != null && !renderedBmp.isRecycled && renderedBmp.byteCount <= 8 * 1024 * 1024) {
+                synchronized(bakedLayerCacheLock) {
+                    bakedLayerCache.put(cacheKey, renderedBmp)
+                }
+                fromCache = true
+            }
+        }
+
+        val finalBmp = layerBmp
+        // Composite onto targetCanvas with transform, pivot, blend mode, and opacity
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+            alpha = (world.opacity * 255f).toInt().coerceIn(0, 255)
+            applyBlendMode(this, layer.blendMode)
+        }
+
+        targetCanvas.save()
+        val skewXRad = Math.toRadians(world.skewXDeg.toDouble())
+        val skewYRad = Math.toRadians(world.skewYDeg.toDouble())
+        val hasSkew = abs(world.skewXDeg) > 0.05f || abs(world.skewYDeg) > 0.05f
+        if (hasCopyBg || layer.type == LayerType.GROUP || useFullFrameTextExplosion) {
+            val cx = canvasW / 2f + proj.screenX * scaleToProject
+            val cy = canvasH / 2f + proj.screenY * scaleToProject
+            targetCanvas.translate(cx, cy)
+            targetCanvas.rotate(world.rotationDeg + proj.rotationDelta)
+            if (hasSkew) targetCanvas.skew(tan(skewXRad).toFloat(), tan(skewYRad).toFloat())
+            val totalSx = world.scaleX * if (hasCopyBg) 1f else proj.perspectiveScale
+            val totalSy = world.scaleY * if (hasCopyBg) 1f else proj.perspectiveScale
+            targetCanvas.scale(totalSx, totalSy)
+            targetCanvas.drawBitmap(finalBmp, -finalBmp.width / 2f, -finalBmp.height / 2f, paint)
+        } else {
+            val cx = canvasW / 2f + proj.screenX * scaleToProject
+            val cy = canvasH / 2f + proj.screenY * scaleToProject
+            val pivotPxX = layer.transform.pivotX * scaleToProject
+            val pivotPxY = layer.transform.pivotY * scaleToProject
+            targetCanvas.translate(cx + pivotPxX, cy + pivotPxY)
+            targetCanvas.rotate(world.rotationDeg + proj.rotationDelta)
+            if (hasSkew) targetCanvas.skew(tan(skewXRad).toFloat(), tan(skewYRad).toFloat())
+            targetCanvas.scale(world.scaleX * proj.perspectiveScale, world.scaleY * proj.perspectiveScale)
+            targetCanvas.translate(-pivotPxX - finalBmp.width / 2f, -pivotPxY - finalBmp.height / 2f)
+            targetCanvas.drawBitmap(finalBmp, 0f, 0f, paint)
+        }
+        targetCanvas.restore()
+        if (!fromCache && !finalBmp.isRecycled) {
+            finalBmp.recycle()
+        }
+    }
+
+    /**
+     * Renders a Layer GROUP as a single unified offscreen composite unit.
+     * Supports STANDARD, CLIPPING_MASK (top child reveals underlying children via DST_IN),
+     * and INVERTED_MASK (top child cuts out underlying children via DST_OUT).
+     */
+    private fun renderGroupUnit(
+        group: LayerNode,
+        layerMap: Map<String, LayerNode>,
+        project: Project,
+        timeMs: Long,
+        scaleToProject: Float,
+        canvasW: Int,
+        canvasH: Int,
+        interactiveFastPath: Boolean = false,
+        isExport: Boolean = false,
+        shouldCancel: () -> Boolean = { false }
+    ): Bitmap {
+        val groupBmp = Bitmap.createBitmap(canvasW, canvasH, Bitmap.Config.ARGB_8888)
+        val groupCanvas = Canvas(groupBmp)
+        if (group.children.isEmpty()) return groupBmp
+
+        val childMap = layerMap + group.children.associateBy { it.id }
+        val neutralCam = ActiveCameraState(enabled = false)
+
+        if (group.groupMaskMode == GroupMaskMode.NONE || group.children.size < 2) {
+            val activeChildren = group.children.filter { it.isActiveAt(timeMs) }
+            for (child in activeChildren) {
+                if (shouldCancel()) break
+                renderLayerIntoCanvas(
+                    targetCanvas = groupCanvas,
+                    targetBitmapSnapshot = groupBmp,
+                    layer = child,
+                    layerMap = childMap,
+                    project = project,
+                    timeMs = timeMs,
+                    scaleToProject = scaleToProject,
+                    activeCamera = neutralCam,
+                    canvasW = canvasW,
+                    canvasH = canvasH,
+                    interactiveFastPath = interactiveFastPath,
+                    isExport = isExport,
+                    shouldCancel = shouldCancel
+                )
+            }
+            return groupBmp
+        }
+
+        // Authentic Alight Motion Masking Engine:
+        // Top-most child (group.children.last()) ALWAYS acts as the Mask shape/alpha layer;
+        // All underlying children (0..last-1) are rendered first, then clipped (DST_IN) or cut out (DST_OUT).
+        val maskChild = group.children.last()
+        val contentChildren = group.children.dropLast(1).filter { it.isActiveAt(timeMs) }
+        if (contentChildren.isEmpty()) return groupBmp
+
+        // If Clipping Mask's top mask layer isn't visible/active at this time, mask alpha is 0 -> fully clipped
+        if (group.groupMaskMode == GroupMaskMode.CLIPPING_MASK && !maskChild.isActiveAt(timeMs)) {
+            return groupBmp
+        }
+
+        for (child in contentChildren) {
+            if (shouldCancel()) break
+            renderLayerIntoCanvas(
+                targetCanvas = groupCanvas,
+                targetBitmapSnapshot = groupBmp,
+                layer = child,
+                layerMap = childMap,
+                project = project,
+                timeMs = timeMs,
+                scaleToProject = scaleToProject,
+                activeCamera = neutralCam,
+                canvasW = canvasW,
+                canvasH = canvasH,
+                interactiveFastPath = interactiveFastPath,
+                isExport = isExport,
+                shouldCancel = shouldCancel
+            )
+        }
+
+        // If Inverted Mask's top mask layer isn't visible/active at this time, nothing is cut out
+        if (group.groupMaskMode == GroupMaskMode.INVERTED_MASK && !maskChild.isActiveAt(timeMs)) {
+            return groupBmp
+        }
+
+        val maskBmp = Bitmap.createBitmap(canvasW, canvasH, Bitmap.Config.ARGB_8888)
+        try {
+            val maskCanvas = Canvas(maskBmp)
+            renderLayerIntoCanvas(
+                targetCanvas = maskCanvas,
+                targetBitmapSnapshot = maskBmp,
+                layer = maskChild,
+                layerMap = childMap,
+                project = project,
+                timeMs = timeMs,
+                scaleToProject = scaleToProject,
+                activeCamera = neutralCam,
+                canvasW = canvasW,
+                canvasH = canvasH,
+                interactiveFastPath = interactiveFastPath,
+                isExport = isExport,
+                shouldCancel = shouldCancel
+            )
+
+            val xfer = when (group.groupMaskMode) {
+                GroupMaskMode.CLIPPING_MASK -> PorterDuff.Mode.DST_IN
+                GroupMaskMode.INVERTED_MASK -> PorterDuff.Mode.DST_OUT
+                GroupMaskMode.NONE -> PorterDuff.Mode.SRC_OVER
+            }
+            val maskPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                xfermode = PorterDuffXfermode(xfer)
+            }
+            groupCanvas.drawBitmap(maskBmp, 0f, 0f, maskPaint)
+        } finally {
+            if (!maskBmp.isRecycled) maskBmp.recycle()
+        }
+        return groupBmp
+    }
+
+    private fun drawPrimitiveContent(
+        canvas: Canvas,
+        layer: LayerNode,
+        timeMs: Long,
+        w: Float,
+        h: Float,
+        scaleToProject: Float,
+        fullFrame: Boolean,
+        interactiveFastPath: Boolean = false,
+        isExport: Boolean = false
+    ) {
+        val style = layer.strokeShadowGlow
+        val fillPaint = buildFillPaint(layer.fillStyle, timeMs, w, h)
+
+        // Drop shadow or outer glow via BlurMaskFilter
+        if (style.shadowEnabled) {
+            val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = style.shadowColor.toInt()
+                val blur = (style.shadowBlur.evaluate(timeMs) * scaleToProject).coerceAtLeast(1f)
+                maskFilter = BlurMaskFilter(blur, BlurMaskFilter.Blur.NORMAL)
+            }
+            canvas.save()
+            canvas.translate(style.shadowOffsetX * scaleToProject, style.shadowOffsetY * scaleToProject)
+            drawLayerGeometry(canvas, layer, timeMs, w, h, scaleToProject, shadowPaint, isStroke = false, fullFrame = fullFrame, interactiveFastPath = interactiveFastPath, isExport = isExport)
+            canvas.restore()
+        }
+
+        if (style.outerGlowEnabled) {
+            val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = style.outerGlowColor.toInt()
+                val rad = (style.outerGlowRadius.evaluate(timeMs) * scaleToProject).coerceAtLeast(2f)
+                maskFilter = BlurMaskFilter(rad, BlurMaskFilter.Blur.OUTER)
+                if (layer.type == LayerType.VECTOR_PATH) {
+                    this.style = Paint.Style.STROKE
+                    strokeWidth = (style.strokeWidth.evaluate(timeMs) * scaleToProject).coerceAtLeast(4f)
+                    strokeCap = Paint.Cap.ROUND
+                }
+            }
+            drawLayerGeometry(canvas, layer, timeMs, w, h, scaleToProject, glowPaint, isStroke = layer.type == LayerType.VECTOR_PATH, fullFrame = fullFrame, interactiveFastPath = interactiveFastPath, isExport = isExport)
+        }
+
+        // Main Fill / Content
+        drawLayerGeometry(canvas, layer, timeMs, w, h, scaleToProject, fillPaint, isStroke = false, fullFrame = fullFrame, interactiveFastPath = interactiveFastPath, isExport = isExport)
+
+        // Inner Glow
+        if (style.innerGlowEnabled && layer.type != LayerType.IMAGE && layer.type != LayerType.VIDEO) {
+            val innerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = style.innerGlowColor.toInt()
+                val rad = (style.innerGlowRadius.evaluate(timeMs) * scaleToProject).coerceAtLeast(2f)
+                maskFilter = BlurMaskFilter(rad, BlurMaskFilter.Blur.INNER)
+            }
+            drawLayerGeometry(canvas, layer, timeMs, w, h, scaleToProject, innerPaint, isStroke = false, fullFrame = fullFrame, interactiveFastPath = interactiveFastPath, isExport = isExport)
+        }
+
+        // Stroke / Border
+        if (style.strokeEnabled) {
+            val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                this.style = Paint.Style.STROKE
+                color = style.strokeColor.toInt()
+                strokeWidth = (style.strokeWidth.evaluate(timeMs) * scaleToProject).coerceAtLeast(1f)
+                strokeCap = Paint.Cap.ROUND
+                strokeJoin = Paint.Join.ROUND
+            }
+            drawLayerGeometry(canvas, layer, timeMs, w, h, scaleToProject, strokePaint, isStroke = true, fullFrame = fullFrame, interactiveFastPath = interactiveFastPath, isExport = isExport)
+        }
+    }
+
+    private fun drawLayerGeometry(
+        canvas: Canvas,
+        layer: LayerNode,
+        timeMs: Long,
+        w: Float,
+        h: Float,
+        scaleToProject: Float,
+        paint: Paint,
+        isStroke: Boolean,
+        fullFrame: Boolean,
+        interactiveFastPath: Boolean = false,
+        isExport: Boolean = false
+    ) {
+        when (layer.type) {
+            LayerType.SHAPE -> {
+                if (fullFrame) {
+                    canvas.drawRect(0f, 0f, w, h, paint)
+                } else {
+                    val path = buildShapePath(layer.shapePreset, w, h, layer.cornerRadius * scaleToProject)
+                    canvas.drawPath(path, paint)
+                }
+            }
+            LayerType.VECTOR_PATH -> {
+                val vd = layer.vectorData ?: VectorPathData()
+                val fullPath = buildVectorPath(vd, w, h)
+                val drawProgFx = layer.effects.firstOrNull { it.enabled && it.definitionId == "drawing_progress" }
+                val pathToDraw = if (drawProgFx != null) {
+                    val start = drawProgFx.eval("start", timeMs, 0f).coerceIn(0f, 1f)
+                    val end = drawProgFx.eval("end", timeMs, 1f).coerceIn(0f, 1f)
+                    val phase = drawProgFx.eval("phase", timeMs, 0f)
+                    extractPartialPath(fullPath, start, end, phase)
+                } else fullPath
+
+                if (isStroke || !vd.closed) {
+                    val p = Paint(paint).apply {
+                        style = Paint.Style.STROKE
+                        if (strokeWidth < 1.5f) strokeWidth = (layer.strokeShadowGlow.strokeWidth.evaluate(timeMs) * scaleToProject).coerceAtLeast(6f * scaleToProject)
+                        strokeCap = Paint.Cap.ROUND
+                        strokeJoin = Paint.Join.ROUND
+                    }
+                    canvas.drawPath(pathToDraw, p)
+                } else {
+                    canvas.drawPath(pathToDraw, paint)
+                }
+            }
+            LayerType.TEXT -> {
+                drawTextContent(canvas, layer, timeMs, w, h, scaleToProject, paint)
+            }
+            LayerType.IMAGE -> {
+                if (!isStroke) {
+                    val md = layer.mediaData
+                    val uri = md?.uriString.orEmpty()
+                    val targetDim = if (interactiveFastPath) {
+                        max(w, h).toInt().coerceIn(360, 720)
+                    } else {
+                        max(w, h).toInt().coerceAtLeast(1080)
+                    }
+                    val bmp = mediaCache.getImageBitmap(uri, targetDim)
+                    if (bmp != null) {
+                        drawMediaBitmapWithCropAndFlip(canvas, bmp, md, w, h)
+                    } else {
+                        drawMissingMediaCard(canvas, w, h, md?.displayName?.ifBlank { "MISSING IMAGE" } ?: "MISSING IMAGE")
+                    }
+                } else {
+                    canvas.drawRect(0f, 0f, w, h, paint)
+                }
+            }
+            LayerType.VIDEO -> {
+                if (!isStroke) {
+                    val md = layer.mediaData
+                    val targetDim = if (interactiveFastPath) {
+                        max(w, h).toInt().coerceIn(360, 640)
+                    } else {
+                        max(w, h).toInt().coerceIn(720, 1920)
+                    }
+                    val ownedBmp = TwixtorVideoEngine.renderVideoFrameOwned(
+                        mediaCache = mediaCache,
+                        layer = layer,
+                        timeMs = timeMs,
+                        targetMaxDim = targetDim,
+                        fastDraft = interactiveFastPath && !isExport,
+                        isExport = isExport
+                    )
+                    if (ownedBmp != null) {
+                        drawMediaBitmapWithCropAndFlip(canvas, ownedBmp, md, w, h)
+                        ownedBmp.recycle()
+                    } else {
+                        drawMissingMediaCard(canvas, w, h, md?.displayName?.ifBlank { "MISSING VIDEO" } ?: "MISSING VIDEO")
+                    }
+                } else {
+                    canvas.drawRect(0f, 0f, w, h, paint)
+                }
+            }
+            else -> Unit
+        }
+    }
+
+    private fun drawMediaBitmapWithCropAndFlip(
+        canvas: Canvas,
+        bmp: Bitmap,
+        md: MediaLayerData?,
+        w: Float,
+        h: Float
+    ) {
+        val cropL = (md?.cropLeft ?: 0f).coerceIn(0f, 0.48f)
+        val cropR = (md?.cropRight ?: 0f).coerceIn(0f, 0.48f)
+        val cropT = (md?.cropTop ?: 0f).coerceIn(0f, 0.48f)
+        val cropB = (md?.cropBottom ?: 0f).coerceIn(0f, 0.48f)
+        val srcRect = Rect(
+            (bmp.width * cropL).toInt().coerceIn(0, bmp.width - 1),
+            (bmp.height * cropT).toInt().coerceIn(0, bmp.height - 1),
+            (bmp.width * (1f - cropR)).toInt().coerceIn(1, bmp.width),
+            (bmp.height * (1f - cropB)).toInt().coerceIn(1, bmp.height)
+        )
+        if (srcRect.right <= srcRect.left) srcRect.right = (srcRect.left + 1).coerceAtMost(bmp.width)
+        if (srcRect.bottom <= srcRect.top) srcRect.bottom = (srcRect.top + 1).coerceAtMost(bmp.height)
+
+        // Strict aspect-ratio-preserving Fit-Inside destination rect so videos & photos NEVER stretch or distort
+        val srcW = srcRect.width().coerceAtLeast(1).toFloat()
+        val srcH = srcRect.height().coerceAtLeast(1).toFloat()
+        val fitScale = min(w / srcW, h / srcH)
+        val dstW = (srcW * fitScale).coerceAtLeast(1f)
+        val dstH = (srcH * fitScale).coerceAtLeast(1f)
+        val dstRect = RectF(
+            (w - dstW) * 0.5f,
+            (h - dstH) * 0.5f,
+            (w + dstW) * 0.5f,
+            (h + dstH) * 0.5f
+        )
+
+        val flipH = md?.flipH == true
+        val flipV = md?.flipV == true
+        val bmpPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
+        if (flipH || flipV) {
+            canvas.save()
+            canvas.scale(
+                if (flipH) -1f else 1f,
+                if (flipV) -1f else 1f,
+                w / 2f,
+                h / 2f
+            )
+            canvas.drawBitmap(bmp, srcRect, dstRect, bmpPaint)
+            canvas.restore()
+        } else {
+            canvas.drawBitmap(bmp, srcRect, dstRect, bmpPaint)
+        }
+    }
+
+    private fun drawTextContent(
+        canvas: Canvas,
+        layer: LayerNode,
+        timeMs: Long,
+        w: Float,
+        h: Float,
+        scaleToProject: Float,
+        basePaint: Paint
+    ) {
+        // Pro-Grade Text Explosion (Per-Character, Per-Word, Shatter Fragments + Independent After-Blast Flicker)
+        val explosionFx = layer.effects.firstOrNull { it.enabled && it.definitionId == "ae_text_explosion" }
+        if (explosionFx != null) {
+            TextExplosionRenderer.drawExplodingText(
+                canvas = canvas,
+                layer = layer,
+                fx = explosionFx,
+                fontManager = fontManager,
+                timeMs = timeMs,
+                w = w,
+                h = h,
+                scaleToProject = scaleToProject,
+                basePaint = basePaint,
+                isStroke = basePaint.style == Paint.Style.STROKE
+            )
+            return
+        }
+
+        val td = layer.textData ?: TextLayerData()
+        var displayText = td.text
+
+        // Cat 11 Text Effects
+        val countFx = layer.effects.firstOrNull { it.enabled && it.definitionId == "count_up_down" }
+        if (countFx != null) {
+            val v = countFx.eval("value", timeMs, 100f)
+            val dec = countFx.eval("decimals", timeMs, 0f).toInt().coerceIn(0, 2)
+            val pct = countFx.evalBool("percent", timeMs, false)
+            val fmt = "%.${dec}f".format(v)
+            displayText = if (pct) "$fmt%" else fmt
+        }
+        val randFx = layer.effects.firstOrNull { it.enabled && it.definitionId == "randomize_text" }
+        if (randFx != null) {
+            val amt = randFx.eval("amount", timeMs, 0.5f)
+            val seed = (randFx.eval("seed", timeMs, 1f) + (timeMs / 80L)).toInt()
+            displayText = EffectProcessorCat7to12.applyRandomizeText(displayText, amt, seed)
+        }
+        val spacingFx = layer.effects.firstOrNull { it.enabled && it.definitionId == "text_spacing" }
+        val combinedTrackingEm = td.letterSpacing + (spacingFx?.eval("tracking", timeMs, 0f) ?: 0f)
+        val lineMult = (td.lineHeightMultiplier + ((spacingFx?.eval("lineHeight", timeMs, 1.2f) ?: 1.2f) - 1.2f)).coerceIn(0.45f, 4.0f)
+
+        val transformFx = layer.effects.firstOrNull { it.enabled && it.definitionId == "text_transform" }
+
+        val tp = Paint(basePaint).apply {
+            flags = flags or Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG or Paint.SUBPIXEL_TEXT_FLAG or Paint.LINEAR_TEXT_FLAG
+            textSize = (td.fontSize * scaleToProject).coerceAtLeast(10f)
+            typeface = fontManager.resolveTypeface(td.fontName, td.customFontPath, td.bold)
+            letterSpacing = combinedTrackingEm
+            textAlign = Paint.Align.LEFT
+        }
+
+        val lines = displayText.split("\n")
+        val fm = tp.fontMetrics
+        val lineHeight = (fm.descent - fm.ascent) * lineMult
+        val totalHeight = lineHeight * lines.size
+        var yCursor = (h - totalHeight) / 2f - fm.ascent
+
+        val hasActiveAnimators = td.animators.any { it.enabled }
+        val hasPathOptions = td.pathOptions.pathShape != TextPathShape.NONE
+
+        if (hasActiveAnimators || td.enablePerChar3D || hasPathOptions) {
+            drawAnimated3DTextContent(
+                canvas = canvas,
+                layer = layer,
+                td = td,
+                displayText = displayText,
+                tp = tp,
+                timeMs = timeMs,
+                w = w,
+                h = h,
+                scaleToProject = scaleToProject,
+                baseTrackingEm = combinedTrackingEm,
+                lineMult = lineMult,
+                basePaint = basePaint
+            )
+        } else if (transformFx == null) {
+            for (line in lines) {
+                val lineW = tp.measureText(line)
+                val xStart = when (td.align) {
+                    TextAlignMode.LEFT -> 8f
+                    TextAlignMode.CENTER -> (w - lineW) / 2f
+                    TextAlignMode.RIGHT -> w - lineW - 8f
+                }
+                canvas.drawText(line, xStart, yCursor, tp)
+                yCursor += lineHeight
+            }
+        } else {
+            // Per-letter kinetic animation via Text Transform effect
+            val prog = transformFx.eval("progress", timeMs, 0.5f)
+            val offY = transformFx.eval("offsetY", timeMs, -35f) * scaleToProject
+            val scTarget = transformFx.eval("scale", timeMs, 1.25f)
+            val rotTarget = transformFx.eval("rotation", timeMs, 18f)
+            val overlap = transformFx.eval("overlap", timeMs, 0.45f).coerceIn(0.05f, 1f)
+            val totalChars = displayText.replace("\n", "").length.coerceAtLeast(1)
+            var charIdx = 0
+
+            for (line in lines) {
+                val lineW = tp.measureText(line)
+                var xCursor = when (td.align) {
+                    TextAlignMode.LEFT -> 8f
+                    TextAlignMode.CENTER -> (w - lineW) / 2f
+                    TextAlignMode.RIGHT -> w - lineW - 8f
+                }
+                for (ch in line) {
+                    val s = ch.toString()
+                    val cw = tp.measureText(s)
+                    val charStart = (charIdx.toFloat() / totalChars) * (1f - overlap)
+                    val localT = ((prog - charStart) / overlap).coerceIn(0f, 1f)
+                    val inv = 1f - localT
+                    val cp = Paint(tp).apply {
+                        alpha = (tp.alpha * localT).toInt().coerceIn(0, 255)
+                    }
+                    canvas.save()
+                    val cx = xCursor + cw / 2f
+                    val cy = yCursor + (fm.ascent + fm.descent) / 2f
+                    canvas.translate(cx, cy + offY * inv)
+                    canvas.rotate(rotTarget * inv)
+                    val sc = 1f + (scTarget - 1f) * inv
+                    canvas.scale(sc, sc)
+                    canvas.drawText(s, -cw / 2f, -(fm.ascent + fm.descent) / 2f, cp)
+                    canvas.restore()
+                    xCursor += cw
+                    charIdx++
+                }
+                yCursor += lineHeight
+            }
+        }
+    }
+
+    /**
+     * Exact Adobe After Effects-style Per-Character / Per-Word / Per-Line 3D Text Animator Renderer.
+     * Supports multiple stacked animators, Range Selector (Square, Ramp Up/Down, Triangle, Round, Smooth,
+     * Ease High/Low, Randomize Order + Seed), Anchor Point Grouping & Alignment, Camera/Matrix 3D projection,
+     * Z-depth perspective sorting, Opacity, Tracking, Blur, and Fill Color interpolation.
+     */
+    private fun drawAnimated3DTextContent(
+        canvas: Canvas,
+        layer: LayerNode,
+        td: TextLayerData,
+        displayText: String,
+        tp: Paint,
+        timeMs: Long,
+        w: Float,
+        h: Float,
+        scaleToProject: Float,
+        baseTrackingEm: Float,
+        lineMult: Float,
+        basePaint: Paint
+    ) {
+        // Explicit glyph measurement paint with letterSpacing=0f so horizontal tracking is 100% deterministic
+        val glyphMeasurePaint = Paint(tp).apply { letterSpacing = 0f }
+        val lines = displayText.split("\n")
+        val fm = glyphMeasurePaint.fontMetrics
+        val lineHeight = (fm.descent - fm.ascent) * lineMult
+        val totalHeight = lineHeight * lines.size
+        val startY = (h - totalHeight) / 2f - fm.ascent
+        val baseColor = layer.fillStyle.primaryColor.evaluate(timeMs)
+        val baseStrokeColor = layer.strokeShadowGlow.strokeColor
+        val use3D = td.enablePerChar3D || td.animators.any { it.enabled && it.enable3D }
+        val baseGapPx = baseTrackingEm * glyphMeasurePaint.textSize
+        val pathOpts = td.pathOptions
+        val hasPath = pathOpts.pathShape != TextPathShape.NONE
+        val firstMarginPx = if (hasPath) pathOpts.firstMargin.evaluate(timeMs) * scaleToProject else 0f
+        val lastMarginPx = if (hasPath) pathOpts.lastMargin.evaluate(timeMs) * scaleToProject else 0f
+        val pathRadPx = (pathOpts.pathRadius * scaleToProject).coerceIn(48f, 1400f)
+
+        // Pre-count total chars, non-space chars, words, and lines for exact Range Selector math
+        val totalLines = lines.size.coerceAtLeast(1)
+        var totalChars = 0
+        var totalCharsNoSpace = 0
+        var totalWords = 0
+        lines.forEach { line ->
+            var inWord = false
+            line.forEach { ch ->
+                totalChars++
+                if (!ch.isWhitespace()) {
+                    totalCharsNoSpace++
+                    if (!inWord) {
+                        totalWords++
+                        inWord = true
+                    }
+                } else {
+                    inWord = false
+                }
+            }
+        }
+        totalChars = totalChars.coerceAtLeast(1)
+        totalCharsNoSpace = totalCharsNoSpace.coerceAtLeast(1)
+        totalWords = totalWords.coerceAtLeast(1)
+
+        data class GlyphDrawUnit(
+            val glyph: String,
+            val drawX: Float,
+            val baselineY: Float,
+            val anchorX: Float,
+            val anchorY: Float,
+            val pathDx: Float,
+            val pathDy: Float,
+            val pathRotDeg: Float,
+            val anim: TextAnimatorEvaluator.UnitAnimResult
+        )
+
+        val units = ArrayList<GlyphDrawUnit>(totalChars)
+        var charIdx = 0
+        var noSpaceIdx = 0
+        var wordIdx = -1
+
+        val textBlockCenterX = w / 2f
+        val textBlockCenterY = h / 2f
+        val alignOffsetFracX = (td.groupingAlignX / 100f).coerceIn(-1f, 1f) * 0.5f
+        val alignOffsetFracY = (td.groupingAlignY / 100f).coerceIn(-1f, 1f) * 0.5f
+
+        lines.forEachIndexed { lineIdx, line ->
+            val baselineY = startY + lineIdx * lineHeight
+            val lineCenterY = baselineY + (fm.ascent + fm.descent) / 2f
+            val glyphHalfH = (fm.descent - fm.ascent) / 2f
+
+            val n = line.length
+            val charWidths = FloatArray(n)
+            val displayChars = CharArray(n)
+            val charAnims = arrayOfNulls<TextAnimatorEvaluator.UnitAnimResult>(n)
+            val relDrawX = FloatArray(n)
+            val isSpaceArr = BooleanArray(n)
+
+            var relCursor = 0f
+            var inWord = false
+            for (idxInLine in 0 until n) {
+                val ch = line[idxInLine]
+                val isSpace = ch.isWhitespace()
+                isSpaceArr[idxInLine] = isSpace
+
+                val curNoSpace = if (!isSpace) noSpaceIdx++ else -1
+                if (!isSpace && !inWord) {
+                    wordIdx++
+                    inWord = true
+                } else if (isSpace) {
+                    inWord = false
+                }
+                val curWord = if (!isSpace) wordIdx else -1
+
+                val anim = TextAnimatorEvaluator.accumulateAnimators(
+                    animators = td.animators,
+                    charIndex = charIdx,
+                    totalChars = totalChars,
+                    charNoSpaceIndex = curNoSpace,
+                    totalCharsNoSpace = totalCharsNoSpace,
+                    wordIndex = curWord,
+                    totalWords = totalWords,
+                    lineIndex = lineIdx,
+                    totalLines = totalLines,
+                    timeMs = timeMs,
+                    baseColor = baseColor,
+                    baseStrokeColor = baseStrokeColor,
+                    layerEnable3D = use3D
+                )
+                charAnims[idxInLine] = anim
+
+                val transformedChar = if (!isSpace && (anim.charOffsetSteps != 0 || anim.charValueOverride != null)) {
+                    TextAnimatorEvaluator.transformCharacter(ch, anim.charOffsetSteps, anim.charValueOverride, anim.charRange)
+                } else {
+                    ch
+                }
+                displayChars[idxInLine] = transformedChar
+
+                val origW = glyphMeasurePaint.measureText(ch.toString())
+                val transW = if (transformedChar == ch) origW else glyphMeasurePaint.measureText(transformedChar.toString())
+                val cellW = when (anim.charAlignment) {
+                    TextCharacterAlignment.ADJUST_KERNING -> transW
+                    else -> origW
+                }
+                charWidths[idxInLine] = cellW
+
+                val baseBefore = if (idxInLine > 0) baseGapPx * 0.5f else 0f
+                val baseAfter = if (idxInLine < n - 1) baseGapPx * 0.5f else 0f
+                val animBefore = anim.trackingBeforeAdd * glyphMeasurePaint.textSize
+                val animAfter = anim.trackingAfterAdd * glyphMeasurePaint.textSize
+
+                val alignShift = when (anim.charAlignment) {
+                    TextCharacterAlignment.ADJUST_KERNING, TextCharacterAlignment.LEFT -> 0f
+                    TextCharacterAlignment.CENTER -> (origW - transW) * 0.5f
+                    TextCharacterAlignment.RIGHT -> origW - transW
+                }
+
+                val glyphStartX = relCursor + baseBefore + animBefore
+                relDrawX[idxInLine] = glyphStartX + alignShift
+                relCursor = glyphStartX + cellW + baseAfter + animAfter
+                charIdx++
+            }
+
+            val trueLineW = relCursor
+            val xStart = when (td.align) {
+                TextAlignMode.LEFT -> 8f
+                TextAlignMode.CENTER -> (w - trueLineW) / 2f
+                TextAlignMode.RIGHT -> w - trueLineW - 8f
+            }
+
+            val wordBounds = mutableMapOf<Int, Pair<Float, Float>>()
+            var wi = 0
+            while (wi < n) {
+                if (!isSpaceArr[wi]) {
+                    val wStart = wi
+                    val leftX = xStart + relDrawX[wi]
+                    var rightX = leftX + charWidths[wi]
+                    wi++
+                    while (wi < n && !isSpaceArr[wi]) {
+                        rightX = max(rightX, xStart + relDrawX[wi] + charWidths[wi])
+                        wi++
+                    }
+                    for (k in wStart until wi) wordBounds[k] = leftX to rightX
+                } else {
+                    wi++
+                }
+            }
+
+            for (idxInLine in 0 until n) {
+                if (isSpaceArr[idxInLine]) continue
+                val anim = charAnims[idxInLine] ?: continue
+                if (anim.opacityMult <= 0.005f) continue
+
+                val cw = charWidths[idxInLine]
+                val drawX = xStart + relDrawX[idxInLine]
+                val charCenterX = drawX + cw / 2f
+
+                val (baseAnchorX, baseAnchorY) = when (td.anchorGrouping) {
+                    AnchorPointGrouping.CHARACTER -> {
+                        (charCenterX + cw * alignOffsetFracX) to (lineCenterY + glyphHalfH * 2f * alignOffsetFracY)
+                    }
+                    AnchorPointGrouping.WORD -> {
+                        val wb = wordBounds[idxInLine] ?: (drawX to (drawX + cw))
+                        val wMid = (wb.first + wb.second) / 2f
+                        val wSpan = (wb.second - wb.first).coerceAtLeast(cw)
+                        (wMid + wSpan * alignOffsetFracX) to (lineCenterY + glyphHalfH * 2f * alignOffsetFracY)
+                    }
+                    AnchorPointGrouping.LINE -> {
+                        val lMid = xStart + trueLineW / 2f
+                        (lMid + trueLineW * alignOffsetFracX) to (lineCenterY + glyphHalfH * 2f * alignOffsetFracY)
+                    }
+                    AnchorPointGrouping.ALL -> {
+                        (textBlockCenterX + w * 0.5f * alignOffsetFracX) to (textBlockCenterY + totalHeight * alignOffsetFracY)
+                    }
+                }
+
+                // Optional Path Options deformation (Arc, Circle, Wave, Diagonal)
+                var pathDx = 0f
+                var pathDy = 0f
+                var pathRotDeg = 0f
+                if (hasPath) {
+                    val effectiveW = (trueLineW - lastMarginPx).coerceAtLeast(1f)
+                    val normU = if (pathOpts.forceAlignment && n > 1) {
+                        idxInLine.toFloat() / (n - 1).toFloat()
+                    } else {
+                        ((relDrawX[idxInLine] + cw * 0.5f) / effectiveW).coerceIn(-0.5f, 1.5f)
+                    }
+                    val sAlong = (if (pathOpts.reversePath) (1f - normU) else normU) * effectiveW + firstMarginPx
+                    val centeredS = sAlong - effectiveW * 0.5f
+                    when (pathOpts.pathShape) {
+                        TextPathShape.ARC -> {
+                            val theta = (centeredS / pathRadPx).coerceIn(-PI.toFloat() * 0.85f, PI.toFloat() * 0.85f)
+                            val targetX = textBlockCenterX + sin(theta) * pathRadPx
+                            val targetY = lineCenterY + (1f - cos(theta)) * pathRadPx - pathRadPx * 0.18f
+                            pathDx = targetX - charCenterX
+                            pathDy = targetY - lineCenterY
+                            if (pathOpts.perpendicularToPath) pathRotDeg = Math.toDegrees(theta.toDouble()).toFloat()
+                        }
+                        TextPathShape.CIRCLE -> {
+                            val theta = (sAlong / pathRadPx) - PI.toFloat() * 0.5f
+                            val targetX = textBlockCenterX + cos(theta) * pathRadPx
+                            val targetY = textBlockCenterY + sin(theta) * pathRadPx
+                            pathDx = targetX - charCenterX
+                            pathDy = targetY - lineCenterY
+                            if (pathOpts.perpendicularToPath) pathRotDeg = Math.toDegrees((theta + PI * 0.5)).toFloat()
+                        }
+                        TextPathShape.WAVE -> {
+                            val freq = (2.0 * PI / (pathRadPx * 1.4f).coerceAtLeast(40f)).toFloat()
+                            val amp = (pathRadPx * 0.22f).coerceIn(12f, 180f)
+                            val phase = centeredS * freq
+                            pathDx = firstMarginPx
+                            pathDy = sin(phase) * amp
+                            if (pathOpts.perpendicularToPath) {
+                                val slope = cos(phase) * amp * freq
+                                pathRotDeg = Math.toDegrees(atan(slope.toDouble())).toFloat()
+                            }
+                        }
+                        TextPathShape.DIAGONAL -> {
+                            val slope = ((pathRadPx - 260f) / 360f).coerceIn(-1.2f, 1.2f).let { if (abs(it) < 0.05f) -0.35f else it }
+                            pathDx = firstMarginPx
+                            pathDy = centeredS * slope
+                            if (pathOpts.perpendicularToPath) {
+                                pathRotDeg = Math.toDegrees(atan(slope.toDouble())).toFloat()
+                            }
+                        }
+                        TextPathShape.NONE -> Unit
+                    }
+                }
+
+                units.add(
+                    GlyphDrawUnit(
+                        glyph = displayChars[idxInLine].toString(),
+                        drawX = drawX,
+                        baselineY = baselineY,
+                        anchorX = baseAnchorX + anim.anchorX * scaleToProject,
+                        anchorY = baseAnchorY + anim.anchorY * scaleToProject,
+                        pathDx = pathDx,
+                        pathDy = pathDy,
+                        pathRotDeg = pathRotDeg,
+                        anim = anim
+                    )
+                )
+            }
+        }
+
+        val orderedUnits = if (use3D) units.sortedBy { it.anim.posZ } else units
+        val camera3D = Camera()
+        val matrix3D = Matrix()
+        val skewMatrix = Matrix()
+        val fillGlyphPaint = Paint(tp)
+        val strokeGlyphPaint = Paint(tp).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+        }
+
+        val interXfer = when (td.interCharBlending) {
+            TextInterCharBlending.NORMAL -> null
+            TextInterCharBlending.ADD -> PorterDuffXfermode(PorterDuff.Mode.ADD)
+            TextInterCharBlending.SCREEN -> PorterDuffXfermode(PorterDuff.Mode.SCREEN)
+            TextInterCharBlending.MULTIPLY -> PorterDuffXfermode(PorterDuff.Mode.MULTIPLY)
+        }
+
+        for (u in orderedUnits) {
+            val a = u.anim
+            val dx = a.posX * scaleToProject + u.pathDx
+            val dy = a.posY * scaleToProject + u.pathDy
+            val dz = if (use3D) (a.posZ + a.anchorZ) * scaleToProject else 0f
+            val totalRotZ = a.rotZ + u.pathRotDeg
+
+            val hasAnimatorStroke = basePaint.style != Paint.Style.STROKE &&
+                (a.strokeWidthAdd > 0.25f || a.strokeColorOverride != null)
+            val strokePx = if (a.strokeWidthAdd > 0.25f) {
+                a.strokeWidthAdd * scaleToProject
+            } else if (a.strokeColorOverride != null) {
+                (layer.strokeShadowGlow.strokeWidth.evaluate(timeMs).coerceAtLeast(2.5f)) * scaleToProject
+            } else 0f
+
+            val blurFilter = if (a.blurPx > 0.5f) {
+                BlurMaskFilter((a.blurPx * scaleToProject).coerceIn(1f, 36f), BlurMaskFilter.Blur.NORMAL)
+            } else tp.maskFilter
+
+            // Prepare fill paint
+            fillGlyphPaint.set(tp)
+            fillGlyphPaint.xfermode = interXfer
+            fillGlyphPaint.maskFilter = blurFilter
+            if (a.fillColorOverride != null && basePaint.style != Paint.Style.STROKE) {
+                fillGlyphPaint.shader = null
+                fillGlyphPaint.color = a.fillColorOverride.toInt()
+                val overrideAlpha = ((a.fillColorOverride ushr 24) and 0xFFL).toFloat() / 255f
+                fillGlyphPaint.alpha = (tp.alpha * overrideAlpha * a.opacityMult).toInt().coerceIn(0, 255)
+            } else {
+                fillGlyphPaint.alpha = (tp.alpha * a.opacityMult).toInt().coerceIn(0, 255)
+            }
+
+            // Prepare optional per-character stroke paint
+            if (hasAnimatorStroke && strokePx > 0.2f) {
+                strokeGlyphPaint.set(tp)
+                strokeGlyphPaint.style = Paint.Style.STROKE
+                strokeGlyphPaint.strokeCap = Paint.Cap.ROUND
+                strokeGlyphPaint.strokeJoin = Paint.Join.ROUND
+                strokeGlyphPaint.shader = null
+                strokeGlyphPaint.color = (a.strokeColorOverride ?: baseStrokeColor).toInt()
+                strokeGlyphPaint.strokeWidth = strokePx
+                strokeGlyphPaint.alpha = (255f * a.opacityMult).toInt().coerceIn(0, 255)
+                strokeGlyphPaint.maskFilter = blurFilter
+                strokeGlyphPaint.xfermode = interXfer
+            }
+
+            canvas.save()
+            val hasSkew = abs(a.skewDeg) > 0.1f
+            if (use3D) {
+                camera3D.save()
+                val camDist = (-7.5f * scaleToProject).coerceIn(-10.5f, -3.5f)
+                camera3D.setLocation(0f, 0f, camDist)
+                val zScaleBoost = a.scaleZ.coerceIn(0.2f, 3f)
+                val effectiveZ = if (abs(dz) > 0.5f) {
+                    dz * zScaleBoost
+                } else {
+                    (zScaleBoost - 1f) * 140f * scaleToProject
+                }
+                val camPlanePx = -camDist * 72f
+                val clampedCamZ = (-effectiveZ).coerceAtLeast(-camPlanePx * 0.72f)
+                camera3D.translate(dx, -dy, clampedCamZ)
+                camera3D.rotateX(a.rotX)
+                camera3D.rotateY(a.rotY)
+                camera3D.rotateZ(-totalRotZ)
+                camera3D.getMatrix(matrix3D)
+                camera3D.restore()
+
+                if (hasSkew) {
+                    val skewTan = tan(Math.toRadians(a.skewDeg.toDouble())).toFloat()
+                    skewMatrix.reset()
+                    if (abs(a.skewAxisDeg) > 0.1f) skewMatrix.postRotate(-a.skewAxisDeg)
+                    skewMatrix.postSkew(-skewTan, 0f)
+                    if (abs(a.skewAxisDeg) > 0.1f) skewMatrix.postRotate(a.skewAxisDeg)
+                    matrix3D.preConcat(skewMatrix)
+                }
+                matrix3D.preScale(a.scaleX, a.scaleY)
+                matrix3D.preTranslate(-u.anchorX, -u.anchorY)
+                matrix3D.postTranslate(u.anchorX, u.anchorY)
+                canvas.concat(matrix3D)
+            } else {
+                canvas.translate(u.anchorX + dx, u.anchorY + dy)
+                canvas.rotate(totalRotZ)
+                if (hasSkew) {
+                    val skewTan = tan(Math.toRadians(a.skewDeg.toDouble())).toFloat()
+                    if (abs(a.skewAxisDeg) > 0.1f) canvas.rotate(-a.skewAxisDeg)
+                    canvas.skew(-skewTan, 0f)
+                    if (abs(a.skewAxisDeg) > 0.1f) canvas.rotate(a.skewAxisDeg)
+                }
+                canvas.scale(a.scaleX, a.scaleY)
+                canvas.translate(-u.anchorX, -u.anchorY)
+            }
+
+            if (hasAnimatorStroke && strokePx > 0.2f) {
+                when (td.fillAndStrokeOrder) {
+                    TextFillStrokeOrder.STROKE_OVER_FILL -> {
+                        if (fillGlyphPaint.alpha > 0) canvas.drawText(u.glyph, u.drawX, u.baselineY, fillGlyphPaint)
+                        canvas.drawText(u.glyph, u.drawX, u.baselineY, strokeGlyphPaint)
+                    }
+                    else -> {
+                        canvas.drawText(u.glyph, u.drawX, u.baselineY, strokeGlyphPaint)
+                        if (fillGlyphPaint.alpha > 0) canvas.drawText(u.glyph, u.drawX, u.baselineY, fillGlyphPaint)
+                    }
+                }
+            } else {
+                if (fillGlyphPaint.alpha > 0) canvas.drawText(u.glyph, u.drawX, u.baselineY, fillGlyphPaint)
+            }
+            canvas.restore()
+        }
+    }
+
+    private fun buildFillPaint(fill: FillStyle, timeMs: Long, w: Float, h: Float): Paint {
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+        val stops = fill.gradientStops.sortedBy { it.position }
+        when (fill.gradientType) {
+            GradientType.SOLID -> {
+                paint.color = fill.primaryColor.evaluate(timeMs).toInt()
+            }
+            GradientType.LINEAR -> {
+                val rad = Math.toRadians(fill.gradientAngleDeg.toDouble())
+                val dx = cos(rad).toFloat() * w * 0.5f
+                val dy = sin(rad).toFloat() * h * 0.5f
+                paint.shader = LinearGradient(
+                    w / 2f - dx, h / 2f - dy, w / 2f + dx, h / 2f + dy,
+                    stops.map { it.color.toInt() }.toIntArray(),
+                    stops.map { it.position }.toFloatArray(),
+                    Shader.TileMode.CLAMP
+                )
+            }
+            GradientType.RADIAL -> {
+                paint.shader = RadialGradient(
+                    w / 2f, h / 2f, (max(w, h) * 0.55f).coerceAtLeast(10f),
+                    stops.map { it.color.toInt() }.toIntArray(),
+                    stops.map { it.position }.toFloatArray(),
+                    Shader.TileMode.CLAMP
+                )
+            }
+            GradientType.SWEEP -> {
+                paint.shader = SweepGradient(
+                    w / 2f, h / 2f,
+                    stops.map { it.color.toInt() }.toIntArray(),
+                    stops.map { it.position }.toFloatArray()
+                )
+            }
+        }
+        return paint
+    }
+
+    private fun buildShapePath(preset: ShapePreset, w: Float, h: Float, cornerRadius: Float): Path {
+        val path = Path()
+        val cx = w / 2f; val cy = h / 2f
+        val rx = w / 2f; val ry = h / 2f
+        when (preset) {
+            ShapePreset.RECTANGLE -> path.addRect(0f, 0f, w, h, Path.Direction.CW)
+            ShapePreset.ROUNDED_RECT -> path.addRoundRect(0f, 0f, w, h, cornerRadius, cornerRadius, Path.Direction.CW)
+            ShapePreset.CIRCLE -> path.addOval(0f, 0f, w, h, Path.Direction.CW)
+            ShapePreset.TRIANGLE -> {
+                path.moveTo(cx, 0f)
+                path.lineTo(w, h)
+                path.lineTo(0f, h)
+                path.close()
+            }
+            ShapePreset.STAR -> {
+                val spikes = 5
+                val outerR = min(rx, ry)
+                val innerR = outerR * 0.44f
+                for (i in 0 until spikes * 2) {
+                    val r = if (i % 2 == 0) outerR else innerR
+                    val ang = Math.toRadians((i * 180.0 / spikes) - 90.0)
+                    val px = cx + (cos(ang) * r).toFloat()
+                    val py = cy + (sin(ang) * r).toFloat()
+                    if (i == 0) path.moveTo(px, py) else path.lineTo(px, py)
+                }
+                path.close()
+            }
+            ShapePreset.POLYGON -> {
+                val sides = 6
+                val r = min(rx, ry)
+                for (i in 0 until sides) {
+                    val ang = Math.toRadians((i * 360.0 / sides) - 90.0)
+                    val px = cx + (cos(ang) * r).toFloat()
+                    val py = cy + (sin(ang) * r).toFloat()
+                    if (i == 0) path.moveTo(px, py) else path.lineTo(px, py)
+                }
+                path.close()
+            }
+            ShapePreset.ARROW -> {
+                path.moveTo(0f, h * 0.32f)
+                path.lineTo(w * 0.56f, h * 0.32f)
+                path.lineTo(w * 0.56f, h * 0.1f)
+                path.lineTo(w, cy)
+                path.lineTo(w * 0.56f, h * 0.9f)
+                path.lineTo(w * 0.56f, h * 0.68f)
+                path.lineTo(0f, h * 0.68f)
+                path.close()
+            }
+            ShapePreset.HEART -> {
+                path.moveTo(cx, h * 0.9f)
+                path.cubicTo(0f, h * 0.58f, 0f, h * 0.15f, cx, h * 0.32f)
+                path.cubicTo(w, h * 0.15f, w, h * 0.58f, cx, h * 0.9f)
+                path.close()
+            }
+        }
+        return path
+    }
+
+    private fun buildVectorPath(vd: VectorPathData, w: Float, h: Float): Path {
+        val path = Path()
+        val pts = vd.points
+        if (pts.isEmpty()) return path
+        val cx = w / 2f; val cy = h / 2f
+        val hw = w / 2f; val hh = h / 2f
+
+        fun toX(nx: Float) = cx + nx * hw
+        fun toY(ny: Float) = cy + ny * hh
+
+        path.moveTo(toX(pts[0].x), toY(pts[0].y))
+        for (i in 1 until pts.size) {
+            val prev = pts[i - 1]
+            val cur = pts[i]
+            path.cubicTo(
+                toX(prev.x + prev.handleOutX), toY(prev.y + prev.handleOutY),
+                toX(cur.x + cur.handleInX), toY(cur.y + cur.handleInY),
+                toX(cur.x), toY(cur.y)
+            )
+        }
+        if (vd.closed && pts.size > 2) {
+            val last = pts.last()
+            val first = pts.first()
+            path.cubicTo(
+                toX(last.x + last.handleOutX), toY(last.y + last.handleOutY),
+                toX(first.x + first.handleInX), toY(first.y + first.handleInY),
+                toX(first.x), toY(first.y)
+            )
+            path.close()
+        }
+        return path
+    }
+
+    private fun extractPartialPath(src: Path, start: Float, end: Float, phase: Float): Path {
+        val out = Path()
+        val pm = PathMeasure(src, false)
+        val len = pm.length
+        if (len <= 0f) return src
+        val s = ((min(start, end) + phase) % 1f).coerceIn(0f, 1f)
+        val e = ((max(start, end) + phase) % 1f).coerceIn(0f, 1f)
+        if (e >= s) {
+            pm.getSegment(len * s, len * e, out, true)
+        } else {
+            pm.getSegment(len * s, len, out, true)
+            pm.getSegment(0f, len * e, out, true)
+        }
+        return out
+    }
+
+    private fun applyAtmosphericFog(src: Bitmap, fogColor: Int, density: Float): Bitmap {
+        val fr = Color.red(fogColor); val fg = Color.green(fogColor); val fb = Color.blue(fogColor)
+        val k = density.coerceIn(0f, 0.92f)
+        return EffectProcessorCore.transformPixels(src) { _, _, _, _, px ->
+            val a = (px ushr 24) and 0xFF
+            if (a == 0) return@transformPixels 0
+            val r = (((px ushr 16) and 0xFF) * (1f - k) + fr * k).toInt().coerceIn(0, 255)
+            val g = (((px ushr 8) and 0xFF) * (1f - k) + fg * k).toInt().coerceIn(0, 255)
+            val b = ((px and 0xFF) * (1f - k) + fb * k).toInt().coerceIn(0, 255)
+            (a shl 24) or (r shl 16) or (g shl 8) or b
+        }
+    }
+
+    private fun applyBlendMode(paint: Paint, mode: LayerBlendMode) {
+        if (mode == LayerBlendMode.NORMAL) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            paint.blendMode = when (mode) {
+                LayerBlendMode.NORMAL -> BlendMode.SRC_OVER
+                LayerBlendMode.DARKEN -> BlendMode.DARKEN
+                LayerBlendMode.MULTIPLY -> BlendMode.MULTIPLY
+                LayerBlendMode.LIGHTEN -> BlendMode.LIGHTEN
+                LayerBlendMode.SCREEN -> BlendMode.SCREEN
+                LayerBlendMode.ADD -> BlendMode.PLUS
+                LayerBlendMode.OVERLAY -> BlendMode.OVERLAY
+                LayerBlendMode.SOFT_LIGHT -> BlendMode.SOFT_LIGHT
+                LayerBlendMode.DIFFERENCE -> BlendMode.DIFFERENCE
+                LayerBlendMode.HUE -> BlendMode.HUE
+                LayerBlendMode.SATURATION -> BlendMode.SATURATION
+                LayerBlendMode.COLOR -> BlendMode.COLOR
+                LayerBlendMode.LUMINOSITY -> BlendMode.LUMINOSITY
+            }
+        } else {
+            val pd = when (mode) {
+                LayerBlendMode.DARKEN -> PorterDuff.Mode.DARKEN
+                LayerBlendMode.MULTIPLY -> PorterDuff.Mode.MULTIPLY
+                LayerBlendMode.LIGHTEN -> PorterDuff.Mode.LIGHTEN
+                LayerBlendMode.SCREEN -> PorterDuff.Mode.SCREEN
+                LayerBlendMode.ADD -> PorterDuff.Mode.ADD
+                LayerBlendMode.OVERLAY -> PorterDuff.Mode.OVERLAY
+                else -> PorterDuff.Mode.SRC_OVER
+            }
+            paint.xfermode = PorterDuffXfermode(pd)
+        }
+    }
+
+    private fun computePadding(layer: LayerNode, timeMs: Long, scale: Float): Float {
+        var pad = 16f
+        val s = layer.strokeShadowGlow
+        if (s.strokeEnabled) pad += s.strokeWidth.evaluate(timeMs) * scale
+        if (s.shadowEnabled) pad += (s.shadowBlur.evaluate(timeMs) + max(abs(s.shadowOffsetX), abs(s.shadowOffsetY))) * scale
+        if (s.outerGlowEnabled) pad += s.outerGlowRadius.evaluate(timeMs) * scale * 1.3f
+        if (layer.effects.any { it.enabled && it.definitionId in setOf("glow", "extrude_3d", "linear_repeat", "radial_repeat", "scatter_repeat", "echo_trail") }) {
+            pad += 42f
+        }
+        val deepGlowFx = layer.effects.firstOrNull { it.enabled && it.definitionId == "ae_deep_glow" }
+        if (deepGlowFx != null) {
+            val dgRadius = deepGlowFx.eval("radius", timeMs, 1000f).coerceAtLeast(0f)
+            // Generous unclipped margin so 1000..2000px atmospheric halos dissolve smoothly with zero flat box borders
+            pad += (dgRadius * 0.42f * scale).coerceIn(110f * scale, 480f * scale)
+        }
+        // Generous padding for After Effects Pro drop shadows, Saber halos, S_Glow, Haze/Flare, and displacement
+        if (layer.effects.any { it.enabled && it.definitionId in setOf("ae_drop_shadow", "ae_saber", "ae_turbulent_displace", "ae_s_glow", "ae_looks_haze_flare") }) {
+            pad += 145f * scale
+        }
+        if (layer.type == LayerType.TEXT) {
+            val td = layer.textData
+            if (td != null && (td.enablePerChar3D || td.animators.any { it.enabled } || td.pathOptions.pathShape != TextPathShape.NONE || abs(td.letterSpacing) > 0.1f || layer.effects.any { it.enabled && it.definitionId == "text_spacing" })) {
+                pad += 155f * scale
+            }
+        }
+        val maxPad = if (deepGlowFx != null) 520f else 260f
+        return pad.coerceAtMost(maxPad)
+    }
+
+    private fun drawCheckerboard(canvas: Canvas, w: Int, h: Int) {
+        val tile = (min(w, h) / 24).coerceIn(12, 32)
+        val pLight = Paint().apply { color = Color.rgb(42, 42, 54) }
+        val pDark = Paint().apply { color = Color.rgb(28, 28, 38) }
+        canvas.drawRect(0f, 0f, w.toFloat(), h.toFloat(), pDark)
+        var y = 0
+        while (y < h) {
+            var x = if ((y / tile) % 2 == 0) 0 else tile
+            while (x < w) {
+                canvas.drawRect(x.toFloat(), y.toFloat(), (x + tile).toFloat(), (y + tile).toFloat(), pLight)
+                x += tile * 2
+            }
+            y += tile
+        }
+    }
+
+    private fun drawMissingMediaCard(canvas: Canvas, w: Float, h: Float, label: String) {
+        val bg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(34, 34, 48) }
+        val border = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.rgb(0, 230, 118)
+            style = Paint.Style.STROKE
+            strokeWidth = 3f
+        }
+        val textP = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.rgb(180, 184, 204)
+            textSize = (min(w, h) * 0.14f).coerceIn(14f, 40f)
+            textAlign = Paint.Align.CENTER
+        }
+        canvas.drawRoundRect(0f, 0f, w, h, 16f, 16f, bg)
+        canvas.drawRoundRect(2f, 2f, w - 2f, h - 2f, 16f, 16f, border)
+        canvas.drawText(label, w / 2f, h / 2f + textP.textSize * 0.35f, textP)
+    }
+
+    companion object {
+        private val SKIP_PIXEL_EFFECTS = setOf(
+            "oscillate", "swing", "auto_shake", "random_jitter", "pulse_size", "spin", "follow_path",
+            "blink", "fade_in_out",
+            "text_transform", "text_spacing", "count_up_down", "randomize_text",
+            "ae_twixtor"
+        )
+    }
+}

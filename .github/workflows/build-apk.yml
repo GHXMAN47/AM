@@ -1,0 +1,80 @@
+name: Build Signed Debug APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-debug-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Ensure persistent After Effects debug keystore exists
+        run: |
+          if [ ! -f app/aftereffects-debug.keystore ]; then
+            echo "Generating persistent app/aftereffects-debug.keystore..."
+            keytool -genkeypair -v \
+              -keystore app/aftereffects-debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=After Effects Debug, OU=Studio, O=After Effects, L=Studio, ST=CA, C=US"
+
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add -f app/aftereffects-debug.keystore
+            git commit -m "chore: persist aftereffects-debug.keystore for seamless APK updates [skip ci]"
+            git push
+          else
+            echo "Reusing existing app/aftereffects-debug.keystore."
+          fi
+          # Sync persistent keystore into root debug.keystore used by Gradle debugConfig
+          cp app/aftereffects-debug.keystore debug.keystore
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.3.1'
+
+      - name: Build Debug APK with auto-incrementing versionCode
+        env:
+          VERSION_CODE: ${{ github.run_number }}
+        run: |
+          if [ -f ./gradlew ]; then
+            chmod +x ./gradlew
+            ./gradlew assembleDebug -PversionCode=${{ github.run_number }}
+          else
+            gradle assembleDebug -PversionCode=${{ github.run_number }}
+          fi
+
+      - name: Upload Debug APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AfterEffects-debug-v1.0.${{ github.run_number }}
+          path: app/build/outputs/apk/debug/*.apk
+          retention-days: 30
+
+      - name: Publish APK to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: After Effects Build #${{ github.run_number }}
+          body: "Signed Debug APK (versionCode ${{ github.run_number }}) signed with persistent app/aftereffects-debug.keystore for direct in-place Android updates."
+          files: app/build/outputs/apk/debug/*.apk

@@ -1,0 +1,273 @@
+package com.example.model
+
+import java.util.UUID
+
+enum class AspectRatioPreset(val label: String, val ratioX: Int, val ratioY: Int) {
+    RATIO_16_9("16:9", 16, 9),
+    RATIO_9_16("9:16", 9, 16),
+    RATIO_4_5("4:5", 4, 5),
+    RATIO_1_1("1:1", 1, 1),
+    RATIO_4_3("4:3", 4, 3);
+
+    val aspectFloat: Float get() = ratioX.toFloat() / ratioY.toFloat()
+
+    fun resolveDimensions(resolution: ResolutionPreset): Pair<Int, Int> {
+        val shortEdge = resolution.shortEdge
+        return if (ratioX >= ratioY) {
+            val h = shortEdge
+            val w = ((shortEdge * ratioX.toFloat() / ratioY).toInt() / 2) * 2
+            w to h
+        } else {
+            val w = shortEdge
+            val h = ((shortEdge * ratioY.toFloat() / ratioX).toInt() / 2) * 2
+            w to h
+        }
+    }
+}
+
+enum class ResolutionPreset(val label: String, val shortEdge: Int) {
+    RES_720P("720p", 720),
+    RES_1080P("1080p", 1080),
+    RES_4K("4K", 2160)
+}
+
+enum class BackgroundStyle(val label: String) {
+    BLACK("Black"),
+    WHITE("White"),
+    TRANSPARENT("Transparent")
+}
+
+enum class LayerType(val label: String) {
+    VIDEO("Video"),
+    IMAGE("Image"),
+    SHAPE("Shape"),
+    VECTOR_PATH("Vector"),
+    TEXT("Text"),
+    AUDIO("Audio"),
+    NULL_ADJUSTMENT("Null / Adj"),
+    CAMERA("Camera"),
+    GROUP("Group")
+}
+
+enum class GroupMaskMode(val label: String) {
+    NONE("Standard Group"),
+    CLIPPING_MASK("Clipping Mask"),
+    INVERTED_MASK("Inverted Mask")
+}
+
+enum class ShapePreset(val label: String) {
+    RECTANGLE("Rectangle"),
+    ROUNDED_RECT("Rounded Rect"),
+    CIRCLE("Circle"),
+    TRIANGLE("Triangle"),
+    STAR("Star"),
+    POLYGON("Hexagon"),
+    ARROW("Arrow"),
+    HEART("Heart")
+}
+
+enum class LayerBlendMode(val label: String) {
+    NORMAL("Normal"),
+    DARKEN("Darken"),
+    MULTIPLY("Multiply"),
+    LIGHTEN("Lighten"),
+    SCREEN("Screen"),
+    ADD("Add / Linear Dodge"),
+    OVERLAY("Overlay"),
+    SOFT_LIGHT("Soft Light"),
+    DIFFERENCE("Difference"),
+    HUE("Hue"),
+    SATURATION("Saturation"),
+    COLOR("Color"),
+    LUMINOSITY("Luminosity")
+}
+
+enum class GradientType(val label: String) {
+    SOLID("Solid"),
+    LINEAR("Linear Gradient"),
+    RADIAL("Radial Gradient"),
+    SWEEP("Sweep Gradient")
+}
+
+data class GradientStop(
+    val position: Float, // 0f..1f
+    val color: Long // ARGB 0xFFRRGGBB
+)
+
+data class FillStyle(
+    val gradientType: GradientType = GradientType.SOLID,
+    val primaryColor: AnimatedColorProperty = AnimatedColorProperty(0xFF00E676),
+    val gradientStops: List<GradientStop> = listOf(
+        GradientStop(0f, 0xFF00E676),
+        GradientStop(0.5f, 0xFF06B6D4),
+        GradientStop(1f, 0xFF8B5CF6)
+    ),
+    val gradientAngleDeg: Float = 45f
+)
+
+data class StrokeShadowGlow(
+    val strokeEnabled: Boolean = false,
+    val strokeColor: Long = 0xFFFFFFFF,
+    val strokeWidth: AnimatedProperty = AnimatedProperty(4f),
+    val shadowEnabled: Boolean = false,
+    val shadowColor: Long = 0xAA000000,
+    val shadowBlur: AnimatedProperty = AnimatedProperty(14f),
+    val shadowOffsetX: Float = 6f,
+    val shadowOffsetY: Float = 8f,
+    val outerGlowEnabled: Boolean = false,
+    val outerGlowColor: Long = 0xFF00E676,
+    val outerGlowRadius: AnimatedProperty = AnimatedProperty(18f),
+    val innerGlowEnabled: Boolean = false,
+    val innerGlowColor: Long = 0xFFFFFFFF,
+    val innerGlowRadius: AnimatedProperty = AnimatedProperty(10f)
+)
+
+data class VectorPoint(
+    val id: String = UUID.randomUUID().toString(),
+    val x: Float, // Normalized -1f..1f relative to layer base size
+    val y: Float,
+    val handleInX: Float = 0f, // Relative offset from (x, y)
+    val handleInY: Float = 0f,
+    val handleOutX: Float = 0f,
+    val handleOutY: Float = 0f
+)
+
+data class VectorPathData(
+    val points: List<VectorPoint> = defaultStarWavePath(),
+    val closed: Boolean = false
+) {
+    companion object {
+        fun defaultStarWavePath(): List<VectorPoint> = listOf(
+            VectorPoint(x = -0.7f, y = 0.2f, handleInX = -0.15f, handleInY = 0.2f, handleOutX = 0.2f, handleOutY = -0.45f),
+            VectorPoint(x = 0.0f, y = -0.3f, handleInX = -0.25f, handleInY = 0f, handleOutX = 0.25f, handleOutY = 0f),
+            VectorPoint(x = 0.7f, y = 0.25f, handleInX = -0.2f, handleInY = -0.4f, handleOutX = 0.15f, handleOutY = 0.2f)
+        )
+    }
+}
+
+enum class TextAlignMode(val label: String) {
+    LEFT("Left"),
+    CENTER("Center"),
+    RIGHT("Right")
+}
+
+data class TextLayerData(
+    val text: String = "AFTER EFFECTS",
+    val fontSize: Float = 64f,
+    val fontName: String = "Space Grotesk",
+    val customFontPath: String? = null,
+    val align: TextAlignMode = TextAlignMode.CENTER,
+    val letterSpacing: Float = 0.04f,
+    val lineHeightMultiplier: Float = 1.2f,
+    val bold: Boolean = true,
+    val enablePerChar3D: Boolean = false,
+    val anchorGrouping: AnchorPointGrouping = AnchorPointGrouping.CHARACTER,
+    val groupingAlignX: Float = 0f, // -100%..100%
+    val groupingAlignY: Float = 0f, // -100%..100%
+    val fillAndStrokeOrder: TextFillStrokeOrder = TextFillStrokeOrder.FILL_OVER_STROKE,
+    val interCharBlending: TextInterCharBlending = TextInterCharBlending.NORMAL,
+    val pathOptions: TextPathOptions = TextPathOptions(),
+    val animators: List<TextAnimator> = emptyList()
+)
+
+data class CameraLayerData(
+    val active: Boolean = true,
+    val zoom: AnimatedProperty = AnimatedProperty(1.0f),
+    val focusDistance: AnimatedProperty = AnimatedProperty(0f),
+    val dofBlur: AnimatedProperty = AnimatedProperty(0f),
+    val fogEnabled: Boolean = false,
+    val fogColor: Long = 0xFF121218,
+    val fogStartDistance: AnimatedProperty = AnimatedProperty(300f),
+    val fogDensity: AnimatedProperty = AnimatedProperty(0.45f)
+)
+
+data class MediaLayerData(
+    val uriString: String = "",
+    val displayName: String = "",
+    val mediaTrimOffsetMs: Long = 0L,
+    val mediaDurationMs: Long = 5000L,
+    val volume: Float = 1f,
+    val waveformSamples: List<Float> = emptyList(),
+    // Video Speed, Velocity Ramp, Time Remapping, Reverse & Freeze Frame
+    val speed: Float = 1f, // 0.1f..10.0f constant clip speed
+    val reverse: Boolean = false,
+    val muteAudio: Boolean = false,
+    val preservePitch: Boolean = true,
+    val audioFadeInMs: Long = 0L,
+    val audioFadeOutMs: Long = 0L,
+    val useVelocityCurve: Boolean = false,
+    val velocityCurve: AnimatedProperty = AnimatedProperty(100f), // 10%..1000% speed ramp curve
+    val timeRemapEnabled: Boolean = false,
+    val timeRemapMs: AnimatedProperty = AnimatedProperty(0f), // Keyframeable source timestamp in ms
+    val freezeFrameTimeMs: Long? = null, // When non-null, holds this exact source timestamp as still freeze frame
+    // Essential Video Editing Geometry (Flip & Crop)
+    val flipH: Boolean = false,
+    val flipV: Boolean = false,
+    val cropLeft: Float = 0f,   // 0f..0.45f
+    val cropTop: Float = 0f,    // 0f..0.45f
+    val cropRight: Float = 0f,  // 0f..0.45f
+    val cropBottom: Float = 0f  // 0f..0.45f
+)
+
+data class Bookmark(
+    val id: String = UUID.randomUUID().toString(),
+    val timeMs: Long,
+    val label: String = "Beat"
+)
+
+data class LayerNode(
+    val id: String = UUID.randomUUID().toString(),
+    val name: String,
+    val type: LayerType,
+    val startTimeMs: Long = 0L,
+    val endTimeMs: Long = 5000L,
+    val visible: Boolean = true,
+    val locked: Boolean = false,
+    val parentId: String? = null,
+    val baseWidth: Float = 360f,
+    val baseHeight: Float = 360f,
+    val transform: TransformData = TransformData(),
+    val fillStyle: FillStyle = FillStyle(),
+    val strokeShadowGlow: StrokeShadowGlow = StrokeShadowGlow(),
+    val blendMode: LayerBlendMode = LayerBlendMode.NORMAL,
+    val shapePreset: ShapePreset = ShapePreset.ROUNDED_RECT,
+    val cornerRadius: Float = 28f,
+    val vectorData: VectorPathData? = null,
+    val textData: TextLayerData? = null,
+    val cameraData: CameraLayerData? = null,
+    val mediaData: MediaLayerData? = null,
+    val groupMaskMode: GroupMaskMode = GroupMaskMode.NONE,
+    val children: List<LayerNode> = emptyList(),
+    val effects: List<EffectInstance> = emptyList()
+) {
+    fun isActiveAt(timeMs: Long): Boolean = visible && timeMs in startTimeMs..endTimeMs
+}
+
+data class Project(
+    val id: String = UUID.randomUUID().toString(),
+    val name: String = "Untitled Comp",
+    val aspectRatio: AspectRatioPreset = AspectRatioPreset.RATIO_9_16,
+    val resolution: ResolutionPreset = ResolutionPreset.RES_1080P,
+    val fps: Int = 30,
+    val background: BackgroundStyle = BackgroundStyle.BLACK,
+    val customBackgroundColor: Long? = null,
+    val durationMs: Long = 6000L,
+    val bookmarks: List<Bookmark> = emptyList(),
+    val layers: List<LayerNode> = emptyList(),
+    val createdAt: Long = System.currentTimeMillis(),
+    val updatedAt: Long = System.currentTimeMillis(),
+    val thumbnailPath: String? = null
+) {
+    val width: Int get() = aspectRatio.resolveDimensions(resolution).first
+    val height: Int get() = aspectRatio.resolveDimensions(resolution).second
+    val frameDurationMs: Long get() = (1000L / fps.coerceAtLeast(1)).coerceAtLeast(16L)
+}
+
+data class SavedElementItem(
+    val id: String = UUID.randomUUID().toString(),
+    val name: String,
+    val category: String,
+    val accentColor: Long,
+    val layer: LayerNode,
+    val createdAt: Long = System.currentTimeMillis()
+)
