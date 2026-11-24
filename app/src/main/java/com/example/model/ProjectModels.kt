@@ -188,9 +188,11 @@ data class MediaLayerData(
     val mediaDurationMs: Long = 5000L,
     val volume: Float = 1f,
     val waveformSamples: List<Float> = emptyList(),
-    // Video Speed, Twixtor Optical-Flow Smoothness, Velocity Ramp, Time Remapping, Reverse & Freeze Frame
+    // Video Speed, Twixtor Optical-Flow Smoothness, AE Directional Motion Blur, Velocity Ramp, Time Remapping, Reverse & Freeze Frame
     val speed: Float = 1f, // 0.1f..4.0f (or up to 10.0f) constant clip speed
-    val twixtorSmooth: Boolean = true, // ON = optical-flow frame interpolation, OFF = raw frame-nearest timing
+    val twixtorSmooth: Boolean = true, // ON = bidirectional pyramid optical-flow interpolation, OFF = raw frame-nearest timing
+    val twixtorMotionBlur: Boolean = true, // ON = AE-style directional motion blur along optical-flow vectors
+    val twixtorMotionBlurAmount: Float = 0.50f, // 0.0f..1.0f directional motion blur intensity
     val reverse: Boolean = false,
     val muteAudio: Boolean = false,
     val preservePitch: Boolean = true,

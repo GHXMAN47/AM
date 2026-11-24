@@ -8,17 +8,26 @@ import com.example.data.MediaCache
 import com.example.model.AnimatedProperty
 import com.example.model.EffectInstance
 import com.example.model.LayerNode
+import com.example.model.LayerType
 import com.example.model.MediaLayerData
-import kotlin.math.*
+import com.example.model.Project
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToLong
 
 /**
- * RE:Vision Twixtor Optical-Flow / Motion-Weighted Frame Interpolation & Video Velocity Time Engine.
+ * Pro After Effects-Style Twixtor Optical-Flow Frame Interpolation & Time-Remapping Engine.
  *
- * Unified across BOTH Live Preview and MP4 Export:
- * - Resolves exact fractional source video timestamp clamped safely within [0, realVideoDurationMs]
- * - Uses guaranteed software ARGB_8888 bitmaps with full opaque alpha (255) — never produces black frames
- * - Falls back cleanly to current decoded source frame if Frame A or Frame B fails to decode
- * - Supports a fast interactive draft path during scrubbing/dragging and full optical-flow synthesis when paused/exporting
+ * Unified across BOTH Live Preview and 60fps MP4 Export:
+ * 1. Sequential frame-accurate decoding via MediaCodec (SequentialVideoDecoder in MediaCache)
+ *    with zero keyframe-only snapping lag.
+ * 2. True 3-level pyramid bidirectional block-matching optical flow & occlusion-aware warping
+ *    (TwixtorOpticalFlow) eliminating double-exposure ghosting on moving hands, faces & bodies.
+ * 3. AE-style directional motion blur along calculated motion vectors (default ON).
+ * 4. Strict end-of-clip timestamp clamping (0 to duration - 1 frame) and last-valid-frame hold
+ *    so slowed clips NEVER show black end frames.
+ * 5. Guaranteed opaque ARGB_8888 output with deterministic intermediate bitmap recycling.
  */
 object TwixtorVideoEngine {
 
@@ -26,8 +35,27 @@ object TwixtorVideoEngine {
         val sourceTimeMs: Double,
         val effectiveSpeed: Float, // 1.0 = 100% normal speed, 0.25 = 25% slow-mo, 2.0 = 200% fast
         val twixtorFx: EffectInstance?,
-        val smooth: Boolean = true
+        val smooth: Boolean = true,
+        val motionBlurEnabled: Boolean = true,
+        val motionBlurAmount: Float = 0.50f
     )
+
+    /**
+     * Returns true if the project contains any visible video layer with Twixtor Smooth active
+     * on a slowed-down (< 0.96x) or speed-ramped clip, so MP4 export targets buttery smooth 60fps.
+     */
+    fun hasActiveTwixtorSmoothClip(project: Project): Boolean {
+        fun check(layers: List<LayerNode>): Boolean = layers.any { node ->
+            if (!node.visible) return@any false
+            val isTwixtorClip = node.type == LayerType.VIDEO && node.mediaData != null && run {
+                val md = node.mediaData
+                val hasLegacy = node.effects.any { it.enabled && it.definitionId == "ae_twixtor" }
+                md.twixtorSmooth && (md.speed < 0.96f || (md.useVelocityCurve && md.velocityCurve.isAnimated) || hasLegacy)
+            }
+            isTwixtorClip || (node.children.isNotEmpty() && check(node.children))
+        }
+        return check(project.layers)
+    }
 
     /**
      * Computes the updated timeline clip duration (in ms) so the clip length automatically matches
@@ -55,54 +83,62 @@ object TwixtorVideoEngine {
     }
 
     /**
-     * Resolves the exact fractional source video timestamp (in ms), instantaneous speed ratio,
-     * and optical-flow Smooth flag at timeline [timeMs].
+     * Resolves the exact fractional source video timestamp (in ms), strictly clamped within
+     * [0, duration - 1 frame] so slowed clips never request out-of-bounds black frames.
      */
     fun resolveSourceTimestamp(
         layer: LayerNode,
         timeMs: Long,
-        actualMediaDurationMs: Long? = null
+        actualMediaDurationMs: Long? = null,
+        sourceFps: Float = 30f
     ): VideoTimeSample {
         val md = layer.mediaData ?: MediaLayerData()
         val rawDur = (actualMediaDurationMs ?: md.mediaDurationMs).coerceAtLeast(300L)
+        val frameDurMs = (1000.0 / sourceFps.coerceIn(12f, 120f)).coerceIn(8.3, 66.7)
         val mediaDur = rawDur.toDouble()
-        val trimOffset = md.mediaTrimOffsetMs.coerceIn(0L, (rawDur - 100L).coerceAtLeast(0L)).toDouble()
+        val maxValidMs = (mediaDur - frameDurMs).coerceAtLeast(0.0)
+        val trimOffset = md.mediaTrimOffsetMs.coerceIn(0L, maxValidMs.roundToLong()).toDouble()
         val localMs = (timeMs - layer.startTimeMs).coerceAtLeast(0L)
         val smoothEnabled = md.twixtorSmooth
+        val mbEnabled = md.twixtorMotionBlur
+        val mbAmount = md.twixtorMotionBlurAmount.coerceIn(0f, 1f)
 
         // 1. Freeze Frame holds exact captured source frame
         if (md.freezeFrameTimeMs != null) {
             return VideoTimeSample(
-                sourceTimeMs = md.freezeFrameTimeMs.toDouble().coerceIn(0.0, mediaDur),
+                sourceTimeMs = md.freezeFrameTimeMs.toDouble().coerceIn(0.0, maxValidMs),
                 effectiveSpeed = 0f,
                 twixtorFx = null,
-                smooth = false
+                smooth = false,
+                motionBlurEnabled = false,
+                motionBlurAmount = 0f
             )
         }
 
         // 2. Legacy saved ae_twixtor effect compatibility (if present in older saved project JSON)
         val twixtorFx = layer.effects.firstOrNull { it.enabled && it.definitionId == "ae_twixtor" }
         if (twixtorFx != null) {
-            val mode = twixtorFx.evalInt("timeRemapMode", timeMs, 0) // 0 = Speed %, 1 = Frame Num
+            val mode = twixtorFx.evalInt("timeRemapMode", timeMs, 0)
             val inputFps = when (twixtorFx.evalInt("inputFps", timeMs, 1)) {
                 0 -> 24.0
                 2 -> 60.0
                 else -> 30.0
             }
+            val legacyMb = twixtorFx.eval("motionBlurComp", timeMs, mbAmount).coerceIn(0f, 1f)
             if (mode == 1) {
                 val frameNum = twixtorFx.eval("frameNum", timeMs, 0f).toDouble().coerceAtLeast(0.0)
                 val prevFrameNum = twixtorFx.eval("frameNum", (timeMs - 33L).coerceAtLeast(layer.startTimeMs), frameNum.toFloat()).toDouble()
                 val instSpeed = (((frameNum - prevFrameNum) / (33.0 * inputFps / 1000.0)).toFloat()).coerceIn(-10f, 10f)
                 val rawSource = trimOffset + (frameNum * 1000.0 / inputFps)
-                val finalTs = applyReverseIfNeeded(rawSource, trimOffset, mediaDur, md.reverse)
-                return VideoTimeSample(finalTs, abs(instSpeed), twixtorFx, smoothEnabled)
+                val finalTs = applyReverseAndClamp(rawSource, trimOffset, maxValidMs, md.reverse)
+                return VideoTimeSample(finalTs, abs(instSpeed), twixtorFx, smoothEnabled, mbEnabled && legacyMb > 0.01f, legacyMb)
             } else {
                 val speedProp = twixtorFx.params["speedPercent"] ?: AnimatedProperty(100f)
                 val integratedMs = integrateSpeedProperty(speedProp, layer.startTimeMs, timeMs)
                 val instSpeed = (speedProp.evaluate(timeMs) / 100f).coerceIn(0.01f, 10f)
                 val rawSource = trimOffset + integratedMs
-                val finalTs = applyReverseIfNeeded(rawSource, trimOffset, mediaDur, md.reverse)
-                return VideoTimeSample(finalTs, instSpeed, twixtorFx, smoothEnabled)
+                val finalTs = applyReverseAndClamp(rawSource, trimOffset, maxValidMs, md.reverse)
+                return VideoTimeSample(finalTs, instSpeed, twixtorFx, smoothEnabled, mbEnabled && legacyMb > 0.01f, legacyMb)
             }
         }
 
@@ -111,8 +147,8 @@ object TwixtorVideoEngine {
             val mapped = md.timeRemapMs.evaluate(timeMs).toDouble()
             val prev = md.timeRemapMs.evaluate((timeMs - 33L).coerceAtLeast(layer.startTimeMs)).toDouble()
             val instSpeed = ((mapped - prev) / 33.0).toFloat()
-            val finalTs = applyReverseIfNeeded(mapped, 0.0, mediaDur, md.reverse)
-            return VideoTimeSample(finalTs, abs(instSpeed), null, smoothEnabled)
+            val finalTs = applyReverseAndClamp(mapped, 0.0, maxValidMs, md.reverse)
+            return VideoTimeSample(finalTs, abs(instSpeed), null, smoothEnabled, mbEnabled, mbAmount)
         }
 
         // 4. Layer Velocity / Speed Ramp Curve (Twixtor Keyframed Speed Ramp)
@@ -120,23 +156,22 @@ object TwixtorVideoEngine {
             val integratedMs = integrateSpeedProperty(md.velocityCurve, layer.startTimeMs, timeMs)
             val instSpeed = (md.velocityCurve.evaluate(timeMs) / 100f).coerceIn(0.10f, 10f)
             val rawSource = trimOffset + integratedMs
-            val finalTs = applyReverseIfNeeded(rawSource, trimOffset, mediaDur, md.reverse)
-            return VideoTimeSample(finalTs, instSpeed, null, smoothEnabled)
+            val finalTs = applyReverseAndClamp(rawSource, trimOffset, maxValidMs, md.reverse)
+            return VideoTimeSample(finalTs, instSpeed, null, smoothEnabled, mbEnabled, mbAmount)
         }
 
         // 5. Constant Twixtor Speed + Reverse
         val speed = md.speed.coerceIn(0.10f, 10f)
         val rawSource = trimOffset + localMs * speed.toDouble()
-        val finalTs = applyReverseIfNeeded(rawSource, trimOffset, mediaDur, md.reverse)
-        return VideoTimeSample(finalTs, speed, null, smoothEnabled)
+        val finalTs = applyReverseAndClamp(rawSource, trimOffset, maxValidMs, md.reverse)
+        return VideoTimeSample(finalTs, speed, null, smoothEnabled, mbEnabled, mbAmount)
     }
 
-    private fun applyReverseIfNeeded(rawMs: Double, trimOffset: Double, mediaDur: Double, reverse: Boolean): Double {
-        val safeMax = (mediaDur - 16.0).coerceAtLeast(0.0)
-        if (!reverse) return rawMs.coerceIn(0.0, safeMax)
-        val clipSpan = (safeMax - trimOffset).coerceAtLeast(100.0)
+    private fun applyReverseAndClamp(rawMs: Double, trimOffset: Double, maxValidMs: Double, reverse: Boolean): Double {
+        if (!reverse) return rawMs.coerceIn(0.0, maxValidMs)
+        val clipSpan = (maxValidMs - trimOffset).coerceAtLeast(100.0)
         val elapsed = (rawMs - trimOffset).coerceIn(0.0, clipSpan)
-        return (safeMax - elapsed).coerceIn(0.0, safeMax)
+        return (maxValidMs - elapsed).coerceIn(0.0, maxValidMs)
     }
 
     /**
@@ -148,7 +183,7 @@ object TwixtorVideoEngine {
             return (endMs - startMs) * (speedPctProp.baseValue.coerceIn(1f, 1000f) / 100.0)
         }
         val span = endMs - startMs
-        val steps = (span / 25L).toInt().coerceIn(16, 160)
+        val steps = (span / 20L).toInt().coerceIn(20, 200)
         val dt = span.toDouble() / steps
         var area = 0.0
         var prevV = speedPctProp.evaluate(startMs).coerceIn(1f, 1000f) / 100.0
@@ -163,12 +198,12 @@ object TwixtorVideoEngine {
 
     /**
      * Fetches & synthesizes the video frame at [timeMs], returning a fresh owned software ARGB_8888
-     * Bitmap with full alpha (255) (caller MUST recycle) or null only if the source URI is unreadable.
+     * Bitmap with full opaque alpha (255) (caller MUST recycle) or null only if URI is unreadable.
      *
-     * - When Smooth is ON (`sample.smooth == true`) and clip is slowed down or speed-ramped:
-     *   synthesizes optical-flow interpolated frames during BOTH live preview and MP4 export.
-     * - When Smooth is OFF (`sample.smooth == false`):
-     *   applies raw speed change with nearest-frame / frame-repeat timing and ZERO interpolation.
+     * - Smooth ON  -> sequential MediaCodec bracketing + 3-level pyramid bidirectional optical-flow
+     *                 warping + occlusion-aware anti-ghosting + AE directional motion blur.
+     * - Smooth OFF -> exact sequential frame-nearest decoding with zero interpolation.
+     * - End of clip -> strictly clamped to [0, duration - 1 frame] holding the last valid decoded frame.
      */
     fun renderVideoFrameOwned(
         mediaCache: MediaCache,
@@ -183,13 +218,19 @@ object TwixtorVideoEngine {
         if (uri.isBlank()) return null
 
         val realDurMs = mediaCache.getCachedVideoDurationMs(uri, md.mediaDurationMs)
-        val maxFrameMs = (realDurMs - 16L).coerceAtLeast(0L)
-        val sample = resolveSourceTimestamp(layer, timeMs, actualMediaDurationMs = realDurMs)
+        val srcFps = mediaCache.getVideoSourceFps(uri)
+        val frameDurMs = (1000.0 / srcFps.coerceIn(12f, 120f)).coerceIn(8.3, 66.7)
+        val maxFrameMs = (realDurMs.toDouble() - frameDurMs).coerceAtLeast(0.0)
+        val sample = resolveSourceTimestamp(
+            layer = layer,
+            timeMs = timeMs,
+            actualMediaDurationMs = realDurMs,
+            sourceFps = srcFps
+        )
         val twixtor = sample.twixtorFx
-        val clampedSampleMs = sample.sourceTimeMs.roundToLong().coerceIn(0L, maxFrameMs)
+        val clampedSourceMs = sample.sourceTimeMs.coerceIn(0.0, maxFrameMs)
+        val clampedMsLong = clampedSourceMs.roundToLong()
 
-        // Smooth OFF -> raw nearest/frame-repeat timing with ZERO interpolation in preview and export.
-        // Smooth ON  -> optical-flow interpolation whenever slowed (< 0.96x) or speed-ramped.
         val hasAnimatedSpeedRamp = md.useVelocityCurve && md.velocityCurve.isAnimated
         val shouldInterpolate = sample.smooth && (
             sample.effectiveSpeed < 0.96f ||
@@ -197,131 +238,89 @@ object TwixtorVideoEngine {
                 twixtor != null
             )
 
+        // Smooth OFF -> frame-accurate nearest frame (sequential MediaCodec), ZERO interpolation
         if (!shouldInterpolate) {
             if (isExport) {
-                return mediaCache.getExportVideoFrame(uri, clampedSampleMs, targetMaxDim)
+                return mediaCache.getExportVideoFrame(uri, clampedMsLong, targetMaxDim)
                     ?: mediaCache.getExportVideoFrame(uri, 0L, targetMaxDim)
             }
-            val cached = if (fastDraft) {
-                mediaCache.getVideoFrame(uri, clampedSampleMs, targetMaxDim)
-                    ?: mediaCache.getExactVideoFrame(uri, clampedSampleMs, targetMaxDim)
-                    ?: mediaCache.getVideoFrame(uri, 0L, targetMaxDim)
-            } else {
-                mediaCache.getExactVideoFrame(uri, clampedSampleMs, targetMaxDim)
-                    ?: mediaCache.getVideoFrame(uri, clampedSampleMs, targetMaxDim)
-                    ?: mediaCache.getVideoFrame(uri, 0L, targetMaxDim)
-            } ?: return null
+            val cached = mediaCache.getExactVideoFrame(uri, clampedMsLong, targetMaxDim)
+                ?: mediaCache.getVideoFrame(uri, clampedMsLong, targetMaxDim)
+                ?: mediaCache.getVideoFrame(uri, 0L, targetMaxDim)
+                ?: return null
             return copyAsOpaqueArgb8888(cached)
         }
 
-        // Determine source frame interval
-        val inputFps = if (twixtor != null) {
-            when (twixtor.evalInt("inputFps", timeMs, 1)) {
-                0 -> 24.0
-                2 -> 60.0
-                else -> 30.0
-            }
-        } else 30.0
+        val frameInterp = twixtor?.evalInt("frameInterp", timeMs, 2) ?: 2 // 0=Nearest, 2=Optical-Flow Synthesis
+        val motionSensitivity = (twixtor?.eval("motionSensitivity", timeMs, 80f) ?: 80f).coerceIn(10f, 100f) / 100f
+        val imagePrep = twixtor?.evalInt("imagePrep", timeMs, 0) ?: 0
 
-        val frameInterp = twixtor?.evalInt("frameInterp", timeMs, 2) ?: 2 // 0=Nearest, 1=Blend, 2=Optical-Flow Synthesis
-        val motionSensitivity = (twixtor?.eval("motionSensitivity", timeMs, 74f) ?: 74f).coerceIn(0f, 100f) / 100f
-        val imagePrep = twixtor?.evalInt("imagePrep", timeMs, 0) ?: 0 // 0=None, 1=Contrast/Edge Enhance
-        val motionBlurComp = (twixtor?.eval("motionBlurComp", timeMs, 0.22f) ?: 0.16f).coerceIn(0f, 1f)
+        // During live playback (fastDraft && !isExport), cap synthesis resolution cleanly
+        // so preview stays fluid on Dispatchers.Default while full export runs at full resolution.
+        val interpDim = if (!isExport && fastDraft) min(targetMaxDim, 420) else targetMaxDim
 
-        val frameDurMs = 1000.0 / inputFps
-        val exactFrameIdx = (sample.sourceTimeMs.coerceIn(0.0, maxFrameMs.toDouble()) / frameDurMs).coerceAtLeast(0.0)
-        val frameAIdx = floor(exactFrameIdx).toLong()
-        val frameBIdx = frameAIdx + 1L
-        val alpha = (exactFrameIdx - frameAIdx).toFloat().coerceIn(0f, 1f)
+        // Obtain exact sequential bracketing frames (Frame A <= clampedSourceMs <= Frame B) via MediaCodec
+        val bracket = mediaCache.getAdjacentVideoFramesOwned(
+            uriString = uri,
+            targetTimeMs = clampedSourceMs,
+            maxDim = interpDim,
+            isExport = isExport
+        ) ?: return null
 
-        val timeAMs = (frameAIdx * frameDurMs).roundToLong().coerceIn(0L, maxFrameMs)
-        val timeBMs = (frameBIdx * frameDurMs).roundToLong().coerceIn(0L, maxFrameMs)
+        val bmpA = bracket.bitmapA
+        val bmpB = bracket.bitmapB
 
-        if (frameInterp == 0 || (alpha < 0.02f && motionBlurComp < 0.05f) || timeAMs == timeBMs) {
-            val nearestMs = if (alpha < 0.5f) timeAMs else timeBMs
-            if (isExport) {
-                return mediaCache.getExportVideoFrame(uri, nearestMs, targetMaxDim)
-                    ?: mediaCache.getExportVideoFrame(uri, clampedSampleMs, targetMaxDim)
-                    ?: mediaCache.getExportVideoFrame(uri, 0L, targetMaxDim)
-            }
-            val bmp = mediaCache.getExactVideoFrame(uri, nearestMs, targetMaxDim)
-                ?: mediaCache.getVideoFrame(uri, nearestMs, targetMaxDim)
-                ?: mediaCache.getVideoFrame(uri, clampedSampleMs, targetMaxDim)
-                ?: mediaCache.getVideoFrame(uri, 0L, targetMaxDim)
-                ?: return null
-            return copyAsOpaqueArgb8888(bmp)
-        }
-
-        // During live playback (fastDraft && !isExport), cap optical-flow synthesis dimension so
-        // real-time playback stays fluid on Dispatchers.Default while still interpolating smoothly.
-        val interpDim = if (!isExport && fastDraft) min(targetMaxDim, 384) else targetMaxDim
-
-        // Decode Frame A & Frame B (owned during export, cached during preview)
-        val bmpA = if (isExport) {
-            mediaCache.getExportVideoFrame(uri, timeAMs, interpDim)
-                ?: mediaCache.getExportVideoFrame(uri, clampedSampleMs, interpDim)
-                ?: mediaCache.getExportVideoFrame(uri, 0L, interpDim)
-                ?: return null
-        } else {
-            mediaCache.getExactVideoFrame(uri, timeAMs, interpDim)
-                ?: mediaCache.getVideoFrame(uri, timeAMs, interpDim)
-                ?: mediaCache.getVideoFrame(uri, clampedSampleMs, interpDim)
-                ?: mediaCache.getVideoFrame(uri, 0L, interpDim)
-                ?: return null
-        }
-
-        val bmpB = if (isExport) {
-            mediaCache.getExportVideoFrame(uri, timeBMs, interpDim)
-        } else {
-            mediaCache.getExactVideoFrame(uri, timeBMs, interpDim)
-                ?: mediaCache.getVideoFrame(uri, timeBMs, interpDim)
-        }
-
-        if (bmpB == null || bmpA === bmpB || bmpA.isRecycled || bmpB.isRecycled ||
-            bmpA.width != bmpB.width || bmpA.height != bmpB.height ||
-            bmpA.width < 2 || bmpA.height < 2
+        // If at end of clip (bmpB == null) or invalid/identical pair -> hold Frame A cleanly (NEVER black!)
+        if (frameInterp == 0 ||
+            bmpB == null ||
+            bmpB === bmpA ||
+            bmpA.isRecycled ||
+            bmpB.isRecycled ||
+            bmpA.width != bmpB.width ||
+            bmpA.height != bmpB.height ||
+            bmpA.width < 2 ||
+            bmpA.height < 2
         ) {
-            if (isExport) {
-                if (bmpB != null && bmpB !== bmpA && !bmpB.isRecycled) bmpB.recycle()
-                return bmpA
-            }
-            return copyAsOpaqueArgb8888(bmpA)
+            if (bmpB != null && bmpB !== bmpA && !bmpB.isRecycled) bmpB.recycle()
+            return bmpA
         }
 
-        var safeA: Bitmap? = null
-        var safeB: Bitmap? = null
+        val spanMs = (bracket.ptsBMs - bracket.ptsAMs).coerceAtLeast(1.0)
+        val alpha = ((clampedSourceMs - bracket.ptsAMs) / spanMs).toFloat().coerceIn(0f, 1f)
+
+        // When practically aligned with Frame A and motion blur is off, return Frame A directly
+        if (alpha < 0.015f && !sample.motionBlurEnabled) {
+            if (!bmpB.isRecycled) bmpB.recycle()
+            return bmpA
+        }
+        // When practically aligned with Frame B and motion blur is off, return Frame B directly
+        if (alpha > 0.985f && !sample.motionBlurEnabled) {
+            if (!bmpA.isRecycled) bmpA.recycle()
+            return bmpB
+        }
+
+        val pairCacheKey = "$uri:${bracket.ptsAMs.roundToLong()}:${bracket.ptsBMs.roundToLong()}"
         var synthesized: Bitmap? = null
         try {
-            safeA = if (bmpA.config == Bitmap.Config.ARGB_8888) bmpA else copyAsOpaqueArgb8888(bmpA)
-            safeB = if (bmpB.config == Bitmap.Config.ARGB_8888) bmpB else copyAsOpaqueArgb8888(bmpB)
-
             synthesized = runCatching {
-                when (frameInterp) {
-                    1 -> blendFramesLinear(safeA, safeB, alpha)
-                    else -> synthesizeOpticalFlowFrame(
-                        bmpA = safeA,
-                        bmpB = safeB,
-                        alpha = alpha,
-                        motionSensitivity = motionSensitivity,
-                        contrastEdgePrep = imagePrep == 1,
-                        motionBlurComp = motionBlurComp,
-                        speedRatio = sample.effectiveSpeed
-                    )
-                }
+                TwixtorOpticalFlow.synthesizeFrame(
+                    bmpA = bmpA,
+                    bmpB = bmpB,
+                    alpha = alpha,
+                    pairCacheKey = pairCacheKey,
+                    motionSensitivity = motionSensitivity,
+                    contrastEdgePrep = imagePrep == 1,
+                    motionBlurEnabled = sample.motionBlurEnabled,
+                    motionBlurAmount = sample.motionBlurAmount,
+                    speedRatio = sample.effectiveSpeed,
+                    fastDraft = fastDraft && !isExport
+                )
             }.getOrNull()
 
-            return if (isExport) {
-                synthesized ?: bmpA
-            } else {
-                synthesized ?: copyAsOpaqueArgb8888(bmpA)
-            }
+            return synthesized ?: bmpA
         } finally {
-            if (safeA != null && safeA !== bmpA && !safeA.isRecycled) safeA.recycle()
-            if (safeB != null && safeB !== bmpB && !safeB.isRecycled) safeB.recycle()
-            if (isExport) {
-                if (!bmpB.isRecycled) bmpB.recycle()
-                if (synthesized != null && !bmpA.isRecycled) bmpA.recycle()
-            }
+            if (!bmpB.isRecycled) bmpB.recycle()
+            if (synthesized != null && !bmpA.isRecycled) bmpA.recycle()
         }
     }
 
@@ -333,172 +332,5 @@ object TwixtorVideoEngine {
         c.drawColor(Color.BLACK)
         c.drawBitmap(src, 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG))
         return out
-    }
-
-    private fun blendFramesLinear(bmpA: Bitmap, bmpB: Bitmap, alpha: Float): Bitmap {
-        val w = bmpA.width
-        val h = bmpA.height
-        val count = w * h
-        val pxA = IntArray(count)
-        val pxB = IntArray(count)
-        bmpA.getPixels(pxA, 0, w, 0, 0, w, h)
-        bmpB.getPixels(pxB, 0, w, 0, 0, w, h)
-
-        val outPx = IntArray(count)
-        val inv = 1f - alpha
-        for (i in 0 until count) {
-            val cA = pxA[i]; val cB = pxB[i]
-            val r = (((cA ushr 16) and 0xFF) * inv + ((cB ushr 16) and 0xFF) * alpha).toInt().coerceIn(0, 255)
-            val g = (((cA ushr 8) and 0xFF) * inv + ((cB ushr 8) and 0xFF) * alpha).toInt().coerceIn(0, 255)
-            val b = ((cA and 0xFF) * inv + (cB and 0xFF) * alpha).toInt().coerceIn(0, 255)
-            // Always preserve full opaque alpha (255) for decoded video frames
-            outPx[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
-        }
-        return Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
-            setPixels(outPx, 0, w, 0, 0, w, h)
-        }
-    }
-
-    /**
-     * Motion-Weighted Optical-Flow Frame Synthesis (Twixtor Core):
-     * Computes smooth bidirectional Lucas-Kanade motion vectors on a fast coarse grid,
-     * warps Frame A forward and Frame B backward with finite-coordinate guards and
-     * full opaque alpha (255) output.
-     */
-    private fun synthesizeOpticalFlowFrame(
-        bmpA: Bitmap,
-        bmpB: Bitmap,
-        alpha: Float,
-        motionSensitivity: Float,
-        contrastEdgePrep: Boolean,
-        motionBlurComp: Float,
-        speedRatio: Float
-    ): Bitmap {
-        val w = bmpA.width
-        val h = bmpA.height
-        val count = w * h
-        val pxA = IntArray(count)
-        val pxB = IntArray(count)
-        bmpA.getPixels(pxA, 0, w, 0, 0, w, h)
-        bmpB.getPixels(pxB, 0, w, 0, 0, w, h)
-
-        // Coarse optical flow grid (fast on mobile CPU, smooth upsampled flow)
-        val gridScale = (80f / max(w, h).coerceAtLeast(1)).coerceAtMost(0.25f)
-        val gw = (w * gridScale).toInt().coerceIn(16, 84)
-        val gh = (h * gridScale).toInt().coerceIn(16, 84)
-        val gCount = gw * gh
-
-        val lumA = FloatArray(gCount)
-        val lumB = FloatArray(gCount)
-        for (gy in 0 until gh) {
-            val sy = ((gy + 0.5f) / gridScale).toInt().coerceIn(0, h - 1)
-            val sRow = sy * w
-            val gRow = gy * gw
-            for (gx in 0 until gw) {
-                val sx = ((gx + 0.5f) / gridScale).toInt().coerceIn(0, w - 1)
-                val cA = pxA[sRow + sx]; val cB = pxB[sRow + sx]
-                var lA = (0.299f * ((cA ushr 16) and 0xFF) + 0.587f * ((cA ushr 8) and 0xFF) + 0.114f * (cA and 0xFF)) / 255f
-                var lB = (0.299f * ((cB ushr 16) and 0xFF) + 0.587f * ((cB ushr 8) and 0xFF) + 0.114f * (cB and 0xFF)) / 255f
-                if (contrastEdgePrep) {
-                    lA = ((lA - 0.5f) * 1.45f + 0.5f).coerceIn(0f, 1f)
-                    lB = ((lB - 0.5f) * 1.45f + 0.5f).coerceIn(0f, 1f)
-                }
-                lumA[gRow + gx] = lA
-                lumB[gRow + gx] = lB
-            }
-        }
-
-        // Lucas-Kanade 3x3 windowed optical flow estimation per coarse grid cell
-        val flowX = FloatArray(gCount)
-        val flowY = FloatArray(gCount)
-        val maxFlowPx = (3.5f + motionSensitivity * 8.5f) / gridScale.coerceAtLeast(0.05f)
-        val sensitivityGain = 0.35f + motionSensitivity * 0.95f
-
-        for (gy in 1 until gh - 1) {
-            val gRow = gy * gw
-            for (gx in 1 until gw - 1) {
-                var sumIx2 = 0f
-                var sumIy2 = 0f
-                var sumIxIy = 0f
-                var sumIxIt = 0f
-                var sumIyIt = 0f
-                for (ky in -1..1) {
-                    val r = (gy + ky) * gw
-                    for (kx in -1..1) {
-                        val idx = r + (gx + kx)
-                        val ix = (lumA[idx + 1] - lumA[idx - 1] + lumB[idx + 1] - lumB[idx - 1]) * 0.25f
-                        val iy = (lumA[idx + gw] - lumA[idx - gw] + lumB[idx + gw] - lumB[idx - gw]) * 0.25f
-                        val it = lumB[idx] - lumA[idx]
-                        sumIx2 += ix * ix
-                        sumIy2 += iy * iy
-                        sumIxIy += ix * iy
-                        sumIxIt += ix * it
-                        sumIyIt += iy * it
-                    }
-                }
-                val reg = 0.018f + (1f - motionSensitivity) * 0.045f
-                val a11 = sumIx2 + reg
-                val a22 = sumIy2 + reg
-                val det = a11 * a22 - sumIxIy * sumIxIy
-                if (abs(det) > 1e-6f && det.isFinite()) {
-                    val vxGrid = (-(a22 * sumIxIt - sumIxIy * sumIyIt) / det) * sensitivityGain
-                    val vyGrid = (-(-sumIxIy * sumIxIt + a11 * sumIyIt) / det) * sensitivityGain
-                    val vx = (vxGrid / gridScale)
-                    val vy = (vyGrid / gridScale)
-                    flowX[gRow + gx] = if (vx.isFinite()) vx.coerceIn(-maxFlowPx, maxFlowPx) else 0f
-                    flowY[gRow + gx] = if (vy.isFinite()) vy.coerceIn(-maxFlowPx, maxFlowPx) else 0f
-                }
-            }
-        }
-
-        // Smooth motion vector field to prevent block artifacts
-        val tmp = FloatArray(gCount)
-        EffectProcessorAePro.boxBlurFloatChannel(flowX, tmp, gw, gh, 2, 2)
-        EffectProcessorAePro.boxBlurFloatChannel(flowY, tmp, gw, gh, 2, 2)
-
-        // Bidirectional motion-compensated warp + optional velocity Motion Blur Compensation
-        val outPx = IntArray(count)
-        val invAlpha = 1f - alpha
-        val mbScale = motionBlurComp * (0.35f + min(speedRatio, 3f) * 0.35f)
-        val useMotionBlur = mbScale > 0.04f
-
-        for (y in 0 until h) {
-            val fy = y * gridScale
-            val row = y * w
-            for (x in 0 until w) {
-                val fxCoord = x * gridScale
-                val rawVx = EffectProcessorAePro.sampleFloatBilinear(flowX, gw, gh, fxCoord, fy)
-                val rawVy = EffectProcessorAePro.sampleFloatBilinear(flowY, gw, gh, fxCoord, fy)
-                val vx = if (rawVx.isFinite()) rawVx else 0f
-                val vy = if (rawVy.isFinite()) rawVy else 0f
-
-                val cA = EffectProcessorAePro.sampleArgbBilinear(pxA, w, h, x - vx * alpha, y - vy * alpha)
-                val cB = EffectProcessorAePro.sampleArgbBilinear(pxB, w, h, x + vx * invAlpha, y + vy * invAlpha)
-
-                var r = ((cA ushr 16) and 0xFF) * invAlpha + ((cB ushr 16) and 0xFF) * alpha
-                var g = ((cA ushr 8) and 0xFF) * invAlpha + ((cB ushr 8) and 0xFF) * alpha
-                var b = (cA and 0xFF) * invAlpha + (cB and 0xFF) * alpha
-
-                if (useMotionBlur && (abs(vx) > 1.2f || abs(vy) > 1.2f)) {
-                    val bx = (vx * mbScale * 0.5f).coerceIn(-22f, 22f)
-                    val by = (vy * mbScale * 0.5f).coerceIn(-22f, 22f)
-                    val s1 = EffectProcessorAePro.sampleArgbBilinear(pxA, w, h, x - vx * alpha - bx, y - vy * alpha - by)
-                    val s2 = EffectProcessorAePro.sampleArgbBilinear(pxB, w, h, x + vx * invAlpha + bx, y + vy * invAlpha + by)
-                    r = r * 0.56f + ((s1 ushr 16) and 0xFF) * 0.22f + ((s2 ushr 16) and 0xFF) * 0.22f
-                    g = g * 0.56f + ((s1 ushr 8) and 0xFF) * 0.22f + ((s2 ushr 8) and 0xFF) * 0.22f
-                    b = b * 0.56f + (s1 and 0xFF) * 0.22f + (s2 and 0xFF) * 0.22f
-                }
-
-                // Force full opaque alpha (255) so Twixtor frames are NEVER black or transparent
-                outPx[row + x] = (0xFF shl 24) or
-                    (r.toInt().coerceIn(0, 255) shl 16) or
-                    (g.toInt().coerceIn(0, 255) shl 8) or
-                    b.toInt().coerceIn(0, 255)
-            }
-        }
-
-        return Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
-            setPixels(outPx, 0, w, 0, 0, w, h)
-        }
     }
 }

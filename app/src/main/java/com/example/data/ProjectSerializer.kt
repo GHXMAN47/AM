@@ -214,6 +214,8 @@ object ProjectSerializer {
                 })
                 put("speed", md.speed.toDouble())
                 put("twixtorSmooth", md.twixtorSmooth)
+                put("twixtorMotionBlur", md.twixtorMotionBlur)
+                put("twixtorMotionBlurAmount", md.twixtorMotionBlurAmount.toDouble())
                 put("reverse", md.reverse)
                 put("muteAudio", md.muteAudio)
                 put("preservePitch", md.preservePitch)
@@ -323,6 +325,8 @@ object ProjectSerializer {
                 waveformSamples = (0 until wf.length()).map { wf.optDouble(it, 0.3).toFloat() },
                 speed = m.optDouble("speed", 1.0).toFloat().coerceIn(0.1f, 10f),
                 twixtorSmooth = m.optBoolean("twixtorSmooth", true),
+                twixtorMotionBlur = m.optBoolean("twixtorMotionBlur", true),
+                twixtorMotionBlurAmount = m.optDouble("twixtorMotionBlurAmount", 0.50).toFloat().coerceIn(0f, 1f),
                 reverse = m.optBoolean("reverse", false),
                 muteAudio = m.optBoolean("muteAudio", false),
                 preservePitch = m.optBoolean("preservePitch", true),
