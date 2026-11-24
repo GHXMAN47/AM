@@ -148,7 +148,10 @@ class RenderEngine(
         val proj = VirtualCamera3D.project(world, activeCamera)
         val hasCopyBg = layer.effects.any { it.enabled && it.definitionId == "copy_background" }
         val hasTextExplosion = layer.effects.any { it.enabled && it.definitionId == "ae_text_explosion" }
+        val hasDeepGlow = layer.effects.any { it.enabled && it.definitionId == "ae_deep_glow" }
         val useFullFrameTextExplosion = hasTextExplosion && layer.type == LayerType.TEXT
+        val useFullFrameDeepGlow = hasDeepGlow && !hasCopyBg && layer.type != LayerType.GROUP
+        val dgPad = if (hasDeepGlow) (min(canvasW, canvasH) * 0.22f).roundToInt().coerceIn(72, 260) else 0
         val canUseCache = !isExport && !hasCopyBg && proj.dofBlurRadius <= 1.2f && proj.fogFactor <= 0.02f && canvasW <= 1920 && canvasH <= 1920
         val cacheKey = if (canUseCache) layerContentCacheKey(layer, timeMs, scaleToProject, canvasW, canvasH) else null
 
@@ -160,7 +163,7 @@ class RenderEngine(
         } else null
 
         if (layerBmp == null) {
-            // Render layer content into an offscreen buffer (either full-frame for Copy Background / Group / Text Explosion, or local box)
+            // Render layer content into an offscreen buffer (padded full-canvas for Deep Glow, full-frame for Copy BG / Group / Text Explosion, or local box)
             var renderedBmp: Bitmap = when {
                 layer.type == LayerType.GROUP -> renderGroupUnit(
                     group = layer,
@@ -186,6 +189,31 @@ class RenderEngine(
                             h = canvasH.toFloat(),
                             scaleToProject = scaleToProject,
                             fullFrame = true,
+                            interactiveFastPath = interactiveFastPath,
+                            isExport = isExport
+                        )
+                    }
+                }
+                useFullFrameDeepGlow -> {
+                    // Padded full-canvas transparent buffer so Deep Glow radiates freely far beyond
+                    // text/layer bounds with ZERO rectangular edge cutoff
+                    val fullW = max(canvasW + dgPad * 2, (layer.baseWidth * scaleToProject).roundToInt() + dgPad * 2)
+                        .coerceAtMost(canvasW * 2 + 520)
+                    val fullH = max(canvasH + dgPad * 2, (layer.baseHeight * scaleToProject).roundToInt() + dgPad * 2)
+                        .coerceAtMost(canvasH * 2 + 520)
+                    Bitmap.createBitmap(fullW, fullH, Bitmap.Config.ARGB_8888).also { bmp ->
+                        val c = Canvas(bmp)
+                        val boxW = layer.baseWidth * scaleToProject
+                        val boxH = layer.baseHeight * scaleToProject
+                        c.translate((fullW - boxW) * 0.5f, (fullH - boxH) * 0.5f)
+                        drawPrimitiveContent(
+                            canvas = c,
+                            layer = layer,
+                            timeMs = timeMs,
+                            w = boxW,
+                            h = boxH,
+                            scaleToProject = scaleToProject,
+                            fullFrame = false,
                             interactiveFastPath = interactiveFastPath,
                             isExport = isExport
                         )
@@ -262,6 +290,22 @@ class RenderEngine(
                         renderedBmp = exploded
                     }
                     continue
+                }
+
+                // Guarantee padded full-canvas transparent headroom for Deep Glow on Groups / Copy-BG layers too
+                if (fx.definitionId == "ae_deep_glow" && dgPad > 0 && (renderedBmp.width < canvasW + dgPad || renderedBmp.height < canvasH + dgPad)) {
+                    val paddedW = max(renderedBmp.width + dgPad * 2, canvasW + dgPad * 2).coerceAtMost(canvasW * 2 + 520)
+                    val paddedH = max(renderedBmp.height + dgPad * 2, canvasH + dgPad * 2).coerceAtMost(canvasH * 2 + 520)
+                    val padded = Bitmap.createBitmap(paddedW, paddedH, Bitmap.Config.ARGB_8888)
+                    val pc = Canvas(padded)
+                    pc.drawBitmap(
+                        renderedBmp,
+                        (paddedW - renderedBmp.width) * 0.5f,
+                        (paddedH - renderedBmp.height) * 0.5f,
+                        null
+                    )
+                    renderedBmp.recycle()
+                    renderedBmp = padded
                 }
 
                 val next = EffectProcessorAePro.process(renderedBmp, fx, timeMs, scaleToProject)

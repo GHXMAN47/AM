@@ -424,6 +424,229 @@ class ExampleUnitTest {
     assertEquals(0f, rEnd.blurXPx, 0.01f)
     assertEquals(0f, rEnd.blurYPx, 0.01f)
   }
+
+  @Test
+  fun proTools_beatMaker_audioKeys_stabilizer_and_vectorscope_workAccurately() {
+    val engine = com.example.engine.ProToolsEngine
+
+    // 1. Beat Maker: 120 BPM over 2000ms -> 0, 500, 1000, 1500, 2000
+    val bpmBeats = engine.generateBpmBeats(0L, 2000L, 120f)
+    assertEquals(listOf(0L, 500L, 1000L, 1500L, 2000L), bpmBeats)
+
+    // Auto-detect transient spikes in synthetic envelope
+    val env = MutableList(100) { 0.05f }
+    listOf(20, 50, 80).forEach { idx ->
+      env[idx] = 0.95f
+      env[idx + 1] = 0.45f
+    }
+    val detected = engine.detectBeatsFromEnvelope(env, 0L, 4000L, sensitivity = 0.65f, minGapMs = 200L)
+    assertEquals("Should detect all 3 transient spikes", 3, detected.size)
+
+    // 2. Audio Keys: convert envelope into Scale XY keyframes
+    val kfs = engine.generateAudioKeyframes(
+      envelope = env,
+      startMs = 0L,
+      endMs = 2000L,
+      minVal = 1.0f,
+      maxVal = 1.5f,
+      stepMs = 100L,
+      smoothing = 0f,
+      threshold = 0.1f
+    )
+    assertTrue("Should generate dense audio keyframes", kfs.size >= 15)
+    assertEquals(1.0f, kfs.first().value, 0.01f)
+    assertTrue("Peak audio keyframe should rise near maxVal", kfs.maxOf { it.value } > 1.35f)
+    val shapeLayer = com.example.model.LayerNode(name = "Pulse", type = com.example.model.LayerType.SHAPE)
+    val pulsed = engine.applyAudioKeysToLayer(shapeLayer, com.example.engine.AudioKeysTarget.SCALE_XY, kfs)
+    assertEquals(kfs.size, pulsed.transform.scaleX.keyframes.size)
+    assertEquals(kfs.size, pulsed.transform.scaleY.keyframes.size)
+
+    // 3. Stabilizer: reduces high-frequency positional shake
+    val shakyKfs = (0..10).map { i ->
+      com.example.model.Keyframe(timeMs = i * 100L, value = if (i % 2 == 0) 40f else -40f)
+    }
+    val shakyLayer = shapeLayer.copy(
+      transform = shapeLayer.transform.copy(posX = com.example.model.AnimatedProperty(0f, shakyKfs))
+    )
+    val stab = engine.smoothTransformTrajectory(shakyLayer, smoothness = 0.8f, strength = 1.0f)
+    val origPeak = shakyKfs.maxOf { kotlin.math.abs(it.value) }
+    val smoothPeak = stab.layer.transform.posX.keyframes.drop(2).dropLast(2).maxOf { kotlin.math.abs(it.value) }
+    assertTrue("Stabilizer must significantly dampen jitter ($smoothPeak < $origPeak)", smoothPeak < origPeak * 0.5f)
+
+    // 4. Live Rec.709 Vectorscope: neutral gray stays centered (0% sat), pure red maps to upper-left (Cr>0, Cb<0)
+    val grayPixels = IntArray(32 * 32) { 0xFF808080.toInt() }
+    val grayScope = engine.computeVectorscopeFromPixels(grayPixels, 32, 32, gridSize = 64)
+    assertEquals(0f, grayScope.avgSaturationPct, 0.1f)
+    assertTrue(grayScope.peakChromaPct < 1f)
+
+    val redPixels = IntArray(32 * 32) { 0xFFFF0000.toInt() }
+    val redScope = engine.computeVectorscopeFromPixels(redPixels, 32, 32, gridSize = 64)
+    assertTrue("Pure red must register high saturation", redScope.avgSaturationPct > 95f)
+    assertTrue("Pure red must register strong peak chroma", redScope.peakChromaPct > 85f)
+  }
+
+  @Test
+  fun proTools_shiftKf_reverseKf_and_splitText_workCleanly() {
+    val engine = com.example.engine.ProToolsEngine
+    val layer = com.example.model.LayerNode(
+      name = "Hero",
+      type = com.example.model.LayerType.TEXT,
+      startTimeMs = 0L,
+      endTimeMs = 3000L,
+      transform = com.example.model.TransformData(
+        posX = com.example.model.AnimatedProperty(
+          baseValue = 0f,
+          keyframes = listOf(
+            com.example.model.Keyframe(timeMs = 0L, value = -200f, easingToNext = com.example.model.EasingCurve.fromPreset(com.example.model.EasingPreset.EASE_IN)),
+            com.example.model.Keyframe(timeMs = 400L, value = 50f, easingToNext = com.example.model.EasingCurve.fromPreset(com.example.model.EasingPreset.LINEAR)),
+            com.example.model.Keyframe(timeMs = 1000L, value = 200f)
+          )
+        )
+      ),
+      textData = com.example.model.TextLayerData(text = "PRO FX", fontSize = 64f)
+    )
+
+    // 1. Shift KF forward by +500ms
+    val shifted = engine.shiftLayerKeyframes(layer, deltaMs = 500L, scope = com.example.engine.KeyframeScope.ALL_PROPERTIES)
+    assertEquals(listOf(500L, 900L, 1500L), shifted.transform.posX.keyframes.map { it.timeMs })
+    assertEquals(listOf(-200f, 50f, 200f), shifted.transform.posX.keyframes.map { it.value })
+
+    // 2. Reverse KF: [0, 400, 1000] with values [-200, 50, 200] -> [0, 600, 1000] with values [200, 50, -200]
+    val reversed = engine.reverseLayerKeyframes(layer, scope = com.example.engine.KeyframeScope.ALL_PROPERTIES)
+    assertEquals(listOf(0L, 600L, 1000L), reversed.transform.posX.keyframes.map { it.timeMs })
+    assertEquals(listOf(200f, 50f, -200f), reversed.transform.posX.keyframes.map { it.value })
+    // Verify Bezier reversal: old segment 0 (EASE_IN) becomes new segment 1 (EASE_OUT)
+    assertEquals(com.example.model.EasingPreset.EASE_OUT, reversed.transform.posX.keyframes[1].easingToNext.preset)
+
+    // 3. Split Text by Characters (excluding space -> 5 chars: P, R, O, F, X) with 50ms stagger
+    val charLayers = engine.splitTextLayer(layer, com.example.engine.SplitTextMode.CHARACTERS, staggerMs = 50L)
+    assertEquals(5, charLayers.size)
+    assertEquals(listOf("P", "R", "O", "F", "X"), charLayers.map { it.textData?.text })
+    assertEquals(listOf(0L, 50L, 100L, 150L, 200L), charLayers.map { it.startTimeMs })
+    // X positions must progress monotonically left to right
+    val charXs = charLayers.map { it.transform.posX.evaluate(it.startTimeMs) }
+    assertTrue("Split character layers must be arranged left-to-right", charXs.zipWithNext().all { (a, b) -> b > a })
+
+    // 4. Split Text by Words -> 2 word layers: "PRO", "FX"
+    val wordLayers = engine.splitTextLayer(layer, com.example.engine.SplitTextMode.WORDS, staggerMs = 100L)
+    assertEquals(2, wordLayers.size)
+    assertEquals(listOf("PRO", "FX"), wordLayers.map { it.textData?.text })
+    assertEquals(listOf(0L, 100L), wordLayers.map { it.startTimeMs })
+  }
+
+  @Test
+  fun proDeepGlow_vibrantPurpleColorPreservation_andCrispInterior() {
+    val w = 160
+    val h = 160
+    // Vibrant purple/violet glyph block (#A855F7 -> R=168, G=85, B=247) on transparent background
+    val purple = 0xFFA855F7.toInt()
+    val srcPx = IntArray(w * h) { idx ->
+      val x = idx % w
+      val y = idx / w
+      if (x in 72..87 && y in 72..87) purple else 0x00000000
+    }
+
+    val outPurple = com.example.engine.ProDeepGlowRenderer.processPixels(
+      srcPx = srcPx,
+      w = w,
+      h = h,
+      blendMode = 0, // Screen
+      radiusParam = 1000f,
+      scaleToProject = 1f,
+      exposure = 0.85f,
+      thresholdPct = 0f,
+      aspectRatio = 1.0f,
+      enableAngle = false,
+      angleDeg = 0f,
+      tintMode = 0,
+      tintColorArgb = 0xFF00E676.toInt(),
+      sourceOpacityPct = 100f,
+      unmult = true
+    )
+
+    // 1. Mid-to-outer halo must radiate vibrant violet/purple (B > R > G, NOT muddy gray or flat white!)
+    val haloPx = outPurple[80 * w + 100] // 12px outside the purple block
+    val hA = (haloPx ushr 24) and 0xFF
+    val hR = (haloPx ushr 16) and 0xFF
+    val hG = (haloPx ushr 8) and 0xFF
+    val hB = haloPx and 0xFF
+    assertTrue("Purple glow halo must be clearly luminous (alpha=$hA)", hA > 45)
+    assertTrue("Purple halo must preserve violet hue (B=$hB > R=$hR > G=$hG)", hB > hR && hR > hG + 20)
+    val haloSat = (hB - hG).toFloat() / hB.coerceAtLeast(1)
+    assertTrue("Purple halo must stay vibrantly saturated, not muddy gray (sat=$haloSat)", haloSat > 0.45f)
+
+    // 2. Interior of the crisp purple text must stay rich & un-washed-out (NOT flat chalky white!)
+    val centerPx = outPurple[80 * w + 80]
+    val cR = (centerPx ushr 16) and 0xFF
+    val cG = (centerPx ushr 8) and 0xFF
+    val cB = centerPx and 0xFF
+    assertTrue("Interior text must preserve vibrant violet hue without chalky white blowout (R=$cR, G=$cG, B=$cB)", cB > cG + 45 && cR > cG + 20)
+
+    // 3. Filmic soft-clip curve is strictly monotonic and bounded in [0, 1]
+    val clipSamples = listOf(0f, 0.25f, 0.75f, 1.5f, 3.0f, 5.0f).map {
+      com.example.engine.ProDeepGlowRenderer.filmicSoftClip(it)
+    }
+    assertTrue("Filmic soft-clip must be strictly increasing", clipSamples.zipWithNext().all { (a, b) -> b > a })
+    assertTrue("Filmic soft-clip must stay bounded <= 1.0", clipSamples.last() <= 1.0f)
+  }
+
+  @Test
+  fun twixtorTool_removedFromEffects_and_scalesDurationAndSmoothFlag() {
+    // 1. Completely removed from Effects catalog (id and name)
+    assertNull(EffectCatalog.allEffects.firstOrNull { it.id == "ae_twixtor" })
+    assertNull(EffectCatalog.allEffects.firstOrNull { it.name.contains("Twixtor", ignoreCase = true) })
+
+    // 2. Smooth defaults to ON on MediaLayerData
+    val defaultMd = com.example.model.MediaLayerData()
+    assertTrue("Twixtor Smooth toggle must default to ON", defaultMd.twixtorSmooth)
+    assertEquals(1.0f, defaultMd.speed, 0.001f)
+
+    // 3. Automatic timeline duration adjustment matches chosen speed (0.25x, 0.5x, 1.0x, 2.0x)
+    assertEquals(20_000L, com.example.engine.TwixtorVideoEngine.computeAdjustedDurationMs(5000L, 0L, 0.25f))
+    assertEquals(10_000L, com.example.engine.TwixtorVideoEngine.computeAdjustedDurationMs(5000L, 0L, 0.50f))
+    assertEquals(5_000L, com.example.engine.TwixtorVideoEngine.computeAdjustedDurationMs(5000L, 0L, 1.00f))
+    assertEquals(2_500L, com.example.engine.TwixtorVideoEngine.computeAdjustedDurationMs(5000L, 0L, 2.00f))
+
+    // 4. Smooth ON vs Smooth OFF propagates cleanly into VideoTimeSample (constant & speed ramp)
+    val smoothSlowClip = com.example.model.LayerNode(
+      name = "Clip",
+      type = com.example.model.LayerType.VIDEO,
+      startTimeMs = 0L,
+      endTimeMs = 10_000L,
+      mediaData = com.example.model.MediaLayerData(mediaDurationMs = 5000L, speed = 0.5f, twixtorSmooth = true)
+    )
+    val sampleSmoothOn = com.example.engine.TwixtorVideoEngine.resolveSourceTimestamp(smoothSlowClip, 2000L)
+    assertTrue("Smooth ON sample must report smooth=true", sampleSmoothOn.smooth)
+    assertEquals(0.5f, sampleSmoothOn.effectiveSpeed, 0.001f)
+    assertEquals(1000.0, sampleSmoothOn.sourceTimeMs, 1.0)
+
+    val rawSlowClip = smoothSlowClip.copy(mediaData = smoothSlowClip.mediaData!!.copy(twixtorSmooth = false))
+    val sampleSmoothOff = com.example.engine.TwixtorVideoEngine.resolveSourceTimestamp(rawSlowClip, 2000L)
+    assertFalse("Smooth OFF sample must report smooth=false", sampleSmoothOff.smooth)
+    assertEquals(0.5f, sampleSmoothOff.effectiveSpeed, 0.001f)
+    assertEquals(1000.0, sampleSmoothOff.sourceTimeMs, 1.0)
+
+    // 5. Keyframed speed ramp duration & evaluation
+    val rampProp = com.example.model.AnimatedProperty(
+      baseValue = 100f,
+      keyframes = listOf(
+        com.example.model.Keyframe(timeMs = 0L, value = 50f),
+        com.example.model.Keyframe(timeMs = 4000L, value = 150f)
+      )
+    )
+    val rampDur = com.example.engine.TwixtorVideoEngine.computeAdjustedDurationMs(
+      mediaDurationMs = 5000L,
+      trimOffsetMs = 0L,
+      speed = 1f,
+      useRamp = true,
+      velocityCurve = rampProp,
+      startMs = 0L,
+      currentDurMs = 4000L
+    )
+    // Average speed across linear 50%..150% ramp is 100% -> ~5000ms
+    assertTrue("Ramp adjusted duration should be ~5000ms (got $rampDur)", rampDur in 4800L..5200L)
+  }
 }
+
 
 

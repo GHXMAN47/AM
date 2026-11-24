@@ -263,22 +263,6 @@ object EffectCatalog {
             )
         ),
         EffectDefinition(
-            id = "ae_twixtor",
-            name = "Twixtor",
-            category = EffectCategory.AFTER_EFFECTS_PRO,
-            summary = "RE:Vision Twixtor optical-flow & motion-weighted velocity time remapping with motion blur compensation",
-            params = listOf(
-                dropdown("timeRemapMode", "Time Remap Mode", listOf("Speed %", "Frame Num"), 0),
-                p("speedPercent", "Speed %", 100f, 1f, 1000f, "%"),
-                p("frameNum", "Frame Num", 0f, 0f, 3000f, "f"),
-                dropdown("inputFps", "Input: Frame Rate", listOf("24 fps", "30 fps", "60 fps"), 1),
-                dropdown("frameInterp", "Frame Interp", listOf("Nearest", "Blend", "Motion Weighted Blend"), 2),
-                p("motionSensitivity", "Motion Sensitivity", 70f, 0f, 100f, "%"),
-                dropdown("imagePrep", "Image Prep", listOf("None", "Contrast/Edge Enhance"), 0),
-                p("motionBlurComp", "Motion Blur Compensation", 0.25f, 0f, 1.0f, "")
-            )
-        ),
-        EffectDefinition(
             id = "ae_looks_colorista",
             name = "Looks: Colorista",
             category = EffectCategory.AFTER_EFFECTS_PRO,

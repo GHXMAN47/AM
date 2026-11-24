@@ -40,6 +40,7 @@ enum class DashboardTab {
 }
 
 enum class PreviewQuality(val label: String, val shortLabel: String, val maxLongEdge: Int) {
+    AUTO("Auto", "AUTO", 1920),
     FULL_HD("Full HD", "HD", 1920),
     BALANCED("Balanced", "BAL", 1080)
 }
@@ -89,6 +90,11 @@ data class StudioUiState(
     val showExportDialog: Boolean = false,
     val showProjectSettings: Boolean = false,
     val showVectorDrawDialog: Boolean = false,
+    val showProToolsDrawer: Boolean = false,
+    val showVectorscope: Boolean = false,
+    val vectorscopeData: VectorscopeData? = null,
+    val activeProToolModal: com.example.ui.ProToolModal? = null,
+    val proToolBusyMessage: String? = null,
     val showReplaceMediaType: LayerType? = null,
     val vectorEditMode: Boolean = false,
     val selectedVectorPointId: String? = null,
@@ -99,7 +105,7 @@ data class StudioUiState(
     val hasClipboardEffects: Boolean = false,
     val availableFonts: List<FontOption> = emptyList(),
     val previewBitmap: Bitmap? = null,
-    val previewQuality: PreviewQuality = PreviewQuality.FULL_HD,
+    val previewQuality: PreviewQuality = PreviewQuality.AUTO,
     val cameraPreviewEnabled: Boolean = true,
     val isInteracting: Boolean = false,
     val isScrubbing: Boolean = false,
@@ -187,11 +193,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
                 val projMax = max(proj.width, proj.height).coerceAtLeast(720)
                 val isFastDraft = interacting || scrubbing
+                val isHighQuality = quality == PreviewQuality.AUTO || quality == PreviewQuality.FULL_HD
                 val targetMaxEdge = when {
-                    isFastDraft -> if (quality == PreviewQuality.FULL_HD) 540 else 440
-                    playing -> if (quality == PreviewQuality.FULL_HD) 720 else 560
+                    isFastDraft -> if (isHighQuality) 540 else 440
+                    playing -> if (isHighQuality) 720 else 560
                     else -> {
-                        val minCrisp = if (quality == PreviewQuality.FULL_HD) 1280 else 900
+                        val minCrisp = if (isHighQuality) 1280 else 900
                         vpLongEdge.coerceIn(minCrisp, min(quality.maxLongEdge, max(projMax, 1080)))
                     }
                 }
@@ -217,7 +224,17 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     if (!bmp.isRecycled) bmp.recycle()
                     return@collectLatest
                 }
-                _uiState.update { it.copy(previewBitmap = bmp) }
+                val scopeData = if (_uiState.value.showVectorscope) {
+                    runCatching { ProToolsEngine.computeVectorscope(bmp) }.getOrNull()
+                } else {
+                    null
+                }
+                _uiState.update { cur ->
+                    cur.copy(
+                        previewBitmap = bmp,
+                        vectorscopeData = if (cur.showVectorscope) scopeData ?: cur.vectorscopeData else null
+                    )
+                }
             }
         }
     }
@@ -544,6 +561,13 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             )
         }
         _uiState.update { it.copy(showProjectSettings = false) }
+    }
+
+    fun renameActiveProject(newName: String) {
+        val trimmed = newName.trim()
+        val current = _uiState.value.activeProject ?: return
+        if (trimmed.isEmpty() || trimmed == current.name) return
+        mutateProject { p -> p.copy(name = trimmed.take(48)) }
     }
 
     // ==================== TRANSPORT & PLAYBACK ====================
@@ -1901,6 +1925,379 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    // ==================== QUICK-ACCESS PRO TOOLS (2-PAGE DRAWER) ====================
+
+    fun toggleProToolsDrawer() {
+        _uiState.update { it.copy(showProToolsDrawer = !it.showProToolsDrawer) }
+    }
+
+    fun setShowProToolsDrawer(show: Boolean) {
+        _uiState.update { it.copy(showProToolsDrawer = show) }
+    }
+
+    fun openProToolModal(modal: com.example.ui.ProToolModal?) {
+        _uiState.update {
+            it.copy(
+                activeProToolModal = modal,
+                showProToolsDrawer = if (modal != null) false else it.showProToolsDrawer
+            )
+        }
+    }
+
+    fun toggleVectorscope() {
+        val next = !_uiState.value.showVectorscope
+        _uiState.update { it.copy(showVectorscope = next, vectorscopeData = if (!next) null else it.vectorscopeData) }
+        if (next) {
+            val existingBmp = _uiState.value.previewBitmap
+            if (existingBmp != null && !existingBmp.isRecycled) {
+                viewModelScope.launch(Dispatchers.Default) {
+                    val data = runCatching { ProToolsEngine.computeVectorscope(existingBmp) }.getOrNull()
+                    if (data != null && _uiState.value.showVectorscope) {
+                        _uiState.update { it.copy(vectorscopeData = data) }
+                    }
+                }
+            } else {
+                requestPreviewRender()
+            }
+            showSnackbar("Live Vectorscope enabled")
+        } else {
+            showSnackbar("Vectorscope hidden")
+        }
+    }
+
+    fun duplicateFromProTools() {
+        if (_uiState.value.selectedLayerIds.isEmpty()) {
+            showSnackbar("Select a layer or group first to duplicate")
+            return
+        }
+        duplicateSelectedLayers()
+        _uiState.update { it.copy(showProToolsDrawer = false) }
+    }
+
+    fun insertAdjustmentLayerFromProTools() {
+        addNullOrAdjustmentLayer(asCopyBgAdjustment = true)
+        _uiState.update { it.copy(showProToolsDrawer = false) }
+        showSnackbar("Inserted Adjustment Layer (Copy Background ON)")
+    }
+
+    fun tapBeatAtPlayhead() {
+        val t = _uiState.value.playheadMs
+        mutateProject { p ->
+            val duplicate = p.bookmarks.any { abs(it.timeMs - t) < 70L }
+            if (duplicate) p
+            else {
+                val next = (p.bookmarks + Bookmark(timeMs = t, label = "Beat ${p.bookmarks.size + 1}")).sortedBy { it.timeMs }
+                p.copy(bookmarks = next)
+            }
+        }
+    }
+
+    fun clearAllBookmarks() {
+        mutateProject { p -> p.copy(bookmarks = emptyList()) }
+        showSnackbar("Cleared all timeline beat markers")
+    }
+
+    fun generateBpmBeatMarkers(bpm: Float, replaceExisting: Boolean) {
+        val proj = _uiState.value.activeProject ?: return
+        val times = ProToolsEngine.generateBpmBeats(0L, proj.durationMs, bpm)
+        mutateProject { p ->
+            val base = if (replaceExisting) emptyList() else p.bookmarks
+            val merged = (base + times.mapIndexed { idx, t -> Bookmark(timeMs = t, label = "Beat ${idx + 1}") })
+                .sortedBy { it.timeMs }
+            p.copy(bookmarks = merged)
+        }
+        showSnackbar("Placed ${times.size} beat markers at ${bpm.toInt()} BPM")
+    }
+
+    fun autoDetectBeatsFromTrack(audioLayerId: String, sensitivity: Float, replaceExisting: Boolean) {
+        val proj = _uiState.value.activeProject ?: return
+        val srcLayer = proj.layers.firstOrNull { it.id == audioLayerId }
+        if (srcLayer == null) {
+            showSnackbar("Select an audio or video track first")
+            return
+        }
+        val md = srcLayer.mediaData
+        if (md == null) {
+            showSnackbar("Selected track has no media source")
+            return
+        }
+        _uiState.update { it.copy(proToolBusyMessage = "Analyzing audio transients…") }
+        viewModelScope.launch(Dispatchers.Default) {
+            val clipDur = (srcLayer.endTimeMs - srcLayer.startTimeMs).coerceAtLeast(300L)
+            val env = ProToolsEngine.extractAudioEnvelope(
+                context = getApplication(),
+                uriString = md.uriString,
+                mediaTrimOffsetMs = md.mediaTrimOffsetMs,
+                durationMs = clipDur,
+                existingSamples = md.waveformSamples,
+                numBins = 220
+            )
+            val beats = if (env.isNotEmpty()) {
+                ProToolsEngine.detectBeatsFromEnvelope(
+                    envelope = env,
+                    startMs = srcLayer.startTimeMs,
+                    endMs = srcLayer.endTimeMs,
+                    sensitivity = sensitivity
+                )
+            } else {
+                emptyList()
+            }
+            withContext(Dispatchers.Main) {
+                _uiState.update { it.copy(proToolBusyMessage = null) }
+                if (beats.isEmpty()) {
+                    showSnackbar("No distinct beats detected — try increasing Sensitivity or use BPM Grid")
+                } else {
+                    mutateProject { p ->
+                        val base = if (replaceExisting) emptyList() else p.bookmarks
+                        val next = (base + beats.mapIndexed { idx, t -> Bookmark(timeMs = t, label = "Beat ${idx + 1}") })
+                            .sortedBy { it.timeMs }
+                        p.copy(bookmarks = next)
+                    }
+                    showSnackbar("Auto-detected ${beats.size} beat markers")
+                }
+            }
+        }
+    }
+
+    fun applyAudioKeys(
+        audioLayerId: String,
+        target: AudioKeysTarget,
+        minVal: Float,
+        maxVal: Float,
+        stepMs: Long,
+        smoothing: Float,
+        threshold: Float
+    ) {
+        val proj = _uiState.value.activeProject ?: return
+        val targetLayer = _uiState.value.primarySelectedLayer
+        if (targetLayer == null) {
+            showSnackbar("Select a target layer first")
+            return
+        }
+        val audioLayer = proj.layers.firstOrNull { it.id == audioLayerId }
+        val md = audioLayer?.mediaData
+        if (audioLayer == null || md == null) {
+            showSnackbar("Select an audio or video source track")
+            return
+        }
+        _uiState.update { it.copy(proToolBusyMessage = "Generating Audio Keys…") }
+        viewModelScope.launch(Dispatchers.Default) {
+            val clipDur = (audioLayer.endTimeMs - audioLayer.startTimeMs).coerceAtLeast(300L)
+            val env = ProToolsEngine.extractAudioEnvelope(
+                context = getApplication(),
+                uriString = md.uriString,
+                mediaTrimOffsetMs = md.mediaTrimOffsetMs,
+                durationMs = clipDur,
+                existingSamples = md.waveformSamples,
+                numBins = 240
+            )
+            val kfs = ProToolsEngine.generateAudioKeyframes(
+                envelope = env,
+                startMs = audioLayer.startTimeMs,
+                endMs = audioLayer.endTimeMs,
+                minVal = minVal,
+                maxVal = maxVal,
+                stepMs = stepMs,
+                smoothing = smoothing,
+                threshold = threshold
+            )
+            withContext(Dispatchers.Main) {
+                _uiState.update { it.copy(proToolBusyMessage = null, activeProToolModal = null) }
+                if (kfs.isEmpty()) {
+                    showSnackbar("Could not extract audio amplitude from selected track")
+                } else {
+                    updateSelectedLayer { l -> ProToolsEngine.applyAudioKeysToLayer(l, target, kfs) }
+                    showSnackbar("Generated ${kfs.size} Audio Keys on ${target.label}")
+                }
+            }
+        }
+    }
+
+    fun applyStabilizer(smoothness: Float, strength: Float, autoCropScale: Boolean) {
+        val proj = _uiState.value.activeProject ?: return
+        val targetLayer = _uiState.value.primarySelectedLayer
+        if (targetLayer == null) {
+            showSnackbar("Select a video or animated layer to stabilize")
+            return
+        }
+        _uiState.update { it.copy(proToolBusyMessage = "Tracking motion frames…") }
+        viewModelScope.launch(Dispatchers.Default) {
+            val result = ProToolsEngine.analyzeAndStabilizeVideo(
+                mediaCache = mediaCache,
+                layer = targetLayer,
+                projectWidth = proj.width,
+                projectHeight = proj.height,
+                smoothness = smoothness,
+                strength = strength,
+                autoCropScale = autoCropScale,
+                onProgress = { pct ->
+                    _uiState.update { it.copy(proToolBusyMessage = "Stabilizing ${(pct * 100).toInt()}%…") }
+                }
+            )
+            withContext(Dispatchers.Main) {
+                _uiState.update { it.copy(proToolBusyMessage = null, activeProToolModal = null) }
+                updateSelectedLayer { result.layer }
+                val scalePct = ((result.appliedScale - 1f) * 100f).toInt()
+                val msg = if (targetLayer.type == LayerType.VIDEO) {
+                    "Stabilized ${result.framesAnalyzed} frames (max shake ${"%.1f".format(result.maxJitterPx)}px, +${scalePct}% crop)"
+                } else {
+                    "Smoothed Transform trajectory (${result.framesAnalyzed} keyframes)"
+                }
+                showSnackbar(msg)
+            }
+        }
+    }
+
+    fun shiftSelectedKeyframes(
+        deltaMs: Long,
+        scope: KeyframeScope,
+        rangeOnly: Boolean,
+        rangeStartMs: Long,
+        rangeEndMs: Long
+    ) {
+        val target = _uiState.value.primarySelectedLayer
+        if (target == null) {
+            showSnackbar("Select a layer first")
+            return
+        }
+        val count = ProToolsEngine.countKeyframesInScope(target, scope, rangeOnly, rangeStartMs, rangeEndMs)
+        if (count == 0) {
+            showSnackbar("No keyframes found in ${scope.label}")
+            return
+        }
+        updateSelectedLayer { l ->
+            ProToolsEngine.shiftLayerKeyframes(l, deltaMs, scope, rangeOnly, rangeStartMs, rangeEndMs)
+        }
+        _uiState.update { it.copy(activeProToolModal = null) }
+        val sign = if (deltaMs >= 0L) "+" else ""
+        showSnackbar("Shifted $count keyframe(s) by ${sign}${deltaMs}ms")
+    }
+
+    fun reverseSelectedKeyframes(
+        scope: KeyframeScope,
+        rangeOnly: Boolean,
+        rangeStartMs: Long,
+        rangeEndMs: Long
+    ) {
+        val target = _uiState.value.primarySelectedLayer
+        if (target == null) {
+            showSnackbar("Select a layer first")
+            return
+        }
+        val count = ProToolsEngine.countKeyframesInScope(target, scope, rangeOnly, rangeStartMs, rangeEndMs)
+        if (count < 2) {
+            showSnackbar("Need at least 2 keyframes in ${scope.label} to reverse")
+            return
+        }
+        updateSelectedLayer { l ->
+            ProToolsEngine.reverseLayerKeyframes(l, scope, rangeOnly, rangeStartMs, rangeEndMs)
+        }
+        _uiState.update { it.copy(activeProToolModal = null) }
+        showSnackbar("Reversed $count keyframe(s) cleanly")
+    }
+
+    fun splitSelectedTextLayer(mode: SplitTextMode, staggerMs: Long, hideOriginal: Boolean) {
+        val target = _uiState.value.primarySelectedLayer
+        if (target == null || target.type != LayerType.TEXT) {
+            showSnackbar("Select a Text layer first to Split Text")
+            return
+        }
+        val pieces = ProToolsEngine.splitTextLayer(
+            source = target,
+            mode = mode,
+            staggerMs = staggerMs,
+            fontManager = fontManager,
+            timeMs = _uiState.value.playheadMs
+        )
+        if (pieces.isEmpty()) {
+            showSnackbar("Text layer is empty")
+            return
+        }
+        val newIds = pieces.map { it.id }.toSet()
+        mutateCurrentLayers { list ->
+            val idx = list.indexOfFirst { it.id == target.id }
+            val updatedList = if (hideOriginal) {
+                list.map { if (it.id == target.id) it.copy(visible = false) else it }
+            } else list
+            if (idx >= 0) {
+                val mutable = updatedList.toMutableList()
+                mutable.addAll(idx + 1, pieces)
+                mutable
+            } else {
+                updatedList + pieces
+            }
+        }
+        _uiState.update {
+            it.copy(
+                activeProToolModal = null,
+                showProToolsDrawer = false,
+                selectedLayerIds = newIds,
+                multiSelectMode = newIds.size > 1,
+                showInspector = false
+            )
+        }
+        showSnackbar("Split text into ${pieces.size} ${mode.label.lowercase()} layer(s)")
+    }
+
+    fun applyTwixtorSettings(
+        speed: Float,
+        smooth: Boolean,
+        useRamp: Boolean,
+        velocityCurve: AnimatedProperty
+    ) {
+        val layer = _uiState.value.primarySelectedLayer
+        if (layer == null || layer.type != LayerType.VIDEO || layer.mediaData == null) {
+            showSnackbar("Select a video clip on the timeline to apply Twixtor")
+            return
+        }
+        val md = layer.mediaData
+        val clampedSpeed = speed.coerceIn(0.10f, 4.00f)
+        val rampActive = useRamp && velocityCurve.isAnimated
+        val currentDurMs = (layer.endTimeMs - layer.startTimeMs).coerceAtLeast(250L)
+        val newDurMs = TwixtorVideoEngine.computeAdjustedDurationMs(
+            mediaDurationMs = md.mediaDurationMs,
+            trimOffsetMs = md.mediaTrimOffsetMs,
+            speed = clampedSpeed,
+            useRamp = rampActive,
+            velocityCurve = velocityCurve,
+            startMs = layer.startTimeMs,
+            currentDurMs = currentDurMs
+        )
+        val newEndMs = layer.startTimeMs + newDurMs
+        val cleanCurve = if (rampActive) velocityCurve else AnimatedProperty(clampedSpeed * 100f)
+
+        mutateProject(recordUndo = true) { p ->
+            fun updateRecursive(list: List<LayerNode>): List<LayerNode> = list.map { node ->
+                if (node.id == layer.id) {
+                    val curMd = node.mediaData ?: md
+                    node.copy(
+                        endTimeMs = newEndMs,
+                        mediaData = curMd.copy(
+                            speed = clampedSpeed,
+                            twixtorSmooth = smooth,
+                            useVelocityCurve = rampActive,
+                            velocityCurve = cleanCurve,
+                            timeRemapEnabled = false
+                        )
+                    )
+                } else if (node.children.isNotEmpty()) {
+                    node.copy(children = updateRecursive(node.children))
+                } else {
+                    node
+                }
+            }
+            p.copy(
+                durationMs = max(p.durationMs, newEndMs),
+                layers = updateRecursive(p.layers)
+            )
+        }
+        _uiState.update { it.copy(activeProToolModal = null, showProToolsDrawer = false) }
+        val smoothLabel = if (smooth) "Smooth ON" else "Smooth OFF"
+        val speedLabel = if (rampActive) "Speed Ramp (${velocityCurve.keyframes.size} KF)" else "${"%.2f".format(clampedSpeed)}x"
+        showSnackbar("Twixtor applied: $speedLabel · $smoothLabel")
+        requestPreviewRender()
+    }
+
     // ==================== CRISP NATIVE HD LIVE PREVIEW RENDERER ====================
 
     fun updatePreviewViewport(widthPx: Int, heightPx: Int, zoom: Float) {
@@ -1917,10 +2314,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun togglePreviewQuality() {
-        val next = if (_uiState.value.previewQuality == PreviewQuality.FULL_HD) {
-            PreviewQuality.BALANCED
-        } else {
-            PreviewQuality.FULL_HD
+        val next = when (_uiState.value.previewQuality) {
+            PreviewQuality.AUTO -> PreviewQuality.FULL_HD
+            PreviewQuality.FULL_HD -> PreviewQuality.BALANCED
+            PreviewQuality.BALANCED -> PreviewQuality.AUTO
         }
         _uiState.update { it.copy(previewQuality = next) }
         showSnackbar("Preview Quality: ${next.label} (${next.maxLongEdge}p)")

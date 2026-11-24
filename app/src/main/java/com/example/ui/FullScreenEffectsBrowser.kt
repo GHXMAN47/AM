@@ -55,11 +55,12 @@ fun FullScreenEffectsBrowserPage(
 ) {
     val context = LocalContext.current
     val prefs = remember(context) { context.getSharedPreferences(FX_FAV_PREFS, Context.MODE_PRIVATE) }
+    val validEffectIds = remember { EffectCatalog.allEffects.mapTo(HashSet()) { it.id } }
     var favoriteIds by remember {
         mutableStateOf(
-            prefs.getStringSet(FX_FAV_KEY, null)?.toSet() ?: setOf(
-                "ae_text_explosion", "ae_deep_glow", "ae_bevel_alpha", "ae_saber", "ae_s_sharpen", "ae_bcc_unsharp_mask", "ae_twixtor"
-            )
+            (prefs.getStringSet(FX_FAV_KEY, null)?.toSet() ?: setOf(
+                "ae_text_explosion", "ae_deep_glow", "ae_bevel_alpha", "ae_saber", "ae_s_sharpen", "ae_bcc_unsharp_mask"
+            )).intersect(validEffectIds)
         )
     }
     var query by remember { mutableStateOf("") }
@@ -159,7 +160,7 @@ fun FullScreenEffectsBrowserPage(
                 onValueChange = { query = it },
                 placeholder = {
                     Text(
-                        "Search Text Explosion, Deep Glow, MBL, S_Sharpen, Saber, Twixtor...",
+                        "Search Text Explosion, Deep Glow, MBL, S_Sharpen, Saber...",
                         style = MaterialTheme.typography.bodySmall,
                         color = StudioTextMuted,
                         maxLines = 1,
@@ -379,7 +380,6 @@ private fun iconForEffect(def: EffectDefinition): ImageVector = when {
     "sharpen" in def.id || "unsharp" in def.id -> Icons.Outlined.Details
     "blur" in def.id -> Icons.Outlined.BlurOn
     "shadow" in def.id || "bevel" in def.id -> Icons.Outlined.Layers
-    "twixtor" in def.id -> Icons.Outlined.SlowMotionVideo
     "displace" in def.id || "warp" in def.id || "swirl" in def.id || "turbulent" in def.id -> Icons.Outlined.Waves
     "looks" in def.id || "curves" in def.id || "tritone" in def.id || "gradient" in def.id -> Icons.Outlined.ColorLens
     "flux" in def.id || "noise" in def.id -> Icons.Outlined.Grain

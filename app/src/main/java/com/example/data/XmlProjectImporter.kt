@@ -630,7 +630,6 @@ object XmlProjectImporter {
     }
 
     private fun mapAmEffectId(amId: String): String = when {
-        "twixtor" in amId -> "ae_twixtor"
         "gaussian" in amId || "blur" == amId -> "gaussian_blur"
         "motionblur" in amId -> "motion_blur"
         "dirblur" in amId -> "directional_blur"

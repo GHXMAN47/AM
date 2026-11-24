@@ -213,6 +213,7 @@ object ProjectSerializer {
                     md.waveformSamples.forEach { put(it.toDouble()) }
                 })
                 put("speed", md.speed.toDouble())
+                put("twixtorSmooth", md.twixtorSmooth)
                 put("reverse", md.reverse)
                 put("muteAudio", md.muteAudio)
                 put("preservePitch", md.preservePitch)
@@ -321,13 +322,14 @@ object ProjectSerializer {
                 volume = m.optDouble("volume", 1.0).toFloat(),
                 waveformSamples = (0 until wf.length()).map { wf.optDouble(it, 0.3).toFloat() },
                 speed = m.optDouble("speed", 1.0).toFloat().coerceIn(0.1f, 10f),
+                twixtorSmooth = m.optBoolean("twixtorSmooth", true),
                 reverse = m.optBoolean("reverse", false),
                 muteAudio = m.optBoolean("muteAudio", false),
                 preservePitch = m.optBoolean("preservePitch", true),
                 audioFadeInMs = m.optLong("audioFadeInMs", 0L).coerceAtLeast(0L),
                 audioFadeOutMs = m.optLong("audioFadeOutMs", 0L).coerceAtLeast(0L),
                 useVelocityCurve = m.optBoolean("useVelocityCurve", false),
-                velocityCurve = decodeAnimProp(m.optJSONObject("velocityCurve"), 1f),
+                velocityCurve = decodeAnimProp(m.optJSONObject("velocityCurve"), 100f),
                 timeRemapEnabled = m.optBoolean("timeRemapEnabled", false),
                 timeRemapMs = decodeAnimProp(m.optJSONObject("timeRemapMs"), 0f),
                 freezeFrameTimeMs = if (m.has("freezeFrameTimeMs") && !m.isNull("freezeFrameTimeMs")) m.optLong("freezeFrameTimeMs") else null,
