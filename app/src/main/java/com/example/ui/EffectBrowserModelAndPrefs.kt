@@ -80,7 +80,7 @@ internal object EffectBrowserDirectory {
             title = "Drawing & Edge",
             category = EffectCategory.DRAWING_EDGE,
             accentHex = 0xFF10B981,
-            featuredPreviewIds = listOf("ae_saber", "glow_scan", "electric_edges", "halftone")
+            featuredPreviewIds = listOf("electric_edge_saber", "ae_saber", "glow_scan", "halftone")
         ),
         VisualCategorySpec(
             id = "cat_blur",
@@ -177,6 +177,7 @@ internal object EffectBrowserDirectory {
     )
 
     private val recentlyAddedPriorityIds: List<String> = listOf(
+        "electric_edge_saber",
         "ae_magic_bullet_looks",
         "ae_deep_glow",
         "pro_texture_cells",

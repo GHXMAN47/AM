@@ -109,8 +109,50 @@ fun DockedLayerInspector(
                 }
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(0.dp)
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)
                 ) {
+                    if (layer.type == LayerType.TEXT) {
+                        val headerTd = layer.textData ?: TextLayerData()
+                        val headerFontFamily = remember(headerTd.fontName, headerTd.customFontPath) {
+                            viewModel.fontManager.resolveComposeFontFamily(headerTd.fontName, headerTd.customFontPath)
+                        }
+                        Surface(
+                            color = if (state.showQuickFontStrip) EmeraldAccentContainer else StudioPanel,
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(
+                                1.dp,
+                                if (state.showQuickFontStrip) EmeraldAccent else StudioOutline
+                            ),
+                            modifier = Modifier
+                                .heightIn(min = 34.dp)
+                                .widthIn(max = 132.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { viewModel.setShowQuickFontStrip(!state.showQuickFontStrip) }
+                                .testTag("inspector_header_font_dropdown")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(3.dp)
+                            ) {
+                                Text(
+                                    text = headerTd.fontName,
+                                    fontFamily = headerFontFamily,
+                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
+                                    color = if (state.showQuickFontStrip) EmeraldAccent else StudioTextPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false)
+                                )
+                                Icon(
+                                    imageVector = if (state.showQuickFontStrip) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
+                                    contentDescription = "Open quick font selector",
+                                    tint = EmeraldAccent,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                            }
+                        }
+                    }
                     if (layer.type == LayerType.GROUP && state.editingGroupId == null) {
                         IconButton(
                             onClick = { viewModel.enterEditGroup(layer.id) },
@@ -1128,6 +1170,14 @@ private fun EffectsStackSection(
                         playheadMs = playheadMs,
                         viewModel = viewModel
                     )
+                } else if (fx.definitionId == com.example.engine.ProElectricEdgeSaberRenderer.EFFECT_ID) {
+                    ElectricEdgeSaberInspectorSection(
+                        layer = layer,
+                        fx = fx,
+                        def = def,
+                        playheadMs = playheadMs,
+                        viewModel = viewModel
+                    )
                 } else if (fx.definitionId in com.example.engine.ProceduralTexturesRenderer.SUPPORTED_IDS) {
                     ProceduralTextureInspectorSection(
                         fx = fx,
@@ -1233,6 +1283,127 @@ private fun ContextContentSection(
     when (layer.type) {
         LayerType.TEXT -> {
             val td = layer.textData ?: TextLayerData()
+            val activeFontFamily = remember(td.fontName, td.customFontPath) {
+                viewModel.fontManager.resolveComposeFontFamily(td.fontName, td.customFontPath)
+            }
+
+            // Alight Motion-style Text Editor Top Bar: Font Dropdown (opens Level 1 Quick Font Strip), Bold, & View All Fonts
+            Surface(
+                color = StudioPanelElevated,
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, StudioOutline),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    // Font Dropdown Trigger -> Opens Level 1 Quick Font Strip at bottom
+                    Surface(
+                        color = if (state.showQuickFontStrip) EmeraldAccentContainer else StudioBackground,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(
+                            1.dp,
+                            if (state.showQuickFontStrip) EmeraldAccent else StudioOutline
+                        ),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable { viewModel.setShowQuickFontStrip(!state.showQuickFontStrip) }
+                            .testTag("text_editor_font_dropdown")
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "FONT",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp, letterSpacing = 0.7.sp),
+                                    color = StudioTextMuted
+                                )
+                                Text(
+                                    text = td.fontName,
+                                    fontFamily = activeFontFamily,
+                                    fontSize = 15.sp,
+                                    color = if (state.showQuickFontStrip) EmeraldAccent else StudioTextPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Icon(
+                                imageVector = if (state.showQuickFontStrip) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
+                                contentDescription = "Toggle quick font preview strip",
+                                tint = EmeraldAccent,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
+
+                    // Bold toggle
+                    Surface(
+                        color = if (td.bold) EmeraldAccentContainer else StudioBackground,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, if (td.bold) EmeraldAccent else StudioOutline),
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable {
+                                viewModel.updateSelectedLayer {
+                                    it.copy(textData = (it.textData ?: TextLayerData()).copy(bold = !td.bold))
+                                }
+                            }
+                            .testTag("btn_text_bold_toggle")
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Filled.FormatBold,
+                                contentDescription = "Toggle bold text",
+                                tint = if (td.bold) EmeraldAccent else StudioTextSecondary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
+
+                    // Direct Level 2 "All Fonts" button
+                    Surface(
+                        color = StudioBackground,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, EmeraldAccent.copy(alpha = 0.55f)),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable { viewModel.setShowAllFontsBrowser(true) }
+                            .testTag("btn_open_all_fonts_from_editor")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.GridView,
+                                contentDescription = "View all fonts",
+                                tint = EmeraldAccent,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = "All",
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                color = EmeraldAccent
+                            )
+                        }
+                    }
+                }
+            }
+
             OutlinedTextField(
                 value = td.text,
                 onValueChange = { txt -> viewModel.updateSelectedLayer(false) { it.copy(textData = td.copy(text = txt)) } },
@@ -1246,25 +1417,31 @@ private fun ContextContentSection(
                 onValueChange = { sz -> viewModel.updateSelectedLayer(false) { it.copy(textData = (it.textData ?: TextLayerData()).copy(fontSize = sz)) } },
                 valueRange = 20f..180f
             )
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                Text("FONT FAMILY", style = MaterialTheme.typography.labelSmall, color = StudioTextSecondary)
-                TextButton(onClick = onPickFont, modifier = Modifier.testTag("btn_import_font")) {
-                    Icon(Icons.Filled.FontDownload, contentDescription = null, tint = EmeraldAccent, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("Import .TTF/.OTF", color = EmeraldAccent)
+
+            // Quick Actions Row: Import local .ttf/.otf or Browse Dafont
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedButton(
+                    onClick = onPickFont,
+                    border = BorderStroke(1.dp, StudioOutline),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.weight(1f).heightIn(min = 44.dp).testTag("btn_import_font")
+                ) {
+                    Icon(Icons.Outlined.UploadFile, contentDescription = null, tint = EmeraldAccent, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(5.dp))
+                    Text("Import .TTF/.OTF", color = StudioTextPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
-            }
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                items(state.availableFonts) { fontOpt ->
-                    StudioChoiceChip(
-                        label = fontOpt.displayName,
-                        selected = td.fontName == fontOpt.displayName && td.customFontPath == fontOpt.customPath,
-                        onClick = {
-                            viewModel.updateSelectedLayer {
-                                it.copy(textData = td.copy(fontName = fontOpt.displayName, customFontPath = fontOpt.customPath))
-                            }
-                        }
-                    )
+                OutlinedButton(
+                    onClick = { viewModel.setShowDafontBrowser(true) },
+                    border = BorderStroke(1.dp, EmeraldAccent.copy(alpha = 0.55f)),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.weight(1f).heightIn(min = 44.dp).testTag("btn_open_dafont_from_editor")
+                ) {
+                    Icon(Icons.Filled.CloudDownload, contentDescription = null, tint = EmeraldAccent, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(5.dp))
+                    Text("Dafont", color = EmeraldAccent, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
 

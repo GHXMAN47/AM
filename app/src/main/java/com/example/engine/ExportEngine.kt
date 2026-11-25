@@ -105,8 +105,9 @@ class ExportEngine(
         onProgress: (progress: Float, currentFrame: Int, totalFrames: Int, message: String) -> Unit = { _, _, _, _ -> }
     ): ExportResult = withContext(Dispatchers.Default) {
         cleanupOldExports()
+        val activeProject = project.withSyncedDuration()
         val q = quality.coerceIn(0.1f, 1f)
-        val (rawW, rawH) = project.aspectRatio.resolveDimensions(resolution)
+        val (rawW, rawH) = activeProject.aspectRatio.resolveDimensions(resolution)
 
         // Align to multiples of 16 for H.264 compatibility; allow full 720p / 1080p / 4K for MP4 export
         val capLongEdge = when (format) {
@@ -120,8 +121,8 @@ class ExportEngine(
         val width = (((rawW * scale).toInt() / 16) * 16).coerceAtLeast(64)
         val height = (((rawH * scale).toInt() / 16) * 16).coerceAtLeast(64)
         val stamp = System.currentTimeMillis() / 1000L
-        val displayFileName = defaultExportFileName(project.name, format)
-        val cacheBaseName = sanitizeCacheFileName(project.name)
+        val displayFileName = defaultExportFileName(activeProject.name, format)
+        val cacheBaseName = sanitizeCacheFileName(activeProject.name)
 
         val emit: (ExportProgressUpdate) -> Unit = { upd ->
             onProgress(upd.progress, upd.currentFrame, upd.totalFrames, upd.message)
@@ -130,22 +131,22 @@ class ExportEngine(
 
         when (format) {
             ExportFormat.STILL_FRAME -> exportStillPng(
-                project, currentTimeMs, width, height, displayFileName, "${cacheBaseName}_frame_$stamp.png", emit
+                activeProject, currentTimeMs, width, height, displayFileName, "${cacheBaseName}_frame_$stamp.png", emit
             )
             ExportFormat.PNG_SEQUENCE -> exportPngSequenceZip(
-                project, fps, width, height, displayFileName, "${cacheBaseName}_seq_$stamp.zip", stamp, emit
+                activeProject, fps, width, height, displayFileName, "${cacheBaseName}_seq_$stamp.zip", stamp, emit
             )
             ExportFormat.ANIMATED_GIF -> exportAnimatedGif(
-                project, fps.coerceAtMost(20), width, height, displayFileName, "${cacheBaseName}_$stamp.gif", emit
+                activeProject, fps.coerceAtMost(20), width, height, displayFileName, "${cacheBaseName}_$stamp.gif", emit
             )
             ExportFormat.MP4_VIDEO -> exportMp4Video(
-                project, fps, width, height, q, displayFileName, "${cacheBaseName}_$stamp.mp4", stamp, emit
+                activeProject, fps, width, height, q, displayFileName, "${cacheBaseName}_$stamp.mp4", stamp, emit
             )
             ExportFormat.AUDIO_M4A -> exportAudioM4a(
-                project, audioSampleRate, audioBitrateKbps, displayFileName, "${cacheBaseName}_$stamp.m4a", emit
+                activeProject, audioSampleRate, audioBitrateKbps, displayFileName, "${cacheBaseName}_$stamp.m4a", emit
             )
             ExportFormat.AUDIO_WAV -> exportAudioWav(
-                project, audioSampleRate, displayFileName, "${cacheBaseName}_$stamp.wav", emit
+                activeProject, audioSampleRate, displayFileName, "${cacheBaseName}_$stamp.wav", emit
             )
         }
     }
@@ -264,7 +265,7 @@ class ExportEngine(
         stamp: Long,
         emit: (ExportProgressUpdate) -> Unit
     ): ExportResult {
-        val totalFrames = ((project.durationMs / 1000.0) * fps).toInt().coerceIn(1, 300)
+        val totalFrames = ((project.durationMs / 1000.0) * fps).roundToInt().coerceAtLeast(1)
         val ctx = coroutineContext
         val outFile = File(exportCacheDir, cacheFileName)
         val posterFile = File(exportCacheDir, "poster_seq_$stamp.png")
@@ -558,7 +559,7 @@ class ExportEngine(
         } else {
             fps.coerceIn(12, 60)
         }
-        val totalFrames = ((project.durationMs / 1000.0) * safeFps).toInt().coerceIn(1, 7200)
+        val totalFrames = ((project.durationMs / 1000.0) * safeFps).roundToInt().coerceAtLeast(1)
         val outFile = File(exportCacheDir, cacheFileName)
         if (outFile.exists()) outFile.delete()
         val posterFile = File(exportCacheDir, "poster_mp4_$stamp.png")

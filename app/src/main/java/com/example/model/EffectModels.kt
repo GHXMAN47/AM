@@ -705,6 +705,50 @@ object EffectCatalog {
         )),
 
         // ===================== 5. DRAWING & EDGE =====================
+        EffectDefinition(
+            id = "electric_edge_saber",
+            name = "Electric Edge (Saber)",
+            category = EffectCategory.DRAWING_EDGE,
+            summary = "After Effects Saber-grade white-hot electric core, 4-octave exponential plasma bloom, contour draw-on tracing, dual distortion & wind physics",
+            params = listOf(
+                dropdown(
+                    "preset",
+                    "Preset",
+                    listOf(
+                        "Electric",
+                        "Arc Reactor (Cyan)",
+                        "Fire",
+                        "Solar (Gold/Orange)",
+                        "Energize (Purple)",
+                        "Plasma",
+                        "Neon",
+                        "Portal",
+                        "Ghost"
+                    ),
+                    0
+                ),
+                colorParam("glowColor", "Glow Color", 0xFF38BDF8),
+                p("coreSize", "Core Size", 2.4f, 0.2f, 20.0f, ""),
+                p("glowIntensity", "Glow Intensity", 128f, 0f, 200f, "%"),
+                p("glowSpread", "Glow Spread", 0.58f, 0.05f, 2.0f, ""),
+                p("glowBias", "Glow Bias", 0.72f, 0.05f, 2.0f, ""),
+                p("startOffset", "Start Offset", 0f, 0f, 100f, "%"),
+                p("endOffset", "End Offset", 100f, 0f, 100f, "%"),
+                p("startSize", "Start Size", 100f, 5f, 200f, "%"),
+                p("endSize", "End Size", 100f, 5f, 200f, "%"),
+                p("maskEvolution", "Mask Evolution", 0f, 0f, 360f, "°"),
+                dropdown("distortionType", "Distortion Type", listOf("Energy", "Fluid", "Smoke"), 0),
+                p("coreDistortion", "Core Distortion", 52f, 0f, 100f, "%"),
+                p("noiseScale", "Noise Scale", 2.1f, 0.1f, 5.0f, ""),
+                p("noiseSpeed", "Noise Speed", 4.2f, 0f, 10.0f, ""),
+                p("glowDistortion", "Glow Distortion", 48f, 0f, 100f, "%"),
+                p("windSpeed", "Wind Speed", 0.9f, -5.0f, 5.0f, ""),
+                p("windDirection", "Wind Direction", 270f, 0f, 360f, "°"),
+                p("flickerIntensity", "Flicker Intensity", 38f, 0f, 100f, "%"),
+                p("flickerSpeed", "Flicker Speed", 16f, 0f, 30f, "Hz"),
+                dropdown("compositeMode", "Composite Mode", listOf("Transparent", "Add", "Screen"), 0)
+            )
+        ),
         EffectDefinition("drawing_progress", "Drawing Progress", EffectCategory.DRAWING_EDGE, "Animated start/end vector stroke reveal", listOf(
             p("start", "Start", 0f, 0f, 1f),
             p("end", "End", 0.75f, 0f, 1f),

@@ -615,12 +615,12 @@ class MediaCache(private val context: Context) {
 
     fun probeMediaDurationMs(uri: Uri, fallbackMs: Long = 5000L): Long {
         val info = probeMediaInfo(uri, isVideo = true)
-        if (info != null && info.durationMs > 0L) return info.durationMs.coerceIn(300L, 120_000L)
+        if (info != null && info.durationMs > 0L) return info.durationMs.coerceAtLeast(300L)
         val retriever = MediaMetadataRetriever()
         return try {
             retriever.setDataSource(context, uri)
             retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()
-                ?.coerceIn(300L, 120_000L) ?: fallbackMs
+                ?.coerceAtLeast(300L) ?: fallbackMs
         } catch (_: Throwable) {
             fallbackMs
         } finally {

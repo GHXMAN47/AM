@@ -656,7 +656,7 @@ private fun ProjectGridCard(
                     }
                 }
 
-                // Bottom-right duration badge
+                // Bottom-right dynamic duration badge
                 Surface(
                     color = StudioBackground.copy(alpha = 0.84f),
                     shape = RoundedCornerShape(6.dp),
@@ -664,9 +664,9 @@ private fun ProjectGridCard(
                         .align(Alignment.BottomEnd)
                         .padding(7.dp)
                 ) {
-                    val secs = (project.durationMs / 1000f)
+                    val durText = if (project.layers.isEmpty()) "Auto" else ProjectDuration.formatDurationLabel(project.effectiveDurationMs)
                     Text(
-                        text = String.format("%.1fs", secs),
+                        text = durText,
                         style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp),
                         color = StudioTextSecondary,
                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)

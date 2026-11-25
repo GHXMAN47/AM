@@ -141,7 +141,7 @@ internal object EffectThumbnailEngine {
 
     private fun needsAlphaBadgeSample(def: EffectDefinition): Boolean {
         return def.id in setOf(
-            "ae_deep_glow", "ae_drop_shadow", "ae_bevel_alpha", "ae_saber",
+            "electric_edge_saber", "ae_deep_glow", "ae_drop_shadow", "ae_bevel_alpha", "ae_saber",
             "ae_s_glow", "ae_4color_gradient", "ae_tritone", "ae_texture_flux",
             "glow", "inner_blur", "extrude_3d", "glow_scan", "electric_edges",
             "rough_edges", "linear_repeat", "radial_repeat", "scatter_repeat",

@@ -26,7 +26,7 @@ import kotlin.math.hypot
 fun ProjectSettingsDialog(
     project: Project,
     onDismiss: () -> Unit,
-    onSave: (String, AspectRatioPreset, ResolutionPreset, Int, BackgroundStyle, Long, Long?) -> Unit
+    onSave: (String, AspectRatioPreset, ResolutionPreset, Int, BackgroundStyle, Long?) -> Unit
 ) {
     var name by remember { mutableStateOf(project.name) }
     var ratio by remember { mutableStateOf(project.aspectRatio) }
@@ -34,7 +34,6 @@ fun ProjectSettingsDialog(
     var fps by remember { mutableIntStateOf(project.fps) }
     var bg by remember { mutableStateOf(project.background) }
     var customBgColor by remember { mutableStateOf(project.customBackgroundColor) }
-    var durSec by remember { mutableFloatStateOf(project.durationMs / 1000f) }
 
     Dialog(onDismissRequest = onDismiss) {
         Surface(
@@ -56,8 +55,47 @@ fun ProjectSettingsDialog(
                     colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = EmeraldAccent, unfocusedBorderColor = StudioOutline),
                     modifier = Modifier.fillMaxWidth()
                 )
-                Text("Duration: ${"%.1f".format(durSec)}s", style = StudioTimecodeStyle, color = StudioTextSecondary)
-                Slider(value = durSec, onValueChange = { durSec = it }, valueRange = 2f..30f, colors = studioSliderColors())
+
+                // Read-only dynamic duration badge (auto-calculated from timeline layers/clips)
+                Surface(
+                    color = StudioPanelElevated,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, StudioOutlineSubtle),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Timeline Duration",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = StudioTextPrimary
+                            )
+                            Text(
+                                text = if (project.layers.isEmpty()) "Auto-expands when you add layers" else "Auto-synced to furthest clip on timeline",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = StudioTextSecondary
+                            )
+                        }
+                        Surface(
+                            color = EmeraldAccentContainer,
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, EmeraldAccent.copy(alpha = 0.55f))
+                        ) {
+                            Text(
+                                text = if (project.layers.isEmpty()) "AUTO" else ProjectDuration.formatDurationLabel(project.effectiveDurationMs),
+                                style = StudioTimecodeStyle,
+                                fontWeight = FontWeight.Bold,
+                                color = EmeraldAccent,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+                }
 
                 Text("Aspect Ratio", style = MaterialTheme.typography.labelSmall, color = StudioTextSecondary)
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
@@ -108,7 +146,6 @@ fun ProjectSettingsDialog(
                                 res,
                                 fps,
                                 bg,
-                                (durSec * 1000L).toLong(),
                                 if (bg == BackgroundStyle.TRANSPARENT) null else customBgColor
                             )
                         },

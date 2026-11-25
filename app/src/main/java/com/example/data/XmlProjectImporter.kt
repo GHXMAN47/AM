@@ -154,8 +154,10 @@ object XmlProjectImporter {
             } else layer
         }
 
-        val maxEnd = resolvedLayers.maxOfOrNull { it.endTimeMs } ?: sceneTotalMs
-        val finalDuration = maxOf(sceneTotalMs, maxEnd).coerceIn(1000L, 180_000L)
+        val finalDuration = ProjectDuration.computeDynamicDurationMs(
+            layers = resolvedLayers,
+            emptyFallbackMs = sceneTotalMs.coerceAtLeast(ProjectDuration.DEFAULT_EMPTY_PROJECT_DURATION_MS)
+        )
         val (bgStyle, customBg) = parseSceneBackground(sceneBgHex)
         val aspect = inferAspectRatio(sceneWidth, sceneHeight)
         val resolution = inferResolution(sceneWidth, sceneHeight)
@@ -845,8 +847,12 @@ object XmlProjectImporter {
             )
         }
 
-        val safeDur = project.durationMs.coerceIn(1000L, 600_000L)
-        val deduped = project.layers.map { dedupLayer(it, safeDur) }
+        val initialDur = maxOf(
+            project.durationMs,
+            ProjectDuration.computeDynamicDurationMs(project.layers)
+        ).coerceAtLeast(ProjectDuration.MIN_PROJECT_DURATION_MS)
+        val deduped = project.layers.map { dedupLayer(it, initialDur) }
+        val finalDur = ProjectDuration.computeDynamicDurationMs(deduped)
 
         fun remapParents(list: List<LayerNode>): List<LayerNode> {
             val siblingIds = list.map { it.id }.toSet()
@@ -862,14 +868,14 @@ object XmlProjectImporter {
             val bid = if (b.id.isBlank() || !usedBookmarkIds.add(b.id)) {
                 UUID.randomUUID().toString().also { usedBookmarkIds.add(it) }
             } else b.id
-            b.copy(id = bid, timeMs = b.timeMs.coerceIn(0L, safeDur))
+            b.copy(id = bid, timeMs = b.timeMs.coerceIn(0L, finalDur))
         }
 
         return project.copy(
             id = project.id.ifBlank { UUID.randomUUID().toString() },
             name = project.name.ifBlank { "Imported Comp" },
             fps = project.fps.coerceIn(15, 60),
-            durationMs = safeDur,
+            durationMs = finalDur,
             bookmarks = cleanBookmarks,
             layers = remapParents(deduped)
         )

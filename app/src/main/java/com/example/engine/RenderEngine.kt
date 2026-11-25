@@ -25,6 +25,8 @@ class RenderEngine(
         synchronized(bakedLayerCacheLock) {
             bakedLayerCache.evictAll()
         }
+        OfflineAiCutoutEngine.clearCache()
+        TopazAiEnhancerEngine.clearCache()
     }
 
     fun beginExportSession() {
@@ -46,7 +48,8 @@ class RenderEngine(
         isExport: Boolean = false,
         shouldCancel: () -> Boolean = { false },
         timeUs: Long = timeMs * 1000L,
-        reusableTargetBitmap: Bitmap? = null
+        reusableTargetBitmap: Bitmap? = null,
+        bypassTopazEnhancer: Boolean = false
     ): Bitmap {
         val w = outWidth.coerceIn(64, 3840)
         val h = outHeight.coerceIn(64, 3840)
@@ -107,7 +110,8 @@ class RenderEngine(
                 interactiveFastPath = interactiveFastPath,
                 isExport = isExport,
                 shouldCancel = shouldCancel,
-                timeUs = timeUs
+                timeUs = timeUs,
+                bypassTopazEnhancer = bypassTopazEnhancer
             )
         }
 
@@ -154,7 +158,8 @@ class RenderEngine(
         interactiveFastPath: Boolean = false,
         isExport: Boolean = false,
         shouldCancel: () -> Boolean = { false },
-        timeUs: Long = timeMs * 1000L
+        timeUs: Long = timeMs * 1000L,
+        bypassTopazEnhancer: Boolean = false
     ) {
         if (shouldCancel()) return
         val world = RiggingSolver.resolveWorldTransform(layer, layerMap, timeMs)
@@ -167,7 +172,7 @@ class RenderEngine(
         val useFullFrameTextExplosion = hasTextExplosion && layer.type == LayerType.TEXT
         val useFullFrameDeepGlow = hasDeepGlow && !hasCopyBg && layer.type != LayerType.GROUP
         val dgPad = if (hasDeepGlow) (min(canvasW, canvasH) * 0.22f).roundToInt().coerceIn(72, 260) else 0
-        val canUseCache = !isExport && !hasCopyBg && layer.type != LayerType.VIDEO &&
+        val canUseCache = !isExport && !bypassTopazEnhancer && !hasCopyBg && layer.type != LayerType.VIDEO &&
             proj.dofBlurRadius <= 1.2f && proj.fogFactor <= 0.02f && canvasW <= 1920 && canvasH <= 1920
         val cacheKey = if (canUseCache) layerContentCacheKey(layer, timeMs, scaleToProject, canvasW, canvasH) else null
 
@@ -192,7 +197,8 @@ class RenderEngine(
                     interactiveFastPath = interactiveFastPath,
                     isExport = isExport,
                     shouldCancel = shouldCancel,
-                    timeUs = timeUs
+                    timeUs = timeUs,
+                    bypassTopazEnhancer = bypassTopazEnhancer
                 )
                 hasCopyBg -> {
                     // Full-frame buffer so Copy Background samples exact canvas pixels seamlessly
@@ -208,7 +214,8 @@ class RenderEngine(
                             fullFrame = true,
                             interactiveFastPath = interactiveFastPath,
                             isExport = isExport,
-                            timeUs = timeUs
+                            timeUs = timeUs,
+                            bypassTopazEnhancer = bypassTopazEnhancer
                         )
                     }
                 }
@@ -234,7 +241,8 @@ class RenderEngine(
                             fullFrame = false,
                             interactiveFastPath = interactiveFastPath,
                             isExport = isExport,
-                            timeUs = timeUs
+                            timeUs = timeUs,
+                            bypassTopazEnhancer = bypassTopazEnhancer
                         )
                     }
                 }
@@ -255,7 +263,8 @@ class RenderEngine(
                             fullFrame = false,
                             interactiveFastPath = interactiveFastPath,
                             isExport = isExport,
-                            timeUs = timeUs
+                            timeUs = timeUs,
+                            bypassTopazEnhancer = bypassTopazEnhancer
                         )
                     }
                 }
@@ -276,7 +285,8 @@ class RenderEngine(
                             fullFrame = false,
                             interactiveFastPath = interactiveFastPath,
                             isExport = isExport,
-                            timeUs = timeUs
+                            timeUs = timeUs,
+                            bypassTopazEnhancer = bypassTopazEnhancer
                         )
                     }
                 }
@@ -329,7 +339,14 @@ class RenderEngine(
                     renderedBmp = padded
                 }
 
-                val next = EffectProcessorAePro.process(renderedBmp, fx, timeMs, scaleToProject)
+                val next = EffectProcessorAePro.process(
+                    src = renderedBmp,
+                    fx = fx,
+                    timeMs = timeMs,
+                    scaleToProject = scaleToProject,
+                    interactiveFastPath = interactiveFastPath,
+                    isExport = isExport
+                )
                     ?: EffectProcessorCat1to6.process(renderedBmp, fx, timeMs, world.velocityX * scaleToProject, world.velocityY * scaleToProject)
                     ?: EffectProcessorCat7to12.process(renderedBmp, fx, timeMs, targetBitmapSnapshot)
                 if (next != null && next !== renderedBmp) {
@@ -420,7 +437,8 @@ class RenderEngine(
         interactiveFastPath: Boolean = false,
         isExport: Boolean = false,
         shouldCancel: () -> Boolean = { false },
-        timeUs: Long = timeMs * 1000L
+        timeUs: Long = timeMs * 1000L,
+        bypassTopazEnhancer: Boolean = false
     ): Bitmap {
         val groupBmp = Bitmap.createBitmap(canvasW, canvasH, Bitmap.Config.ARGB_8888)
         val groupCanvas = Canvas(groupBmp)
@@ -447,7 +465,8 @@ class RenderEngine(
                     interactiveFastPath = interactiveFastPath,
                     isExport = isExport,
                     shouldCancel = shouldCancel,
-                    timeUs = timeUs
+                    timeUs = timeUs,
+                    bypassTopazEnhancer = bypassTopazEnhancer
                 )
             }
             return groupBmp
@@ -481,7 +500,8 @@ class RenderEngine(
                 interactiveFastPath = interactiveFastPath,
                 isExport = isExport,
                 shouldCancel = shouldCancel,
-                timeUs = timeUs
+                timeUs = timeUs,
+                bypassTopazEnhancer = bypassTopazEnhancer
             )
         }
 
@@ -535,7 +555,8 @@ class RenderEngine(
         fullFrame: Boolean,
         interactiveFastPath: Boolean = false,
         isExport: Boolean = false,
-        timeUs: Long = timeMs * 1000L
+        timeUs: Long = timeMs * 1000L,
+        bypassTopazEnhancer: Boolean = false
     ) {
         val style = layer.strokeShadowGlow
         val fillPaint = buildFillPaint(layer.fillStyle, timeMs, w, h)
@@ -549,7 +570,7 @@ class RenderEngine(
             }
             canvas.save()
             canvas.translate(style.shadowOffsetX * scaleToProject, style.shadowOffsetY * scaleToProject)
-            drawLayerGeometry(canvas, layer, timeMs, w, h, scaleToProject, shadowPaint, isStroke = false, fullFrame = fullFrame, interactiveFastPath = interactiveFastPath, isExport = isExport, timeUs = timeUs)
+            drawLayerGeometry(canvas, layer, timeMs, w, h, scaleToProject, shadowPaint, isStroke = false, fullFrame = fullFrame, interactiveFastPath = interactiveFastPath, isExport = isExport, timeUs = timeUs, bypassTopazEnhancer = bypassTopazEnhancer)
             canvas.restore()
         }
 
@@ -564,11 +585,11 @@ class RenderEngine(
                     strokeCap = Paint.Cap.ROUND
                 }
             }
-            drawLayerGeometry(canvas, layer, timeMs, w, h, scaleToProject, glowPaint, isStroke = layer.type == LayerType.VECTOR_PATH, fullFrame = fullFrame, interactiveFastPath = interactiveFastPath, isExport = isExport, timeUs = timeUs)
+            drawLayerGeometry(canvas, layer, timeMs, w, h, scaleToProject, glowPaint, isStroke = layer.type == LayerType.VECTOR_PATH, fullFrame = fullFrame, interactiveFastPath = interactiveFastPath, isExport = isExport, timeUs = timeUs, bypassTopazEnhancer = bypassTopazEnhancer)
         }
 
         // Main Fill / Content
-        drawLayerGeometry(canvas, layer, timeMs, w, h, scaleToProject, fillPaint, isStroke = false, fullFrame = fullFrame, interactiveFastPath = interactiveFastPath, isExport = isExport, timeUs = timeUs)
+        drawLayerGeometry(canvas, layer, timeMs, w, h, scaleToProject, fillPaint, isStroke = false, fullFrame = fullFrame, interactiveFastPath = interactiveFastPath, isExport = isExport, timeUs = timeUs, bypassTopazEnhancer = bypassTopazEnhancer)
 
         // Inner Glow
         if (style.innerGlowEnabled && layer.type != LayerType.IMAGE && layer.type != LayerType.VIDEO) {
@@ -577,7 +598,7 @@ class RenderEngine(
                 val rad = (style.innerGlowRadius.evaluate(timeMs) * scaleToProject).coerceAtLeast(2f)
                 maskFilter = BlurMaskFilter(rad, BlurMaskFilter.Blur.INNER)
             }
-            drawLayerGeometry(canvas, layer, timeMs, w, h, scaleToProject, innerPaint, isStroke = false, fullFrame = fullFrame, interactiveFastPath = interactiveFastPath, isExport = isExport, timeUs = timeUs)
+            drawLayerGeometry(canvas, layer, timeMs, w, h, scaleToProject, innerPaint, isStroke = false, fullFrame = fullFrame, interactiveFastPath = interactiveFastPath, isExport = isExport, timeUs = timeUs, bypassTopazEnhancer = bypassTopazEnhancer)
         }
 
         // Stroke / Border
@@ -589,7 +610,7 @@ class RenderEngine(
                 strokeCap = Paint.Cap.ROUND
                 strokeJoin = Paint.Join.ROUND
             }
-            drawLayerGeometry(canvas, layer, timeMs, w, h, scaleToProject, strokePaint, isStroke = true, fullFrame = fullFrame, interactiveFastPath = interactiveFastPath, isExport = isExport, timeUs = timeUs)
+            drawLayerGeometry(canvas, layer, timeMs, w, h, scaleToProject, strokePaint, isStroke = true, fullFrame = fullFrame, interactiveFastPath = interactiveFastPath, isExport = isExport, timeUs = timeUs, bypassTopazEnhancer = bypassTopazEnhancer)
         }
     }
 
@@ -605,7 +626,8 @@ class RenderEngine(
         fullFrame: Boolean,
         interactiveFastPath: Boolean = false,
         isExport: Boolean = false,
-        timeUs: Long = timeMs * 1000L
+        timeUs: Long = timeMs * 1000L,
+        bypassTopazEnhancer: Boolean = false
     ) {
         when (layer.type) {
             LayerType.SHAPE -> {
@@ -653,7 +675,19 @@ class RenderEngine(
                     }
                     val bmp = mediaCache.getImageBitmap(uri, targetDim)
                     if (bmp != null) {
-                        drawMediaBitmapWithCropAndFlip(canvas, bmp, md, w, h)
+                        drawMediaBitmapWithOfflineAi(
+                            canvas = canvas,
+                            sourceBmp = bmp,
+                            layer = layer,
+                            md = md,
+                            w = w,
+                            h = h,
+                            timeMs = timeMs,
+                            isVideo = false,
+                            interactiveFastPath = interactiveFastPath,
+                            isExport = isExport,
+                            bypassTopazEnhancer = bypassTopazEnhancer
+                        )
                     } else {
                         drawMissingMediaCard(canvas, w, h, md?.displayName?.ifBlank { "MISSING IMAGE" } ?: "MISSING IMAGE")
                     }
@@ -679,7 +713,19 @@ class RenderEngine(
                         timeUs = timeUs
                     )
                     if (ownedBmp != null) {
-                        drawMediaBitmapWithCropAndFlip(canvas, ownedBmp, md, w, h)
+                        drawMediaBitmapWithOfflineAi(
+                            canvas = canvas,
+                            sourceBmp = ownedBmp,
+                            layer = layer,
+                            md = md,
+                            w = w,
+                            h = h,
+                            timeMs = timeMs,
+                            isVideo = true,
+                            interactiveFastPath = interactiveFastPath,
+                            isExport = isExport,
+                            bypassTopazEnhancer = bypassTopazEnhancer
+                        )
                         TwixtorVideoEngine.releaseVideoFrame(ownedBmp)
                     } else {
                         drawMissingMediaCard(canvas, w, h, md?.displayName?.ifBlank { "MISSING VIDEO" } ?: "MISSING VIDEO")
@@ -689,6 +735,80 @@ class RenderEngine(
                 }
             }
             else -> Unit
+        }
+    }
+
+    /**
+     * Runs Phase-1 Offline AI stages (Topaz AI Enhancer + ML Kit AI Auto Cutout) off-main-thread
+     * on Video and Image layers with strict intermediate Bitmap recycling and safe fallbacks.
+     */
+    private fun drawMediaBitmapWithOfflineAi(
+        canvas: Canvas,
+        sourceBmp: Bitmap,
+        layer: LayerNode,
+        md: MediaLayerData?,
+        w: Float,
+        h: Float,
+        timeMs: Long,
+        isVideo: Boolean,
+        interactiveFastPath: Boolean,
+        isExport: Boolean,
+        bypassTopazEnhancer: Boolean
+    ) {
+        if (md == null) {
+            drawMediaBitmapWithCropAndFlip(canvas, sourceBmp, null, w, h)
+            return
+        }
+        val useTopaz = md.topazAi.enabled && !bypassTopazEnhancer
+        val useCutout = md.aiCutout.enabled
+        if (!useTopaz && !useCutout) {
+            drawMediaBitmapWithCropAndFlip(canvas, sourceBmp, md, w, h)
+            return
+        }
+
+        val timeBucket = if (isVideo) (timeMs / 33L) else 0L
+        val frameKey = "${layer.id}_${md.uriString.hashCode()}_${timeBucket}_${sourceBmp.width}x${sourceBmp.height}"
+        var currentBmp: Bitmap = sourceBmp
+        var topazOwned: Bitmap? = null
+        var cutoutOwned: Bitmap? = null
+
+        try {
+            // Stage 1: Topaz AI Enhancer (fast lightweight preview on timeline, Edge-Directed Lanczos on export)
+            if (useTopaz) {
+                val previewFast = interactiveFastPath && !isExport
+                val enhanced = TopazAiEnhancerEngine.applyTopazEnhancer(
+                    source = currentBmp,
+                    config = md.topazAi,
+                    cacheKey = "face_$frameKey",
+                    isExport = isExport,
+                    fastDraft = previewFast,
+                    frameSeed = (timeBucket % 4096L).toInt()
+                )
+                if (enhanced != null) {
+                    topazOwned = enhanced
+                    currentBmp = enhanced
+                }
+            }
+
+            // Stage 2: Offline ML Kit AI Auto Cutout (alpha matte so Text/Effects can sit cleanly behind subject)
+            if (useCutout) {
+                val cut = OfflineAiCutoutEngine.applyAiAutoCutout(
+                    source = currentBmp,
+                    config = md.aiCutout,
+                    cacheKey = "cut_$frameKey",
+                    isVideoStream = isVideo,
+                    fastDraft = interactiveFastPath && !isExport
+                )
+                if (cut != null) {
+                    cutoutOwned = cut
+                    currentBmp = cut
+                }
+            }
+
+            drawMediaBitmapWithCropAndFlip(canvas, currentBmp, md, w, h)
+        } finally {
+            cutoutOwned?.let { if (!it.isRecycled && it !== sourceBmp) it.recycle() }
+            topazOwned?.let { if (!it.isRecycled && it !== sourceBmp) it.recycle() }
         }
     }
 
@@ -1977,6 +2097,12 @@ class RenderEngine(
             // Generous unclipped margin so silhouette-tracking glow dissolves seamlessly to 0% pure black
             pad += (dgRadius * 0.48f * scale).coerceIn(110f * scale, 480f * scale)
         }
+        // Generous unclipped headroom for Electric Edge (Saber) exponential plasma bloom & wind drift
+        val electricSaberFx = layer.effects.firstOrNull { it.enabled && it.definitionId == ProElectricEdgeSaberRenderer.EFFECT_ID }
+        if (electricSaberFx != null) {
+            val spread = electricSaberFx.eval("glowSpread", timeMs, 0.6f).coerceIn(0.1f, 2.0f)
+            pad += ((115f + spread * 95f) * scale).coerceIn(115f * scale, 290f * scale)
+        }
         // Generous padding for After Effects Pro drop shadows, Saber halos, S_Glow, Haze/Flare, and displacement
         if (layer.effects.any { it.enabled && it.definitionId in setOf("ae_drop_shadow", "ae_saber", "ae_turbulent_displace", "ae_s_glow", "ae_looks_haze_flare") }) {
             pad += 145f * scale
@@ -2000,7 +2126,7 @@ class RenderEngine(
                 }
             }
         }
-        val maxPad = if (deepGlowFx != null || hasExtremeTextAnim) 520f else 260f
+        val maxPad = if (deepGlowFx != null || electricSaberFx != null || hasExtremeTextAnim) 520f else 260f
         return pad.coerceAtMost(maxPad)
     }
 

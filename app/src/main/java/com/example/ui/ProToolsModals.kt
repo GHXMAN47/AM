@@ -52,7 +52,11 @@ enum class ProToolModal {
     SHIFT_KF,
     SPLIT_TEXT,
     REVERSE_KF,
-    TWIXTOR
+    TWIXTOR,
+    AI_AUTO_CUTOUT,
+    TOPAZ_AI_ENHANCER,
+    AI_BEAT_SYNC,
+    AI_FACE_TRACK
 }
 
 @Composable
@@ -89,7 +93,16 @@ fun ProToolsModalHost(
         motionBlurAmount: Float,
         useRamp: Boolean,
         velocityCurve: AnimatedProperty
-    ) -> Unit
+    ) -> Unit,
+    topazSplitCompareEnabled: Boolean = false,
+    onToggleTopazSplitCompare: (Boolean) -> Unit = {},
+    onApplyAiAutoCutout: (com.example.model.AiCutoutConfig) -> Unit = {},
+    onAddTextBehindSubject: () -> Unit = {},
+    onApplyTopazAiEnhancer: (com.example.model.TopazAiConfig, Boolean) -> Unit = { _, _ -> },
+    onRunTopazStabilization: (Float, Boolean, com.example.model.TopazAiConfig) -> Unit = { _, _, _ -> },
+    onRunAiBeatSync: (String, Float, Boolean) -> Unit = { _, _, _ -> },
+    onRunAiAutoReframe: (String, Boolean, Float) -> Unit = { _, _, _ -> },
+    onRunAiPinToFace: (String, String, com.example.model.FacePinAnchor, Float) -> Unit = { _, _, _, _ -> }
 ) {
     val audioSources = remember(project.layers) {
         project.layers.filter { it.type == LayerType.AUDIO || it.type == LayerType.VIDEO }
@@ -147,6 +160,37 @@ fun ProToolsModalHost(
             playheadMs = playheadMs,
             onDismiss = onDismiss,
             onApply = onApplyTwixtor
+        )
+        ProToolModal.AI_AUTO_CUTOUT -> AiAutoCutoutModalDialog(
+            selectedLayer = selectedLayer,
+            onDismiss = onDismiss,
+            onApply = onApplyAiAutoCutout,
+            onAddTextBehindSubject = onAddTextBehindSubject
+        )
+        ProToolModal.TOPAZ_AI_ENHANCER -> TopazAiEnhancerModalDialog(
+            selectedLayer = selectedLayer,
+            splitCompareEnabled = topazSplitCompareEnabled,
+            busyMessage = busyMessage,
+            onToggleSplitCompare = onToggleTopazSplitCompare,
+            onRunStabilization = onRunTopazStabilization,
+            onDismiss = onDismiss,
+            onApply = onApplyTopazAiEnhancer
+        )
+        ProToolModal.AI_BEAT_SYNC -> AiAutoBeatSyncModalDialog(
+            project = project,
+            selectedLayer = selectedLayer,
+            busyMessage = busyMessage,
+            onDismiss = onDismiss,
+            onAnalyzeBeats = onRunAiBeatSync,
+            onClearMarkers = onClearBeats
+        )
+        ProToolModal.AI_FACE_TRACK -> AiFaceTrackReframeModalDialog(
+            project = project,
+            selectedLayer = selectedLayer,
+            busyMessage = busyMessage,
+            onDismiss = onDismiss,
+            onRunAutoReframe = onRunAiAutoReframe,
+            onRunPinToFace = onRunAiPinToFace
         )
     }
 }

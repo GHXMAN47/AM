@@ -34,6 +34,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -46,6 +47,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
@@ -481,7 +483,34 @@ fun EditorWorkspaceScreen(
                 onToggleVectorscope = { viewModel.toggleVectorscope() },
                 onOpenSplitText = { viewModel.openProToolModal(ProToolModal.SPLIT_TEXT) },
                 onOpenReverseKf = { viewModel.openProToolModal(ProToolModal.REVERSE_KF) },
-                onOpenTwixtor = { viewModel.openProToolModal(ProToolModal.TWIXTOR) }
+                onOpenTwixtor = { viewModel.openProToolModal(ProToolModal.TWIXTOR) },
+                onOpenAiAutoCutout = { viewModel.openProToolModal(ProToolModal.AI_AUTO_CUTOUT) },
+                onOpenTopazEnhancer = { viewModel.openProToolModal(ProToolModal.TOPAZ_AI_ENHANCER) },
+                onOpenAiBeatSync = { viewModel.openProToolModal(ProToolModal.AI_BEAT_SYNC) },
+                onOpenAiFaceTrack = { viewModel.openProToolModal(ProToolModal.AI_FACE_TRACK) }
+            )
+        }
+
+        // LEVEL 1 — QUICK FONT STRIP (AT BOTTOM OF EDITOR WHEN EDITING A TEXT LAYER)
+        val activeTextLayer = state.primarySelectedLayer?.takeIf { it.type == LayerType.TEXT }
+        val showQuickStrip = state.showQuickFontStrip && activeTextLayer != null
+        AnimatedVisibility(
+            visible = showQuickStrip,
+            enter = slideInVertically(initialOffsetY = { it }),
+            exit = slideOutVertically(targetOffsetY = { it }),
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+        ) {
+            val activeTd = activeTextLayer?.textData ?: TextLayerData()
+            QuickFontStripBar(
+                fonts = state.availableFonts,
+                activeFontName = activeTd.fontName,
+                activeCustomPath = activeTd.customFontPath,
+                fontManager = viewModel.fontManager,
+                onSelectFont = { fontOpt -> viewModel.selectFontForSelectedTextLayer(fontOpt) },
+                onViewAllFonts = { viewModel.setShowAllFontsBrowser(true) },
+                onDismiss = { viewModel.setShowQuickFontStrip(false) }
             )
         }
 
@@ -503,6 +532,34 @@ fun EditorWorkspaceScreen(
                 onSelectEffect = { def ->
                     viewModel.addEffectToSelected(def)
                 }
+            )
+        }
+
+        // LEVEL 2 — "ALL FONTS" 2-COLUMN GRID & FILTER SIDE DRAWER
+        if (state.showAllFontsBrowser) {
+            val activeTd = state.primarySelectedLayer?.textData ?: TextLayerData()
+            AllFontsBrowserOverlay(
+                fonts = state.availableFonts,
+                activeFontName = activeTd.fontName,
+                activeCustomPath = activeTd.customFontPath,
+                fontManager = viewModel.fontManager,
+                onSelectFont = { fontOpt -> viewModel.selectFontForSelectedTextLayer(fontOpt) },
+                onToggleFavorite = { fontOpt -> viewModel.toggleFontFavorite(fontOpt) },
+                onDeleteImportedFont = { fontOpt -> viewModel.deleteImportedFont(fontOpt) },
+                onDeleteAllImportedFonts = { viewModel.deleteAllImportedFonts() },
+                onImportFontsClick = onPickFont,
+                onOpenDafontBrowser = { viewModel.setShowDafontBrowser(true) },
+                onBack = { viewModel.setShowAllFontsBrowser(false) }
+            )
+        }
+
+        // LEVEL 3 — IN-APP DAFONT BROWSER & AUTO-ZIP EXTRACTOR
+        if (state.showDafontBrowser) {
+            DafontBrowserOverlay(
+                fontManager = viewModel.fontManager,
+                onFontsImported = { imported -> viewModel.onDafontFontsImported(imported) },
+                onImportLocalFallback = onPickFont,
+                onBack = { viewModel.setShowDafontBrowser(false) }
             )
         }
 
@@ -598,8 +655,8 @@ fun EditorWorkspaceScreen(
         ProjectSettingsDialog(
             project = project,
             onDismiss = { viewModel.setShowProjectSettings(false) },
-            onSave = { n, r, res, f, bg, dur, customBg ->
-                viewModel.updateProjectSettings(n, r, res, f, bg, dur, customBg)
+            onSave = { n, r, res, f, bg, customBg ->
+                viewModel.updateProjectSettings(n, r, res, f, bg, customBg)
             }
         )
     }
@@ -649,6 +706,23 @@ fun EditorWorkspaceScreen(
             },
             onApplyTwixtor = { speed, smooth, motionBlur, motionBlurAmount, useRamp, curve ->
                 viewModel.applyTwixtorSettings(speed, smooth, motionBlur, motionBlurAmount, useRamp, curve)
+            },
+            topazSplitCompareEnabled = state.topazSplitCompareEnabled,
+            onToggleTopazSplitCompare = { viewModel.setTopazSplitCompare(it) },
+            onApplyAiAutoCutout = { viewModel.applyAiAutoCutout(it) },
+            onAddTextBehindSubject = { viewModel.addTextBehindSubjectLayer() },
+            onApplyTopazAiEnhancer = { cfg, close -> viewModel.applyTopazAiEnhancer(cfg, close) },
+            onRunTopazStabilization = { smooth, autoCrop, cfg ->
+                viewModel.runTopazStabilization(smooth, autoCrop, cfg)
+            },
+            onRunAiBeatSync = { layerId, sens, replace ->
+                viewModel.runAiAutoBeatSync(layerId, sens, replace)
+            },
+            onRunAiAutoReframe = { videoId, to916, smooth ->
+                viewModel.runAiAutoReframe916(videoId, to916, smooth)
+            },
+            onRunAiPinToFace = { videoId, targetId, anchor, smooth ->
+                viewModel.runAiPinLayerToFace(videoId, targetId, anchor, smooth)
             }
         )
     }
@@ -1117,11 +1191,159 @@ private fun InteractivePreviewViewport(
                 )
             }
 
+            // Draggable Vertical "Original | Enhanced" Split-Screen Comparison Overlay (Topaz AI)
+            val origBmp = state.previewOriginalBitmap
+            if (state.topazSplitCompareEnabled && origBmp != null && !origBmp.isRecycled && state.previewBitmap != null) {
+                val splitFrac = state.topazSplitPosition.coerceIn(0.05f, 0.95f)
+                // Left half clipped to Original (pre-Topaz) bitmap
+                Image(
+                    bitmap = origBmp.asImageBitmap(),
+                    contentDescription = "Original pre-enhancement preview",
+                    contentScale = ContentScale.FillBounds,
+                    filterQuality = FilterQuality.High,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .drawWithContent {
+                            clipRect(right = size.width * splitFrac) {
+                                this@drawWithContent.drawContent()
+                            }
+                        }
+                )
+
+                // Vertical divider line + 48dp touch-target draggable comparison handle
+                BoxWithConstraints(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .testTag("topaz_split_compare_overlay")
+                ) {
+                    val splitX = maxWidth * splitFrac
+                    val totalWPx = with(density) { maxWidth.toPx() }.coerceAtLeast(1f)
+                    val latestSplit by rememberUpdatedState(splitFrac)
+
+                    // Crisp 2dp emerald divider line
+                    Box(
+                        modifier = Modifier
+                            .offset(x = splitX - 1.dp)
+                            .width(2.dp)
+                            .fillMaxHeight()
+                            .background(EmeraldAccent)
+                    )
+
+                    // Full-height 48dp drag strip centered on the divider for effortless scrubbing
+                    Box(
+                        modifier = Modifier
+                            .offset(x = splitX - 24.dp)
+                            .width(48.dp)
+                            .fillMaxHeight()
+                            .pointerInput(totalWPx) {
+                                detectHorizontalDragGestures { change, dragAmount ->
+                                    change.consume()
+                                    val next = (latestSplit + dragAmount / totalWPx).coerceIn(0.05f, 0.95f)
+                                    viewModel.setTopazSplitPosition(next)
+                                }
+                            }
+                            .testTag("topaz_split_compare_handle"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Surface(
+                            color = Color(0xEE101413),
+                            shape = CircleShape,
+                            border = BorderStroke(1.5.dp, EmeraldAccent),
+                            shadowElevation = 6.dp,
+                            modifier = Modifier.size(34.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxSize(),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.ChevronLeft,
+                                    contentDescription = "Drag split line left",
+                                    tint = EmeraldAccent,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Icon(
+                                    imageVector = Icons.Filled.ChevronRight,
+                                    contentDescription = "Drag split line right",
+                                    tint = EmeraldAccent,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    // Top-left "ORIGINAL" pill
+                    Surface(
+                        color = Color(0xCC0D0E12),
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, StudioOutline),
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(8.dp)
+                    ) {
+                        Text(
+                            text = "ORIGINAL",
+                            style = StudioTimecodeStyle.copy(fontSize = 10.sp, fontWeight = FontWeight.Bold),
+                            color = StudioTextPrimary,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                        )
+                    }
+
+                    // Top-right "ENHANCED" pill
+                    Surface(
+                        color = Color(0xDD0B241A),
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, EmeraldAccent),
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(8.dp)
+                    ) {
+                        Text(
+                            text = "ENHANCED",
+                            style = StudioTimecodeStyle.copy(fontSize = 10.sp, fontWeight = FontWeight.Bold),
+                            color = EmeraldAccent,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                        )
+                    }
+
+                    // Bottom-center quick "Exit Compare" chip (accessible >=48dp touch height via Surface)
+                    Surface(
+                        color = Color(0xDD121419),
+                        shape = RoundedCornerShape(16.dp),
+                        border = BorderStroke(1.dp, EmeraldAccent.copy(alpha = 0.65f)),
+                        onClick = { viewModel.setTopazSplitCompare(false) },
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(bottom = 8.dp)
+                            .testTag("btn_exit_topaz_compare")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Close,
+                                contentDescription = "Exit split screen compare",
+                                tint = EmeraldAccent,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Text(
+                                text = "Exit Compare",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = StudioTextPrimary
+                            )
+                        }
+                    }
+                }
+            }
+
             val sel = state.primarySelectedLayer
             val isVisibleAtPlayhead = sel != null && sel.visible && sel.isActiveAt(state.playheadMs)
 
             // Clean Alight Motion Bounding Box & Corner Scale/Rotate Handles ONLY when a layer is selected & unlocked
-            if (sel != null && isVisibleAtPlayhead && !isCanvasLocked && !state.vectorEditMode && sel.type != LayerType.AUDIO && sel.type != LayerType.CAMERA) {
+            if (!state.topazSplitCompareEnabled && sel != null && isVisibleAtPlayhead && !isCanvasLocked && !state.vectorEditMode && sel.type != LayerType.AUDIO && sel.type != LayerType.CAMERA) {
                 SelectedLayerBoundingBoxOverlay(
                     project = project,
                     layer = sel,
@@ -1418,7 +1640,7 @@ private fun FullscreenPreviewOverlay(
                     onValueChangeFinished = {
                         viewModel.setTimelineScrubbing(false)
                     },
-                    valueRange = 0f..project.durationMs.toFloat().coerceAtLeast(100f),
+                    valueRange = 0f..project.effectiveDurationMs.toFloat().coerceAtLeast(100f),
                     colors = studioSliderColors(),
                     modifier = Modifier.weight(1f)
                 )
@@ -1820,7 +2042,7 @@ private fun TransportAndContextBar(
             IconButton(
                 onClick = {
                     if (state.isPlaying) viewModel.togglePlayPause()
-                    viewModel.setPlayhead(project.durationMs, snapToBookmarks = false)
+                    viewModel.setPlayhead(project.effectiveDurationMs, snapToBookmarks = false)
                 },
                 modifier = Modifier.size(44.dp).testTag("btn_jump_end")
             ) {
@@ -2153,7 +2375,7 @@ private fun MultiLayerTimelinePanel(
     val eyeGutterW = 58.dp
     val rulerHeightDp = 34.dp
     val trackRowHeightDp = 46.dp
-    val durationMs = project.durationMs.coerceAtLeast(1000L)
+    val durationMs = project.effectiveDurationMs.coerceAtLeast(ProjectDuration.MIN_PROJECT_DURATION_MS)
     val pxPerSecondDp = 96.dp
     val density = LocalDensity.current
     val pxPerSecondPx = with(density) { pxPerSecondDp.toPx() }.coerceAtLeast(1f)
@@ -2358,14 +2580,24 @@ private fun MultiLayerTimelinePanel(
         ) {
             val halfViewportDp = maxWidth / 2f
             val timelineSpanDp = pxPerSecondDp * (durationMs / 1000f)
-            val totalScrollContentDp = halfViewportDp + timelineSpanDp + halfViewportDp
+            // Generous trailing workspace headroom so users can drag/extend clips rightwards effortlessly
+            val extraTailSec = 4
+            val extraTailDp = pxPerSecondDp * extraTailSec
+            val totalScrollContentDp = halfViewportDp + timelineSpanDp + extraTailDp + halfViewportDp
+            val totalRulerSecs = ((durationMs + 999L) / 1000L).toInt().coerceAtLeast(1) + extraTailSec
+            val labelStepSec = when {
+                totalRulerSecs <= 120 -> 1
+                totalRulerSecs <= 300 -> 2
+                totalRulerSecs <= 900 -> 5
+                else -> 10
+            }
 
             Column(
                 modifier = Modifier
                     .fillMaxSize()
                     .horizontalScroll(scrollState, enabled = !isDraggingLayerBar)
             ) {
-                // Crisp Fine-Tick Time Ruler (10 sub-ticks per second + tabular monospace numbers)
+                // Crisp Fine-Tick Time Ruler (dynamic length + adaptive tick density for long projects)
                 Box(
                     modifier = Modifier
                         .width(totalScrollContentDp)
@@ -2375,22 +2607,22 @@ private fun MultiLayerTimelinePanel(
                 ) {
                     Canvas(modifier = Modifier.fillMaxSize()) {
                         val halfPx = with(density) { halfViewportDp.toPx() }
-                        val totalSecs = (durationMs / 1000L).toInt().coerceAtLeast(1)
-                        val fineSteps = 10 // Crisp fine ticks (0.1s intervals)
-                        for (s in 0..totalSecs) {
+                        val fineSteps = if (totalRulerSecs <= 180) 10 else 2
+                        for (s in 0..totalRulerSecs) {
                             val sx = halfPx + s * pxPerSecondPx
+                            val inActiveRange = s * 1000L <= durationMs
                             drawLine(
-                                color = StudioTextSecondary.copy(alpha = 0.85f),
+                                color = if (inActiveRange) StudioTextSecondary.copy(alpha = 0.85f) else StudioOutline.copy(alpha = 0.55f),
                                 start = Offset(sx, size.height * 0.42f),
                                 end = Offset(sx, size.height),
                                 strokeWidth = 1.5f
                             )
-                            if (s < totalSecs) {
+                            if (s < totalRulerSecs) {
                                 for (m in 1 until fineSteps) {
                                     val mx = sx + (m.toFloat() / fineSteps) * pxPerSecondPx
-                                    val isHalf = m == 5
+                                    val isHalf = m == fineSteps / 2
                                     drawLine(
-                                        color = if (isHalf) StudioTextSecondary.copy(alpha = 0.55f) else StudioOutline.copy(alpha = 0.85f),
+                                        color = if (isHalf) StudioTextSecondary.copy(alpha = if (inActiveRange) 0.55f else 0.25f) else StudioOutline.copy(alpha = if (inActiveRange) 0.85f else 0.35f),
                                         start = Offset(mx, if (isHalf) size.height * 0.58f else size.height * 0.72f),
                                         end = Offset(mx, size.height),
                                         strokeWidth = if (isHalf) 1.2f else 0.9f
@@ -2398,64 +2630,109 @@ private fun MultiLayerTimelinePanel(
                                 }
                             }
                         }
-                        // Bookmark pins on ruler
+                        // Dynamic end-of-composition marker line
+                        val endX = halfPx + durationMs * pxPerMs
+                        drawLine(
+                            color = EmeraldAccent.copy(alpha = 0.85f),
+                            start = Offset(endX, 0f),
+                            end = Offset(endX, size.height),
+                            strokeWidth = 2f
+                        )
+                        // Bookmark & Emerald AI Beat Marker pins on ruler
                         project.bookmarks.forEach { bm ->
                             val bx = halfPx + bm.timeMs * pxPerMs
-                            drawCircle(StudioWarning, radius = 4.5f, center = Offset(bx, size.height * 0.50f))
+                            if (bm.isAiBeat) {
+                                // Crisp emerald-green diamond Beat Marker pin + vertical tick
+                                val cy = size.height * 0.56f
+                                val r = 5.5f
+                                val diamond = androidx.compose.ui.graphics.Path().apply {
+                                    moveTo(bx, cy - r)
+                                    lineTo(bx + r, cy)
+                                    lineTo(bx, cy + r)
+                                    lineTo(bx - r, cy)
+                                    close()
+                                }
+                                drawLine(
+                                    color = EmeraldAccent.copy(alpha = 0.85f),
+                                    start = Offset(bx, cy),
+                                    end = Offset(bx, size.height),
+                                    strokeWidth = 1.6f
+                                )
+                                drawPath(path = diamond, color = EmeraldAccent)
+                            } else {
+                                drawCircle(StudioWarning, radius = 4.5f, center = Offset(bx, size.height * 0.50f))
+                            }
                         }
                     }
 
-                    // Second markers (clean tabular monospace timestamps)
-                    val totalSecs = (durationMs / 1000L).toInt().coerceAtLeast(1)
-                    for (s in 0..totalSecs) {
+                    // Second markers (clean tabular monospace timestamps; switches to mm:ss past 60s)
+                    var s = 0
+                    while (s <= totalRulerSecs) {
+                        val label = if (s >= 60) "%02d:%02d".format(s / 60, s % 60) else "%02d:00".format(s)
+                        val inActiveRange = s * 1000L <= durationMs
                         Text(
-                            text = "%02d:00".format(s),
+                            text = label,
                             style = StudioTimecodeStyle.copy(
                                 fontSize = 9.sp,
                                 fontWeight = FontWeight.Medium
                             ),
-                            color = StudioTextSecondary.copy(alpha = 0.85f),
+                            color = if (inActiveRange) StudioTextSecondary.copy(alpha = 0.85f) else StudioTextMuted.copy(alpha = 0.55f),
                             modifier = Modifier.offset(x = halfViewportDp + pxPerSecondDp * s + 3.dp, y = 2.dp)
                         )
+                        s += labelStepSec
                     }
                 }
 
-                // Stacked Clean Colored Layer Bars
-                if (reversedLayers.isEmpty()) {
-                    Box(
-                        modifier = Modifier
-                            .width(totalScrollContentDp)
-                            .weight(1f)
-                    )
-                } else {
-                    LazyColumn(
-                        modifier = Modifier
-                            .width(totalScrollContentDp)
-                            .weight(1f),
-                        contentPadding = PaddingValues(bottom = 84.dp)
-                    ) {
-                        items(reversedLayers, key = { it.id }) { layer ->
-                            ScrollableTimelineTrackRow(
-                                layer = layer,
-                                parentName = layer.parentId?.let { layerNames[it] },
-                                selected = layer.id in state.selectedLayerIds,
-                                halfViewportDp = halfViewportDp,
-                                pxPerSecondDp = pxPerSecondDp,
-                                pxPerMs = pxPerMs,
-                                onSelect = {
-                                    viewModel.selectLayer(layer.id, openInspector = !showCheckboxes)
-                                },
-                                onLongPress = {
-                                    viewModel.enterMultiSelectWithLayer(layer.id)
-                                },
-                                onLayerDragStateChange = { dragging ->
-                                    isDraggingLayerBar = dragging
-                                },
-                                onDragStart = { viewModel.beginInteractiveDrag() },
-                                onDragEnd = { viewModel.endInteractiveDrag() },
-                                onShiftTiming = { deltaMs -> viewModel.shiftLayerTiming(layer.id, deltaMs) },
-                                onTrim = { ns, ne -> viewModel.trimLayer(layer.id, ns, ne) }
-                            )
+                // Stacked Clean Colored Layer Bars + Emerald Beat Marker vertical snap guides
+                Box(
+                    modifier = Modifier
+                        .width(totalScrollContentDp)
+                        .weight(1f)
+                ) {
+                    if (project.bookmarks.any { it.isAiBeat }) {
+                        Canvas(modifier = Modifier.fillMaxSize()) {
+                            val halfPx = halfViewportDp.toPx()
+                            project.bookmarks.forEach { bm ->
+                                if (bm.isAiBeat) {
+                                    val bx = halfPx + bm.timeMs * pxPerMs
+                                    drawLine(
+                                        color = EmeraldAccent.copy(alpha = 0.24f),
+                                        start = Offset(bx, 0f),
+                                        end = Offset(bx, size.height),
+                                        strokeWidth = 1.3f
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    if (reversedLayers.isNotEmpty()) {
+                        LazyColumn(
+                            modifier = Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(bottom = 84.dp)
+                        ) {
+                            items(reversedLayers, key = { it.id }) { layer ->
+                                ScrollableTimelineTrackRow(
+                                    layer = layer,
+                                    parentName = layer.parentId?.let { layerNames[it] },
+                                    selected = layer.id in state.selectedLayerIds,
+                                    halfViewportDp = halfViewportDp,
+                                    pxPerSecondDp = pxPerSecondDp,
+                                    pxPerMs = pxPerMs,
+                                    onSelect = {
+                                        viewModel.selectLayer(layer.id, openInspector = !showCheckboxes)
+                                    },
+                                    onLongPress = {
+                                        viewModel.enterMultiSelectWithLayer(layer.id)
+                                    },
+                                    onLayerDragStateChange = { dragging ->
+                                        isDraggingLayerBar = dragging
+                                    },
+                                    onDragStart = { viewModel.beginInteractiveDrag() },
+                                    onDragEnd = { viewModel.endInteractiveDrag() },
+                                    onShiftTiming = { deltaMs -> viewModel.shiftLayerTiming(layer.id, deltaMs) },
+                                    onTrim = { ns, ne -> viewModel.trimLayer(layer.id, ns, ne) }
+                                )
+                            }
                         }
                     }
                 }

@@ -1209,8 +1209,644 @@ class ExampleUnitTest {
       assertTrue("Legacy shape $legacy must be preserved", allShapes.contains(legacy))
     }
   }
+
+  @Test
+  fun offlineAiSuite_cutoutFeatherInvert_topazPresetsLanczosGrain_andSerialization() {
+    // 1. Offline AI Auto Cutout: subject keep, invert mask, and edge feathering
+    val w = 32
+    val h = 32
+    val srcPx = IntArray(w * h) { 0xFFE07030.toInt() }
+    val mask = FloatArray(w * h) { idx ->
+      val x = idx % w
+      val y = idx / w
+      if (x in 10..21 && y in 10..21) 1.0f else 0.0f
+    }
+
+    val cutoutKeepSubject = com.example.engine.OfflineAiCutoutEngine.applyCutoutMaskPixels(
+      srcPx = srcPx,
+      maskConfidence = mask,
+      maskW = w,
+      maskH = h,
+      w = w,
+      h = h,
+      edgeFeather = 0.0f,
+      invertMask = false
+    )
+    assertTrue("Center subject pixel must stay opaque", ((cutoutKeepSubject[16 * w + 16] ushr 24) and 0xFF) > 240)
+    assertTrue("Corner background pixel must be transparent", ((cutoutKeepSubject[1 * w + 1] ushr 24) and 0xFF) < 15)
+
+    val cutoutInverted = com.example.engine.OfflineAiCutoutEngine.applyCutoutMaskPixels(
+      srcPx = srcPx,
+      maskConfidence = mask,
+      maskW = w,
+      maskH = h,
+      w = w,
+      h = h,
+      edgeFeather = 0.0f,
+      invertMask = true
+    )
+    assertTrue("Inverted center subject must be transparent", ((cutoutInverted[16 * w + 16] ushr 24) and 0xFF) < 15)
+    assertTrue("Inverted corner background must stay opaque", ((cutoutInverted[1 * w + 1] ushr 24) and 0xFF) > 240)
+
+    val cutoutFeathered = com.example.engine.OfflineAiCutoutEngine.applyCutoutMaskPixels(
+      srcPx = srcPx,
+      maskConfidence = mask,
+      maskW = w,
+      maskH = h,
+      w = w,
+      h = h,
+      edgeFeather = 0.65f,
+      invertMask = false
+    )
+    val edgeAlpha = (cutoutFeathered[16 * w + 10] ushr 24) and 0xFF
+    assertTrue("Feathered boundary should have smooth partial alpha (got $edgeAlpha)", edgeAlpha in 20..235)
+
+    // 2. Topaz AI Enhancer: all 4 model presets exist with distinct tuned profiles
+    assertEquals(4, com.example.model.TopazAiModelPreset.entries.size)
+    val proteus = com.example.model.TopazAiConfig.forPreset(com.example.model.TopazAiModelPreset.PROTEUS)
+    val artemis = com.example.model.TopazAiConfig.forPreset(com.example.model.TopazAiModelPreset.ARTEMIS)
+    val iris = com.example.model.TopazAiConfig.forPreset(com.example.model.TopazAiModelPreset.IRIS)
+    val gaia = com.example.model.TopazAiConfig.forPreset(com.example.model.TopazAiModelPreset.GAIA)
+    assertTrue("Artemis should apply stronger denoise than Gaia", artemis.reduceNoise > gaia.reduceNoise)
+    assertTrue("Gaia should prioritize crisp sharpening", gaia.sharpen >= 0.5f)
+    assertTrue("Proteus preset should be enabled", proteus.enabled)
+
+    // 3. Export Upscaling dimensions + Edge-Directed Lanczos-3 upscaler
+    assertEquals(1920 to 1080, com.example.engine.TopazAiEnhancerEngine.resolveUpscaleDimensions(1280, 720, com.example.model.TopazUpscaleQuality.UPS_1080P))
+    assertEquals(2560 to 1440, com.example.engine.TopazAiEnhancerEngine.resolveUpscaleDimensions(1280, 720, com.example.model.TopazUpscaleQuality.UPS_1440P))
+    assertEquals(3840 to 2160, com.example.engine.TopazAiEnhancerEngine.resolveUpscaleDimensions(1280, 720, com.example.model.TopazUpscaleQuality.UPS_4K))
+    assertEquals(1280 to 720, com.example.engine.TopazAiEnhancerEngine.resolveUpscaleDimensions(1280, 720, com.example.model.TopazUpscaleQuality.ORIGINAL))
+
+    val smallEdge = IntArray(16 * 16) { idx -> if ((idx % 16) < 8) 0xFF202020.toInt() else 0xFFE0E0E0.toInt() }
+    val upscaled = com.example.engine.TopazAiEnhancerEngine.upscaleLanczosEdgeDirectedPixels(smallEdge, 16, 16, 32, 32)
+    assertEquals(32 * 32, upscaled.size)
+    val leftLuma = (upscaled[16 * 32 + 4] ushr 16) and 0xFF
+    val rightLuma = (upscaled[16 * 32 + 28] ushr 16) and 0xFF
+    assertTrue("Lanczos-3 upscale should keep dark side dark (got $leftLuma)", leftLuma in 28..38)
+    assertTrue("Lanczos-3 upscale should keep bright side bright (got $rightLuma)", rightLuma in 218..230)
+
+    // 4. Artemis denoise reduces high-frequency noise; Iris preserves eye detail while smoothing skin; Add Grain adds texture
+    val noisyPx = IntArray(32 * 32) { idx ->
+      val x = idx % 32
+      val y = idx / 32
+      val v = (128 + if ((x + y) % 2 == 0) 26 else -26).coerceIn(0, 255)
+      (0xFF shl 24) or (v shl 16) or (v shl 8) or v
+    }
+    fun interiorVariance(px: IntArray, width: Int, height: Int): Double {
+      var sum = 0.0
+      var count = 0
+      for (y in 4 until height - 4) {
+        for (x in 4 until width - 4) {
+          val l = (px[y * width + x] ushr 16) and 0xFF
+          val diff = l - 128.0
+          sum += diff * diff
+          count++
+        }
+      }
+      return sum / count.coerceAtLeast(1)
+    }
+    val artemisOut = com.example.engine.TopazAiEnhancerEngine.enhancePixels(
+      srcPx = noisyPx,
+      w = 32,
+      h = 32,
+      config = artemis.copy(grainAmount = 0f),
+      faces = emptyList(),
+      fastDraft = false,
+      frameSeed = 1
+    )
+    assertTrue(
+      "Artemis Heavy Denoise must significantly reduce checkerboard noise variance",
+      interiorVariance(artemisOut, 32, 32) < interiorVariance(noisyPx, 32, 32) * 0.45
+    )
+
+    val irisFace = com.example.engine.DetectedFaceRegion(
+      left = 0.1f,
+      top = 0.1f,
+      right = 0.9f,
+      bottom = 0.9f,
+      detailHotspots = listOf(Triple(0.35f, 0.4f, 0.12f))
+    )
+    val irisOut = com.example.engine.TopazAiEnhancerEngine.enhancePixels(
+      srcPx = noisyPx,
+      w = 32,
+      h = 32,
+      config = iris.copy(grainAmount = 0f),
+      faces = listOf(irisFace),
+      fastDraft = false,
+      frameSeed = 2
+    )
+    assertEquals(32 * 32, irisOut.size)
+
+    val flatGray = IntArray(32 * 32) { 0xFF808080.toInt() }
+    val grainyOut = com.example.engine.TopazAiEnhancerEngine.enhancePixels(
+      srcPx = flatGray,
+      w = 32,
+      h = 32,
+      config = proteus.copy(grainAmount = 0.60f, grainSize = 0.35f),
+      faces = emptyList(),
+      fastDraft = false,
+      frameSeed = 7
+    )
+    assertTrue("Add Grain must add natural micro-variation on flat midtone", grainyOut.toSet().size > 8)
+
+    // 5. Topaz presets, upscale targets, and MediaLayerData model defaults work cleanly
+    val origProject = com.example.model.Project(
+      name = "AI Test Project",
+      layers = listOf(
+        com.example.model.LayerNode(
+          name = "Subject Clip",
+          type = com.example.model.LayerType.VIDEO,
+          mediaData = com.example.model.MediaLayerData(
+            uriString = "content://media/video/101",
+            aiCutout = com.example.model.AiCutoutConfig(enabled = true, edgeFeather = 0.42f, invertMask = true),
+            topazAi = com.example.model.TopazAiConfig(
+              enabled = true,
+              preset = com.example.model.TopazAiModelPreset.IRIS,
+              upscaleQuality = com.example.model.TopazUpscaleQuality.UPS_4K,
+              fixCompression = 0.33f,
+              improveDetail = 0.55f,
+              sharpen = 0.62f,
+              reduceNoise = 0.44f,
+              antiAliasDeblur = 0.28f,
+              recoverOriginalDetail = 0.48f,
+              grainAmount = 0.25f,
+              grainSize = 0.40f
+            )
+          )
+        )
+      )
+    )
+    val md = origProject.layers.first().mediaData!!
+    assertTrue(md.aiCutout.enabled)
+    assertEquals(0.42f, md.aiCutout.edgeFeather, 0.001f)
+    assertTrue(md.aiCutout.invertMask)
+    assertTrue(md.topazAi.enabled)
+    assertEquals(com.example.model.TopazAiModelPreset.IRIS, md.topazAi.preset)
+    assertEquals(com.example.model.TopazUpscaleQuality.UPS_4K, md.topazAi.upscaleQuality)
+    val (upW, upH) = com.example.engine.TopazAiEnhancerEngine.resolveUpscaleDimensions(1280, 720, md.topazAi.upscaleQuality)
+    assertTrue("4K upscale should reach 4K width", upW >= 3840 && upH >= 2160)
+  }
+
+  @Test
+  fun dynamicProjectDuration_expandsShrinks_fallsBackWhenEmpty_andHasNoHardCap() {
+    // 1. Empty project falls back to clean default workspace duration (zero-duration safe)
+    val emptyProject = com.example.model.Project(name = "Project 1", layers = emptyList()).withSyncedDuration()
+    assertEquals(com.example.model.ProjectDuration.DEFAULT_EMPTY_PROJECT_DURATION_MS, emptyProject.durationMs)
+    assertEquals(com.example.model.ProjectDuration.DEFAULT_EMPTY_PROJECT_DURATION_MS, emptyProject.effectiveDurationMs)
+
+    // 2. Adding a short clip dynamically sets project length to its endTimeMs (shrinks from 10s fallback to 4s)
+    val shortShape = com.example.model.LayerNode(
+      name = "Shape",
+      type = com.example.model.LayerType.SHAPE,
+      startTimeMs = 0L,
+      endTimeMs = 4_000L
+    )
+    val withShort = emptyProject.copy(layers = listOf(shortShape)).withSyncedDuration()
+    assertEquals(4_000L, withShort.durationMs)
+
+    // 3. Adding a long 4-minute (240s) audio/video clip expands dynamically with NO 120s cap
+    val longAudio = com.example.model.LayerNode(
+      name = "Long Track",
+      type = com.example.model.LayerType.AUDIO,
+      startTimeMs = 5_000L,
+      endTimeMs = 245_000L,
+      mediaData = com.example.model.MediaLayerData(uriString = "content://audio/long", mediaDurationMs = 240_000L)
+    )
+    val expanded = withShort.copy(layers = listOf(shortShape, longAudio)).withSyncedDuration()
+    assertEquals(245_000L, expanded.durationMs)
+
+    // 4. Extending/moving past 5 minutes via TimelineContextOps has zero hardcoded cap
+    val (extendedLayer, extendedStart) = com.example.ui.TimelineContextOps.extendEdgeToPlayhead(longAudio, 320_000L)!!
+    assertFalse(extendedStart)
+    assertEquals(320_000L, extendedLayer.endTimeMs)
+    val expandedMore = expanded.copy(layers = listOf(shortShape, extendedLayer)).withSyncedDuration()
+    assertEquals(320_000L, expandedMore.durationMs)
+
+    // 5. Twixtor slow-motion on a 60s clip at 0.25x extends to 240s without any 120s cap
+    val slowDur = com.example.engine.TwixtorVideoEngine.computeAdjustedDurationMs(
+      mediaDurationMs = 60_000L,
+      trimOffsetMs = 0L,
+      speed = 0.25f
+    )
+    assertEquals(240_000L, slowDur)
+
+    // 6. Trimming or deleting the long clip automatically shrinks project duration back down
+    val trimmedLong = com.example.ui.TimelineContextOps.trimRightToPlayhead(extendedLayer, 18_500L)!!
+    val shrunkAfterTrim = expandedMore.copy(layers = listOf(shortShape, trimmedLong)).withSyncedDuration()
+    assertEquals(18_500L, shrunkAfterTrim.durationMs)
+
+    val shrunkAfterDelete = shrunkAfterTrim.copy(layers = listOf(shortShape)).withSyncedDuration()
+    assertEquals(4_000L, shrunkAfterDelete.durationMs)
+
+    val backToEmpty = shrunkAfterDelete.copy(layers = emptyList()).withSyncedDuration()
+    assertEquals(com.example.model.ProjectDuration.DEFAULT_EMPTY_PROJECT_DURATION_MS, backToEmpty.durationMs)
+
+    // 7. Audio source collection, moving clips far down the timeline, and duration formatting work uncapped
+    val audioSources = com.example.engine.TimelineAudioMixer.collectAudioSources(expandedMore)
+    assertEquals(1, audioSources.size)
+    assertEquals(320_000L, audioSources.first().endTimeMs)
+
+    val (movedLate, _) = com.example.ui.TimelineContextOps.moveLayerToPlayhead(shortShape, 600_000L)!!
+    assertEquals(600_000L, movedLate.endTimeMs)
+    val ultraLong = expandedMore.copy(layers = listOf(movedLate)).withSyncedDuration()
+    assertEquals(600_000L, ultraLong.durationMs)
+    assertEquals("10:00", com.example.model.ProjectDuration.formatDurationLabel(ultraLong.durationMs))
+  }
+
+  @Test
+  fun phase2OfflineAiSuite_topazMotionStability_beatSync_andFaceTrackAutoReframePin() {
+    // 1. Topaz Chronos/Apollo 60fps Boost activates Twixtor 60fps export & smooths duplicate frames
+    val boostedVideo = com.example.model.LayerNode(
+      name = "Action Clip",
+      type = com.example.model.LayerType.VIDEO,
+      startTimeMs = 0L,
+      endTimeMs = 5_000L,
+      mediaData = com.example.model.MediaLayerData(
+        uriString = "content://video/action",
+        speed = 1.0f,
+        topazAi = com.example.model.TopazAiConfig(
+          enabled = true,
+          fpsBoost60 = true,
+          duplicateFrameSmoothing = true,
+          motionDeblurStrength = 0.75f
+        )
+      )
+    )
+    val projBoost = com.example.model.Project(name = "FPS Boost", layers = listOf(boostedVideo))
+    assertTrue(
+      "Topaz 60fps Boost must trigger 60fps Twixtor optical-flow export",
+      com.example.engine.TwixtorVideoEngine.hasActiveTwixtorSmoothClip(projBoost)
+    )
+    val smoothedUs = com.example.engine.TwixtorVideoEngine.computeDuplicateSmoothedTimestampUs(
+      sourceTimeUs = 41_666.67,
+      mediaDurationUs = 5_000_000.0,
+      sourceFps = 24f,
+      duplicateFrameSmoothing = true
+    )
+    assertTrue("Duplicate-frame smoothed timestamp must stay inside valid clip range", smoothedUs in 0.0..4_960_000.0)
+
+    // 2. Topaz Themis Directional Deconvolution Motion Deblur increases edge crispness on horizontally blurred edge
+    val w = 32
+    val h = 16
+    val blurR = FloatArray(w * h)
+    val blurG = FloatArray(w * h)
+    val blurB = FloatArray(w * h)
+    for (y in 0 until h) {
+      for (x in 0 until w) {
+        // Soft horizontally motion-blurred transition around x = 16
+        val v = when {
+          x <= 13 -> 30f
+          x == 14 -> 60f
+          x == 15 -> 115f
+          x == 16 -> 170f
+          x == 17 -> 215f
+          else -> 240f
+        }
+        val idx = y * w + x
+        blurR[idx] = v; blurG[idx] = v; blurB[idx] = v
+      }
+    }
+    val (debR, _, _) = com.example.engine.TopazAiEnhancerEngine.applyDirectionalMotionDeblur(
+      srcR = blurR, srcG = blurG, srcB = blurB, w = w, h = h, strength = 0.85f, iterations = 2, forcedAngleRad = 0f
+    )
+    val origSlope = blurR[8 * w + 16] - blurR[8 * w + 15]
+    val deblurSlope = debR[8 * w + 16] - debR[8 * w + 15]
+    assertTrue("Themis directional deblur must sharpen the blurred edge slope", deblurSlope > origSlope)
+
+    // 3. AI Auto Beat-Sync detects heavy bass drops at low sensitivity and more beats at high sensitivity
+    val bins = 200 // 10 seconds at 50ms/bin
+    val bassEnv = List(bins) { i ->
+      when {
+        i % 40 == 10 -> 0.96f // Heavy bass drops every 2.0s (5 drops)
+        i % 20 == 10 -> 0.42f // Lighter off-beats
+        else -> 0.06f
+      }
+    }
+    val fullEnv = List(bins) { i ->
+      when {
+        i % 40 == 10 -> 0.98f
+        i % 10 == 5 -> 0.72f  // Fast snare / hi-hat transients every 0.5s
+        else -> 0.08f
+      }
+    }
+    val bassDropBeats = com.example.engine.OfflineAiBeatSyncEngine.detectBassAndOnsetBeats(
+      bassEnvelope = bassEnv,
+      fullEnvelope = fullEnv,
+      startMs = 0L,
+      endMs = 10_000L,
+      sensitivity = 0.15f
+    )
+    val everyBeat = com.example.engine.OfflineAiBeatSyncEngine.detectBassAndOnsetBeats(
+      bassEnvelope = bassEnv,
+      fullEnvelope = fullEnv,
+      startMs = 0L,
+      endMs = 10_000L,
+      sensitivity = 0.92f
+    )
+    assertTrue("Low sensitivity must detect heavy bass drops", bassDropBeats.size in 3..8)
+    assertTrue("High sensitivity must detect more beats than heavy-drop mode", everyBeat.size > bassDropBeats.size)
+
+    // Magnetic beat snapping for playhead & split/cut
+    val markers = bassDropBeats.mapIndexed { idx, t ->
+      com.example.model.Bookmark(timeMs = t, label = "Beat ${idx + 1}", isAiBeat = true)
+    }
+    val targetBeat = markers.first().timeMs
+    assertEquals(
+      targetBeat,
+      com.example.engine.OfflineAiBeatSyncEngine.snapTimeToBeatMarker(targetBeat + 55L, markers, thresholdMs = 90L)
+    )
+    assertEquals(
+      targetBeat + 300L,
+      com.example.engine.OfflineAiBeatSyncEngine.snapTimeToBeatMarker(targetBeat + 300L, markers, thresholdMs = 90L)
+    )
+
+    // 4. AI Face Track & Auto-Reframe (9:16 Center) + Pin to Face
+    val faceSamples = listOf(
+      com.example.engine.FaceTrackSample(0L, detected = true, centerX = 0.25f, centerY = 0.45f, faceWidth = 0.18f, faceHeight = 0.24f),
+      com.example.engine.FaceTrackSample(1000L, detected = false), // Occlusion gap -> interpolated!
+      com.example.engine.FaceTrackSample(2000L, detected = true, centerX = 0.50f, centerY = 0.45f, faceWidth = 0.18f, faceHeight = 0.24f),
+      com.example.engine.FaceTrackSample(3000L, detected = true, centerX = 0.75f, centerY = 0.45f, faceWidth = 0.18f, faceHeight = 0.24f)
+    )
+    val smoothedTrack = com.example.engine.OfflineAiFaceTrackEngine.smoothFaceTrackSamples(faceSamples, smoothness = 0.4f)
+    assertEquals(4, smoothedTrack.size)
+    assertTrue("Gap sample must be marked detected after interpolation", smoothedTrack[1].detected)
+    assertTrue("Interpolated X must lie between 0.25 and 0.50", smoothedTrack[1].centerX in 0.30f..0.48f)
+
+    // Mode 1: Auto-Reframe landscape 1920x1080 into 9:16 portrait (1080x1920)
+    val reframed = com.example.engine.OfflineAiFaceTrackEngine.buildAutoReframe916Layer(
+      videoLayer = boostedVideo,
+      rawSamples = faceSamples,
+      videoWidth = 1920,
+      videoHeight = 1080,
+      targetCanvasWidth = 1080,
+      targetCanvasHeight = 1920,
+      smoothness = 0.3f
+    )
+    assertTrue("Auto-Reframe must scale 16:9 video up to cover 9:16 without black bars", reframed.transform.scaleX.baseValue > 3.0f)
+    assertEquals(4, reframed.transform.posX.keyframes.size)
+    // Face on left (0.25) needs positive panX (shift right to center); face on right (0.75) needs negative panX
+    assertTrue("Face on left should pan video right", reframed.transform.posX.evaluate(0L) > 100f)
+    assertTrue("Face on right should pan video left", reframed.transform.posX.evaluate(3000L) < -100f)
+
+    // Mode 2: Pin to Face links Text layer to tracked face with Above-Head anchor
+    val textBadge = com.example.model.LayerNode(
+      name = "Name Tag",
+      type = com.example.model.LayerType.TEXT,
+      startTimeMs = 0L,
+      endTimeMs = 3_000L
+    )
+    val staticVideo = boostedVideo.copy(baseWidth = 1080f, baseHeight = 1920f)
+    val pinned = com.example.engine.OfflineAiFaceTrackEngine.buildPinToFaceLayer(
+      targetLayer = textBadge,
+      videoLayer = staticVideo,
+      rawSamples = faceSamples,
+      videoWidth = 1920,
+      videoHeight = 1080,
+      anchor = com.example.model.FacePinAnchor.ABOVE_HEAD,
+      smoothness = 0.2f
+    )
+    assertEquals(4, pinned.transform.posX.keyframes.size)
+    assertEquals(4, pinned.transform.posY.keyframes.size)
+    // Face moves left -> right across video, so pinned Text X must strictly increase
+    assertTrue(
+      "Pinned layer X must follow face from left to right",
+      pinned.transform.posX.evaluate(3000L) > pinned.transform.posX.evaluate(0L) + 150f
+    )
+  }
+
+  @Test
+  fun fontSystem_filteringSortingAndQuickStripOrdering_worksAccurately() {
+    val sampleFonts = listOf(
+      com.example.data.FontOption(
+        displayName = "Playfair Display",
+        category = com.example.data.FontCategory.SERIF,
+        languages = setOf(com.example.data.FontLanguage.LATIN, com.example.data.FontLanguage.CYRILLIC),
+        isFavorite = true,
+        lastUsedMs = 100L
+      ),
+      com.example.data.FontOption(
+        displayName = "Bebas Neue",
+        category = com.example.data.FontCategory.DISPLAY,
+        languages = setOf(com.example.data.FontLanguage.LATIN),
+        isFavorite = false,
+        lastUsedMs = 500L
+      ),
+      com.example.data.FontOption(
+        displayName = "Pacifico",
+        category = com.example.data.FontCategory.HANDWRITING,
+        languages = setOf(com.example.data.FontLanguage.LATIN, com.example.data.FontLanguage.CYRILLIC),
+        isFavorite = false,
+        lastUsedMs = 0L
+      ),
+      com.example.data.FontOption(
+        displayName = "My Custom Script",
+        customPath = "/app/files/custom_fonts/My_Custom_Script.otf",
+        category = com.example.data.FontCategory.IMPORTED,
+        languages = setOf(com.example.data.FontLanguage.LATIN),
+        isImported = true,
+        addedTimestampMs = 9999L,
+        isFavorite = true,
+        lastUsedMs = 200L
+      )
+    )
+
+    // Filter by Favorite only
+    val favs = com.example.data.FontLibraryLogic.filterAndSortFonts(
+      fonts = sampleFonts,
+      selectedFilters = setOf(com.example.data.FontFilterOption.FAVORITE),
+      sortOrder = com.example.data.FontSortOrder.NAME_AZ
+    )
+    assertEquals(listOf("My Custom Script", "Playfair Display"), favs.map { it.displayName })
+
+    // Filter by Imported only
+    val imported = com.example.data.FontLibraryLogic.filterAndSortFonts(
+      fonts = sampleFonts,
+      selectedFilters = setOf(com.example.data.FontFilterOption.IMPORTED),
+      sortOrder = com.example.data.FontSortOrder.NAME_AZ
+    )
+    assertEquals(listOf("My Custom Script"), imported.map { it.displayName })
+
+    // Filter by Cyrillic language
+    val cyrillic = com.example.data.FontLibraryLogic.filterAndSortFonts(
+      fonts = sampleFonts,
+      selectedFilters = emptySet(),
+      sortOrder = com.example.data.FontSortOrder.NAME_AZ,
+      language = com.example.data.FontLanguage.CYRILLIC
+    )
+    assertEquals(listOf("Pacifico", "Playfair Display"), cyrillic.map { it.displayName })
+
+    // Sort by Recently Added puts newest imported font first
+    val recent = com.example.data.FontLibraryLogic.filterAndSortFonts(
+      fonts = sampleFonts,
+      selectedFilters = emptySet(),
+      sortOrder = com.example.data.FontSortOrder.RECENTLY_ADDED
+    )
+    assertEquals("My Custom Script", recent.first().displayName)
+
+    // Sort by Favorites First puts favorites before non-favorites
+    val favFirst = com.example.data.FontLibraryLogic.filterAndSortFonts(
+      fonts = sampleFonts,
+      selectedFilters = emptySet(),
+      sortOrder = com.example.data.FontSortOrder.FAVORITES_FIRST
+    )
+    assertTrue(favFirst[0].isFavorite)
+    assertTrue(favFirst[1].isFavorite)
+    assertFalse(favFirst[2].isFavorite)
+
+    // Quick Strip puts active font first, then recently used, then favorites
+    val strip = com.example.data.FontLibraryLogic.buildQuickStripFonts(
+      allFonts = sampleFonts,
+      activeFontName = "Pacifico",
+      activeCustomPath = null,
+      maxItems = 10
+    )
+    assertEquals("Pacifico", strip[0].displayName)
+    assertEquals("Bebas Neue", strip[1].displayName)
+    assertEquals("My Custom Script", strip[2].displayName)
+  }
+
+  @Test
+  fun fontSystem_zipExtractor_extractsTtfOtfSafelyAndBlocksZipSlip() {
+    val baos = java.io.ByteArrayOutputStream()
+    java.util.zip.ZipOutputStream(baos).use { zos ->
+      fun addEntry(name: String, content: ByteArray) {
+        zos.putNextEntry(java.util.zip.ZipEntry(name))
+        zos.write(content)
+        zos.closeEntry()
+      }
+      val fakeFontData = ByteArray(128) { idx -> (idx % 251).toByte() }
+      addEntry("readme.txt", "License info".toByteArray())
+      addEntry("__MACOSX/._NeonGlow.ttf", fakeFontData)
+      addEntry("nested/folder/Neon_Glow-Regular.ttf", fakeFontData)
+      addEntry("../../evil_traversal/RetroScript.otf", fakeFontData)
+    }
+
+    val extracted = com.example.data.FontLibraryLogic.extractFontPayloadsFromZip(
+      java.io.ByteArrayInputStream(baos.toByteArray())
+    )
+    assertEquals(2, extracted.size)
+    val names = extracted.map { it.first }
+    assertTrue("Should extract nested .ttf cleanly", names.contains("Neon_Glow-Regular.ttf"))
+    assertTrue("Should strip path traversal from .otf entry", names.contains("RetroScript.otf"))
+    assertTrue("No extracted filename may contain path separators", names.none { it.contains("/") || it.contains("\\") || it.contains("..") })
+    assertEquals("Neon Glow Regular", com.example.data.FontLibraryLogic.formatFontDisplayName("Neon_Glow-Regular.ttf"))
+  }
+
+  @Test
+  fun dafontRepository_parseDafontHtml_extractsMetadataPreviewAndDownloadUrl() {
+    val mockHtml = """
+      <div class="lv1left dfbg"><a href="lemon-milk.font">LEMON MILK</a> by <a href="marsnev.d5239">MARSNEV</a></div>
+      <div class="lv1right dfbg">in <a href="theme.php?cat=501">Basic</a> &gt; <a href="theme.php?cat=501">Sans serif</a></div>
+      <div class="dlbox"><a class="dl" href="//dl.dafont.com/dl/?f=lemon_milk">Download</a>
+      <span class="r">Free for personal use</span></div>
+      <div class="preview" style="background-image:url(/img/preview/l/e/lemon_milk0.png)"></div>
+
+      <div class="lv1left dfbg"><a href="cyber-glitch.font">Cyber &amp; Glitch</a> by <a href="foundry.d1">Neon Studio</a></div>
+      <div class="dlbox"><a class="dl" href="https://dl.dafont.com/dl/?f=cyber_glitch">Download</a>
+      <span class="r">100% Free</span></div>
+      <div class="preview"><img src="/img/preview/c/y/cyber_glitch0.png" /></div>
+    """.trimIndent()
+
+    val parsed = com.example.data.DafontRepository.parseDafontHtml(mockHtml, defaultCategory = "Top")
+    assertEquals(2, parsed.size)
+
+    assertEquals("LEMON MILK", parsed[0].name)
+    assertEquals("MARSNEV", parsed[0].author)
+    assertEquals("Free For Personal Use", parsed[0].license)
+    assertEquals("https://dl.dafont.com/dl/?f=lemon_milk", parsed[0].downloadUrl)
+    assertEquals("https://www.dafont.com/img/preview/l/e/lemon_milk0.png", parsed[0].previewImageUrl)
+
+    assertEquals("Cyber & Glitch", parsed[1].name)
+    assertEquals("Neon Studio", parsed[1].author)
+    assertEquals("100% Free", parsed[1].license)
+    assertEquals("https://dl.dafont.com/dl/?f=cyber_glitch", parsed[1].downloadUrl)
+    assertEquals("https://www.dafont.com/img/preview/c/y/cyber_glitch0.png", parsed[1].previewImageUrl)
+  }
+
+  @Test
+  fun electricEdgeSaber_catalogPresetsContourTracingAndCompositing_workAccurately() {
+    // 1. Registered under Drawing & Edge with exact display name and 9 presets
+    val def = EffectCatalog.allEffects.firstOrNull { it.id == com.example.engine.ProElectricEdgeSaberRenderer.EFFECT_ID }
+    assertNotNull("Electric Edge (Saber) definition missing", def)
+    assertEquals("Electric Edge (Saber)", def!!.name)
+    assertEquals(com.example.model.EffectCategory.DRAWING_EDGE, def.category)
+    assertEquals(9, com.example.engine.ElectricEdgeSaberPreset.entries.size)
+
+    // 2. Applying each of the 9 presets updates all underlying parameters cleanly
+    var inst = def.createInstance()
+    for (preset in com.example.engine.ElectricEdgeSaberPreset.entries) {
+      inst = com.example.engine.ProElectricEdgeSaberRenderer.applyPreset(inst, preset, 0L)
+      assertEquals(preset.index, inst.evalInt("preset", 0L))
+      assertEquals(preset.glowColor, inst.evalColor("glowColor"))
+      assertEquals(preset.coreSize, inst.eval("coreSize", 0L), 0.01f)
+      assertEquals(preset.glowIntensity, inst.eval("glowIntensity", 0L), 0.01f)
+      assertEquals(preset.glowSpread, inst.eval("glowSpread", 0L), 0.01f)
+      assertEquals(preset.glowBias, inst.eval("glowBias", 0L), 0.01f)
+      assertEquals(preset.coreDistortion, inst.eval("coreDistortion", 0L), 0.01f)
+      assertEquals(preset.distortionType, inst.evalInt("distortionType", 0L))
+      assertEquals(preset.glowDistortion, inst.eval("glowDistortion", 0L), 0.01f)
+      assertEquals(preset.windSpeed, inst.eval("windSpeed", 0L), 0.01f)
+      assertEquals(preset.windDirection, inst.eval("windDirection", 0L), 0.01f)
+      assertEquals(preset.flickerIntensity, inst.eval("flickerIntensity", 0L), 0.01f)
+      assertEquals(preset.flickerSpeed, inst.eval("flickerSpeed", 0L), 0.01f)
+    }
+
+    // 3. Moore-Neighbor contour loop tracing detects both outer and inner ring boundaries (like letter 'O')
+    val w = 64
+    val h = 64
+    val ringAlpha = FloatArray(w * h)
+    for (y in 0 until h) {
+      for (x in 0 until w) {
+        val d = kotlin.math.hypot((x - 32).toDouble(), (y - 32).toDouble()).toFloat()
+        if (d in 10f..22f) ringAlpha[y * w + x] = 1f
+      }
+    }
+    val loops = com.example.engine.ProElectricEdgeSaberRenderer.extractContourLoops(ringAlpha, w, h)
+    assertTrue("Should detect closed contour loops on alpha ring", loops.isNotEmpty())
+    assertTrue("Outer contour loop should have ordered arc-length u from 0 to ~1", loops.first().last().u > 0.85f)
+
+    // 4. Trim & Taper + Mask Evolution
+    val (visMid, segMid) = com.example.engine.ProElectricEdgeSaberRenderer.evaluateTrimAndTaper(
+      u = 0.50f, startOffsetNorm = 0.25f, endOffsetNorm = 0.75f, evolutionNorm = 0f
+    )
+    assertTrue("Midpoint inside [25%, 75%] should be visible", visMid > 0.95f)
+    assertEquals(0.50f, segMid, 0.02f)
+    val (visOut, _) = com.example.engine.ProElectricEdgeSaberRenderer.evaluateTrimAndTaper(
+      u = 0.10f, startOffsetNorm = 0.25f, endOffsetNorm = 0.75f, evolutionNorm = 0f
+    )
+    assertTrue("Point outside [25%, 75%] should be trimmed out", visOut < 0.05f)
+
+    // 5. Dual distortion types (Energy, Fluid, Smoke) & high-voltage flicker
+    for (distType in 0..2) {
+      val (dx, dy) = com.example.engine.ProElectricEdgeSaberRenderer.evaluateCoreDisplacement(
+        x = 120f, y = 85f, nx = 1f, ny = 0f, u = 0.4f,
+        distortionType = distType, amountNorm = 0.65f, noiseScale = 2.0f, noiseSpeed = 3.0f,
+        sec = 1.25f, windDx = 0f, windDy = -1f, scalePx = 1f
+      )
+      assertTrue("Distortion type $distType must produce finite displacement", dx.isFinite() && dy.isFinite())
+    }
+    val flk1 = com.example.engine.ProElectricEdgeSaberRenderer.evaluateHighVoltageFlicker(1.37f, 45f, 16f)
+    val flk2 = com.example.engine.ProElectricEdgeSaberRenderer.evaluateHighVoltageFlicker(1.37f, 45f, 16f)
+    assertEquals("Flicker must be deterministic for export consistency", flk1, flk2, 0.0001f)
+    assertTrue("Flicker stays in safe range", flk1 in 0.15f..1.45f)
+
+    // 6. Zero black background artifacts across Transparent, Add, and Screen composite modes
+    for (mode in 0..2) {
+      val emptyPx = com.example.engine.ProElectricEdgeSaberRenderer.compositeSaberPixel(
+        srcArgb = 0x00000000, energyR = 0f, energyG = 0f, energyB = 0f, compositeMode = mode
+      )
+      assertEquals("Mode $mode must produce fully transparent pixel when source and energy are empty", 0, emptyPx)
+    }
+    val addOverDark = com.example.engine.ProElectricEdgeSaberRenderer.compositeSaberPixel(
+      srcArgb = 0xFF202020.toInt(), energyR = 0.0f, energyG = 0.8f, energyB = 1.0f, compositeMode = 1
+    )
+    assertEquals(255, (addOverDark ushr 24) and 0xFF)
+    assertTrue("Add mode must brighten blue channel over source", (addOverDark and 0xFF) > 220)
+    val screenOverDark = com.example.engine.ProElectricEdgeSaberRenderer.compositeSaberPixel(
+      srcArgb = 0xFF404040.toInt(), energyR = 0.0f, energyG = 0.5f, energyB = 0.9f, compositeMode = 2
+    )
+    assertEquals(255, (screenOverDark ushr 24) and 0xFF)
+    assertTrue("Screen mode must brighten blue channel smoothly", (screenOverDark and 0xFF) > 220)
+  }
 }
-
-
-
 

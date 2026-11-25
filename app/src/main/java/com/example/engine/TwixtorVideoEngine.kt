@@ -130,7 +130,8 @@ object TwixtorVideoEngine {
 
     /**
      * Returns true if the project contains any visible video layer with Twixtor Smooth active
-     * on a slowed-down (< 0.96x) or speed-ramped clip, so MP4 export targets buttery smooth 60fps.
+     * on a slowed-down (< 0.96x) or speed-ramped clip, OR with Topaz FPS Boost (24/30 -> 60fps)
+     * enabled, so MP4 export automatically targets fluid 60fps.
      */
     fun hasActiveTwixtorSmoothClip(project: Project): Boolean {
         fun check(layers: List<LayerNode>): Boolean = layers.any { node ->
@@ -138,11 +139,40 @@ object TwixtorVideoEngine {
             val isTwixtorClip = node.type == LayerType.VIDEO && node.mediaData != null && run {
                 val md = node.mediaData
                 val hasLegacy = node.effects.any { it.enabled && it.definitionId == "ae_twixtor" }
-                md.twixtorSmooth && (md.speed < 0.96f || (md.useVelocityCurve && md.velocityCurve.isAnimated) || hasLegacy)
+                val hasTopazFpsBoost = md.topazAi.enabled && md.topazAi.fpsBoost60
+                hasTopazFpsBoost ||
+                    (md.twixtorSmooth && (md.speed < 0.96f || (md.useVelocityCurve && md.velocityCurve.isAnimated) || hasLegacy))
             }
             isTwixtorClip || (node.children.isNotEmpty() && check(node.children))
         }
         return check(project.layers)
+    }
+
+    /**
+     * Chronos / Apollo duplicate-frame cadence smoother: when boosting 24/30fps clips to 60fps,
+     * prevents micro-quantization stalls at exact input-frame boundaries by keeping sub-frame
+     * progression smoothly continuous across the 60fps output grid.
+     */
+    fun computeDuplicateSmoothedTimestampUs(
+        sourceTimeUs: Double,
+        mediaDurationUs: Double,
+        sourceFps: Float,
+        duplicateFrameSmoothing: Boolean
+    ): Double {
+        val safeFps = sourceFps.coerceIn(12f, 120f)
+        val frameDurUs = (1_000_000.0 / safeFps).coerceIn(8_333.33, 66_666.67)
+        val clamped = clampSourceTimeUs(sourceTimeUs, mediaDurationUs, frameDurUs)
+        if (!duplicateFrameSmoothing || safeFps >= 58f) return clamped
+        // For 24fps/30fps -> 60fps cadence, nudge timestamps that land inside a tiny dead-zone
+        // around exact frame boundaries so optical-flow synthesis maintains continuous micro-motion
+        val exactFrame = clamped / frameDurUs
+        val frac = exactFrame - floor(exactFrame)
+        val smoothedFrame = when {
+            frac < 0.015 -> floor(exactFrame) + 0.015 * (frac / 0.015)
+            frac > 0.985 -> floor(exactFrame) + 0.985 + (frac - 0.985) * 0.5
+            else -> exactFrame
+        }
+        return clampSourceTimeUs(smoothedFrame * frameDurUs, mediaDurationUs, frameDurUs)
     }
 
     /**
@@ -161,13 +191,13 @@ object TwixtorVideoEngine {
         val availSrc = (mediaDurationMs - trimOffsetMs).coerceAtLeast(300L)
         if (!useRamp || !velocityCurve.isAnimated) {
             val clampedSpeed = speed.coerceIn(0.10f, 4.00f).toDouble()
-            return (availSrc / clampedSpeed).roundToLong().coerceIn(250L, 120_000L)
+            return (availSrc / clampedSpeed).roundToLong().coerceAtLeast(250L)
         }
         val lastKfMs = velocityCurve.keyframes.maxOfOrNull { it.timeMs } ?: (startMs + currentDurMs)
         val spanMs = max(currentDurMs, lastKfMs - startMs).coerceAtLeast(300L)
         val integratedSrc = integrateSpeedProperty(velocityCurve, startMs, startMs + spanMs)
         val avgSpeed = (integratedSrc / spanMs.toDouble()).coerceIn(0.10, 4.00)
-        return (availSrc / avgSpeed).roundToLong().coerceIn(250L, 120_000L)
+        return (availSrc / avgSpeed).roundToLong().coerceAtLeast(250L)
     }
 
     /**
@@ -430,14 +460,17 @@ object TwixtorVideoEngine {
         val clampedMsLong = (clampedSourceUs / 1000.0).roundToLong()
 
         val hasAnimatedSpeedRamp = md.useVelocityCurve && md.velocityCurve.isAnimated
-        val shouldInterpolate = sample.smooth && (
-            sample.effectiveSpeed < 0.99f ||
-                hasAnimatedSpeedRamp ||
-                md.timeRemapEnabled ||
-                twixtor != null
+        val topazFpsBoost = md.topazAi.enabled && md.topazAi.fpsBoost60
+        val shouldInterpolate = topazFpsBoost || (
+            sample.smooth && (
+                sample.effectiveSpeed < 0.99f ||
+                    hasAnimatedSpeedRamp ||
+                    md.timeRemapEnabled ||
+                    twixtor != null
+                )
             )
 
-        // Smooth OFF -> frame-accurate nearest frame (sequential 3-frame ring buffer), ZERO interpolation
+        // Smooth OFF & FPS Boost OFF -> frame-accurate nearest frame (sequential 3-frame ring buffer), ZERO interpolation
         if (!shouldInterpolate) {
             val workingDim = if (isExport) targetMaxDim.coerceIn(720, 3840) else targetMaxDim.coerceIn(240, 1280)
             if (isExport) {
@@ -453,8 +486,20 @@ object TwixtorVideoEngine {
             return copyAsOpaqueArgb8888(cached)
         }
 
+        val effectiveTargetUs = if (topazFpsBoost && md.topazAi.duplicateFrameSmoothing) {
+            computeDuplicateSmoothedTimestampUs(
+                sourceTimeUs = clampedSourceUs,
+                mediaDurationUs = realDurUs.toDouble(),
+                sourceFps = srcFps,
+                duplicateFrameSmoothing = true
+            )
+        } else {
+            clampedSourceUs
+        }
+
         val frameInterp = twixtor?.evalInt("frameInterp", timeMs, 2) ?: 2 // 0=Nearest, 2=Optical-Flow Synthesis
-        val motionSensitivity = (twixtor?.eval("motionSensitivity", timeMs, 80f) ?: 80f).coerceIn(10f, 100f) / 100f
+        val motionSensitivity = (twixtor?.eval("motionSensitivity", timeMs, if (topazFpsBoost) 88f else 80f)
+            ?: if (topazFpsBoost) 88f else 80f).coerceIn(10f, 100f) / 100f
         val imagePrep = twixtor?.evalInt("imagePrep", timeMs, 0) ?: 0
 
         // Fast 480p proxy for live timeline preview, full 720p/1080p/4K resolution for final MP4 export
@@ -462,15 +507,15 @@ object TwixtorVideoEngine {
 
         return mediaCache.synthesizeAdjacentVideoFramePooled(
             uriString = uri,
-            targetTimeUs = clampedSourceUs,
+            targetTimeUs = effectiveTargetUs,
             maxDim = workingDim,
             isExport = isExport,
             frameInterp = frameInterp,
             motionSensitivity = motionSensitivity,
-            contrastEdgePrep = imagePrep == 1,
+            contrastEdgePrep = imagePrep == 1 || topazFpsBoost,
             motionBlurEnabled = sample.motionBlurEnabled,
-            motionBlurAmount = sample.motionBlurAmount,
-            speedRatio = sample.effectiveSpeed
+            motionBlurAmount = if (topazFpsBoost && !sample.motionBlurEnabled) 0.18f else sample.motionBlurAmount,
+            speedRatio = if (topazFpsBoost) min(sample.effectiveSpeed, 0.5f) else sample.effectiveSpeed
         ) ?: mediaCache.obtainLastValidVideoFramePooled(uri, isExport = isExport)
     }
 

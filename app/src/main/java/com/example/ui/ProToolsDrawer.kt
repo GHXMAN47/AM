@@ -57,6 +57,10 @@ fun ProToolsDrawerPanel(
     onOpenSplitText: () -> Unit,
     onOpenReverseKf: () -> Unit,
     onOpenTwixtor: () -> Unit,
+    onOpenAiAutoCutout: () -> Unit,
+    onOpenTopazEnhancer: () -> Unit,
+    onOpenAiBeatSync: () -> Unit = {},
+    onOpenAiFaceTrack: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val pagerState = rememberPagerState(initialPage = 0, pageCount = { 2 })
@@ -64,6 +68,10 @@ fun ProToolsDrawerPanel(
     val hasSelection = selectedLayer != null || selectedCount > 0
     val isTextSelected = selectedLayer?.type == LayerType.TEXT
     val isVideoSelected = selectedLayer?.type == LayerType.VIDEO
+    val isMediaSelected = selectedLayer?.type == LayerType.VIDEO || selectedLayer?.type == LayerType.IMAGE
+    val isAudioCapableSelected = com.example.engine.OfflineAiBeatSyncEngine.isAudioCapableLayer(selectedLayer)
+    val cutoutConfig = if (isMediaSelected) selectedLayer?.mediaData?.aiCutout else null
+    val topazConfig = if (isMediaSelected) selectedLayer?.mediaData?.topazAi else null
 
     Surface(
         color = StudioPanelElevated,
@@ -433,6 +441,218 @@ fun ProToolsDrawerPanel(
                             }
                     )
                 }
+            }
+
+            HorizontalDivider(thickness = 0.75.dp, color = StudioOutlineSubtle)
+
+            // DEDICATED AI TOOLS (OFFLINE) SECTION BELOW PRO TOOLS (TWIXTOR)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("ai_tools_offline_section"),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            Icons.Outlined.AutoAwesome,
+                            contentDescription = null,
+                            tint = EmeraldAccent,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Text(
+                            text = "AI TOOLS (OFFLINE)",
+                            style = StudioTimecodeStyle.copy(fontSize = 10.5.sp, fontWeight = FontWeight.Bold),
+                            color = StudioTextPrimary
+                        )
+                    }
+                    Surface(
+                        color = EmeraldAccent.copy(alpha = 0.14f),
+                        shape = RoundedCornerShape(6.dp)
+                    ) {
+                        Text(
+                            text = "ON-DEVICE ML",
+                            style = StudioTimecodeStyle.copy(fontSize = 8.5.sp, fontWeight = FontWeight.Bold),
+                            color = EmeraldAccent,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(68.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        AiOfflineToolCard(
+                            title = "AI Auto Cutout",
+                            subtitle = "Text Behind Subject",
+                            icon = Icons.Outlined.ContentCut,
+                            accent = EmeraldAccent,
+                            isActive = cutoutConfig?.enabled == true,
+                            enabledHint = isMediaSelected,
+                            badge = when {
+                                cutoutConfig?.enabled == true && cutoutConfig.invertMask -> "INVERT"
+                                cutoutConfig?.enabled == true -> "ON"
+                                else -> "ML KIT"
+                            },
+                            testTag = "ai_tool_auto_cutout",
+                            onClick = onOpenAiAutoCutout,
+                            modifier = Modifier.weight(1f).fillMaxHeight()
+                        )
+                        AiOfflineToolCard(
+                            title = "Topaz AI Enhancer",
+                            subtitle = "4K · 60fps · Stabilize",
+                            icon = Icons.Outlined.AutoFixHigh,
+                            accent = Color(0xFF38BDF8),
+                            isActive = topazConfig?.enabled == true,
+                            enabledHint = isMediaSelected,
+                            badge = when {
+                                topazConfig?.enabled == true && topazConfig.fpsBoost60 -> "60FPS"
+                                topazConfig?.enabled == true -> topazConfig.preset.label.uppercase()
+                                else -> "PRO"
+                            },
+                            testTag = "ai_tool_topaz_enhancer",
+                            onClick = onOpenTopazEnhancer,
+                            modifier = Modifier.weight(1f).fillMaxHeight()
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(68.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        AiOfflineToolCard(
+                            title = "AI Auto Beat-Sync",
+                            subtitle = if (isAudioCapableSelected) "Bass & Beat Markers" else "Select Audio / Video",
+                            icon = Icons.Outlined.GraphicEq,
+                            accent = EmeraldAccent,
+                            isActive = bookmarkCount > 0 && isAudioCapableSelected,
+                            enabledHint = isAudioCapableSelected,
+                            badge = if (bookmarkCount > 0) "$bookmarkCount BEATS" else "AUDIO",
+                            testTag = "ai_tool_beat_sync",
+                            onClick = onOpenAiBeatSync,
+                            modifier = Modifier.weight(1f).fillMaxHeight()
+                        )
+                        AiOfflineToolCard(
+                            title = "AI Face Track",
+                            subtitle = "9:16 Reframe · Pin",
+                            icon = Icons.Outlined.FaceRetouchingNatural,
+                            accent = Color(0xFFA78BFA),
+                            isActive = false,
+                            enabledHint = isVideoSelected || isTextSelected || selectedLayer?.type == LayerType.SHAPE || selectedLayer?.type == LayerType.IMAGE,
+                            badge = "ML KIT",
+                            testTag = "ai_tool_face_track",
+                            onClick = onOpenAiFaceTrack,
+                            modifier = Modifier.weight(1f).fillMaxHeight()
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AiOfflineToolCard(
+    title: String,
+    subtitle: String,
+    icon: ImageVector,
+    accent: Color,
+    isActive: Boolean,
+    enabledHint: Boolean,
+    badge: String,
+    testTag: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val bg = if (isActive) EmeraldAccentContainer else Color(0xFF131620)
+    val border = when {
+        isActive -> EmeraldAccent
+        enabledHint -> accent.copy(alpha = 0.42f)
+        else -> StudioOutlineSubtle
+    }
+    val iconTint = if (isActive) EmeraldAccent else if (enabledHint) accent else accent.copy(alpha = 0.5f)
+
+    Surface(
+        color = bg,
+        shape = RoundedCornerShape(13.dp),
+        border = BorderStroke(if (isActive) 1.3.dp else 0.8.dp, border),
+        modifier = modifier
+            .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+            .clip(RoundedCornerShape(13.dp))
+            .clickable(onClick = onClick)
+            .testTag(testTag)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(9.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(34.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(iconTint.copy(alpha = 0.16f)),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = title,
+                    tint = iconTint,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.labelMedium.copy(fontSize = 11.sp),
+                        fontWeight = FontWeight.Bold,
+                        color = if (isActive) EmeraldAccent else StudioTextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Surface(
+                        color = if (isActive) EmeraldAccent else accent.copy(alpha = 0.18f),
+                        shape = RoundedCornerShape(5.dp)
+                    ) {
+                        Text(
+                            text = badge,
+                            style = StudioTimecodeStyle.copy(fontSize = 7.5.sp, fontWeight = FontWeight.Bold),
+                            color = if (isActive) StudioBackground else accent,
+                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+                        )
+                    }
+                }
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp),
+                    color = StudioTextSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
         }
     }

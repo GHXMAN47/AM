@@ -121,6 +121,48 @@ object ProjectNaming {
     }
 }
 
+/**
+ * Dynamic auto-adjusting timeline & export duration calculator.
+ * Automatically derives project length from the furthest end time across all layers/clips,
+ * falling back to a clean default workspace view when the timeline is completely empty.
+ */
+object ProjectDuration {
+    const val DEFAULT_EMPTY_PROJECT_DURATION_MS = 10_000L
+    const val MIN_PROJECT_DURATION_MS = 500L
+
+    fun computeDynamicDurationMs(
+        layers: List<LayerNode>,
+        emptyFallbackMs: Long = DEFAULT_EMPTY_PROJECT_DURATION_MS
+    ): Long {
+        if (layers.isEmpty()) return emptyFallbackMs.coerceAtLeast(MIN_PROJECT_DURATION_MS)
+        var maxEnd = 0L
+        fun scan(list: List<LayerNode>) {
+            for (layer in list) {
+                if (layer.endTimeMs > maxEnd) maxEnd = layer.endTimeMs
+                if (layer.children.isNotEmpty()) scan(layer.children)
+            }
+        }
+        scan(layers)
+        return if (maxEnd <= 0L) {
+            emptyFallbackMs.coerceAtLeast(MIN_PROJECT_DURATION_MS)
+        } else {
+            maxEnd.coerceAtLeast(MIN_PROJECT_DURATION_MS)
+        }
+    }
+
+    fun formatDurationLabel(durationMs: Long): String {
+        val safeMs = durationMs.coerceAtLeast(0L)
+        return if (safeMs >= 60_000L) {
+            val totalSecs = safeMs / 1000L
+            val mins = totalSecs / 60L
+            val secs = totalSecs % 60L
+            "%d:%02d".format(mins, secs)
+        } else {
+            "%.1fs".format(safeMs / 1000f)
+        }
+    }
+}
+
 enum class LayerBlendMode(val label: String) {
     NORMAL("Normal"),
     DARKEN("Darken"),
@@ -264,13 +306,17 @@ data class MediaLayerData(
     val cropLeft: Float = 0f,   // 0f..0.45f
     val cropTop: Float = 0f,    // 0f..0.45f
     val cropRight: Float = 0f,  // 0f..0.45f
-    val cropBottom: Float = 0f  // 0f..0.45f
+    val cropBottom: Float = 0f, // 0f..0.45f
+    // Offline AI Tools Suite (Phase 1: AI Auto Cutout & Topaz AI Enhancer)
+    val aiCutout: AiCutoutConfig = AiCutoutConfig(),
+    val topazAi: TopazAiConfig = TopazAiConfig()
 )
 
 data class Bookmark(
     val id: String = UUID.randomUUID().toString(),
     val timeMs: Long,
-    val label: String = "Beat"
+    val label: String = "Beat",
+    val isAiBeat: Boolean = false
 )
 
 data class LayerNode(
@@ -309,7 +355,7 @@ data class Project(
     val fps: Int = 30,
     val background: BackgroundStyle = BackgroundStyle.BLACK,
     val customBackgroundColor: Long? = null,
-    val durationMs: Long = 6000L,
+    val durationMs: Long = ProjectDuration.DEFAULT_EMPTY_PROJECT_DURATION_MS,
     val bookmarks: List<Bookmark> = emptyList(),
     val layers: List<LayerNode> = emptyList(),
     val createdAt: Long = System.currentTimeMillis(),
@@ -319,6 +365,10 @@ data class Project(
     val width: Int get() = aspectRatio.resolveDimensions(resolution).first
     val height: Int get() = aspectRatio.resolveDimensions(resolution).second
     val frameDurationMs: Long get() = (1000L / fps.coerceAtLeast(1)).coerceAtLeast(16L)
+    val effectiveDurationMs: Long
+        get() = ProjectDuration.computeDynamicDurationMs(layers)
+
+    fun withSyncedDuration(): Project = copy(durationMs = effectiveDurationMs)
 }
 
 data class SavedElementItem(

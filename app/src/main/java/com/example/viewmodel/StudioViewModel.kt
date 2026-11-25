@@ -24,6 +24,7 @@ import java.util.UUID
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
 enum class StudioDestination {
@@ -121,7 +122,13 @@ data class StudioUiState(
     val hasClipboardLayer: Boolean = false,
     val hasClipboardEffects: Boolean = false,
     val availableFonts: List<FontOption> = emptyList(),
+    val showQuickFontStrip: Boolean = false,
+    val showAllFontsBrowser: Boolean = false,
+    val showDafontBrowser: Boolean = false,
     val previewBitmap: Bitmap? = null,
+    val previewOriginalBitmap: Bitmap? = null,
+    val topazSplitCompareEnabled: Boolean = false,
+    val topazSplitPosition: Float = 0.5f,
     val previewQuality: PreviewQuality = PreviewQuality.AUTO,
     val cameraPreviewEnabled: Boolean = true,
     val isInteracting: Boolean = false,
@@ -257,6 +264,29 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     if (!bmp.isRecycled) bmp.recycle()
                     return@collect
                 }
+                val origBmp = if (_uiState.value.topazSplitCompareEnabled) {
+                    runCatching {
+                        renderEngine.renderFrame(
+                            project = proj,
+                            timeMs = t,
+                            outWidth = pw,
+                            outHeight = ph,
+                            drawTransparentChecker = true,
+                            useCamera = useCamera,
+                            interactiveFastPath = isFastDraft || playing,
+                            shouldCancel = { !ctx.isActive || (!playing && reqSeq != renderRequestSeq) },
+                            timeUs = tUs,
+                            bypassTopazEnhancer = true
+                        )
+                    }.getOrNull()
+                } else {
+                    null
+                }
+                if (!ctx.isActive || (!playing && reqSeq != renderRequestSeq)) {
+                    if (!bmp.isRecycled) bmp.recycle()
+                    if (origBmp != null && !origBmp.isRecycled) origBmp.recycle()
+                    return@collect
+                }
                 val scopeData = if (_uiState.value.showVectorscope) {
                     runCatching { ProToolsEngine.computeVectorscope(bmp) }.getOrNull()
                 } else {
@@ -265,6 +295,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 _uiState.update { cur ->
                     cur.copy(
                         previewBitmap = bmp,
+                        previewOriginalBitmap = if (cur.topazSplitCompareEnabled) origBmp else null,
                         vectorscopeData = if (cur.showVectorscope) scopeData ?: cur.vectorscopeData else null
                     )
                 }
@@ -318,7 +349,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 showExportDialog = false,
                 exportState = ExportUiState.Idle,
                 vectorEditMode = false,
-                easingTarget = null
+                easingTarget = null,
+                topazSplitCompareEnabled = false,
+                previewOriginalBitmap = null
             )
         }
     }
@@ -381,7 +414,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             fps = fps,
             background = background,
             customBackgroundColor = if (background == BackgroundStyle.TRANSPARENT) null else customBackgroundColor,
-            durationMs = 6000L,
+            durationMs = ProjectDuration.DEFAULT_EMPTY_PROJECT_DURATION_MS,
             layers = emptyList()
         )
         viewModelScope.launch { repository.saveProject(project) }
@@ -391,10 +424,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     fun openProject(project: Project, importBanner: String? = null) {
         undoStack.clear()
         redoStack.clear()
+        val synced = project.withSyncedDuration()
         _uiState.update {
             it.copy(
                 destination = StudioDestination.EDITOR,
-                activeProject = project,
+                activeProject = synced,
                 editingGroupId = null,
                 playheadMs = 0L,
                 isPlaying = false,
@@ -518,10 +552,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
         val shifted = templateProj.layers.map { layer ->
             val dur = (layer.endTimeMs - layer.startTimeMs).coerceAtLeast(800L)
+            val newStart = (start + layer.startTimeMs).coerceAtLeast(0L)
             layer.copy(
                 id = UUID.randomUUID().toString(),
-                startTimeMs = (start + layer.startTimeMs).coerceAtMost(proj.durationMs - 400L).coerceAtLeast(0L),
-                endTimeMs = (start + layer.startTimeMs + dur).coerceAtMost(proj.durationMs).coerceAtLeast(start + 500L)
+                startTimeMs = newStart,
+                endTimeMs = newStart + dur
             )
         }
         if (shifted.isEmpty()) return
@@ -634,10 +669,20 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             while (undoStack.size > 40) undoStack.removeFirst()
             redoStack.clear()
         }
-        val next = transform(current).copy(updatedAt = System.currentTimeMillis())
+        val rawNext = transform(current)
+        val syncedDurationMs = ProjectDuration.computeDynamicDurationMs(rawNext.layers)
+        val next = rawNext.copy(
+            durationMs = syncedDurationMs,
+            updatedAt = System.currentTimeMillis()
+        )
+        val clampedPlayhead = _uiState.value.playheadMs.coerceIn(0L, next.durationMs)
+        if (clampedPlayhead != _uiState.value.playheadMs) {
+            precisePlayheadUs = clampedPlayhead * 1000L
+        }
         _uiState.update {
             it.copy(
                 activeProject = next,
+                playheadMs = clampedPlayhead,
                 canUndo = undoStack.isNotEmpty(),
                 canRedo = redoStack.isNotEmpty()
             )
@@ -670,10 +715,15 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         val current = _uiState.value.activeProject ?: return
         if (undoStack.isEmpty()) return
         redoStack.addLast(current)
-        val prev = undoStack.removeLast()
+        val prev = undoStack.removeLast().withSyncedDuration()
+        val clampedPlayhead = _uiState.value.playheadMs.coerceIn(0L, prev.durationMs)
+        if (clampedPlayhead != _uiState.value.playheadMs) {
+            precisePlayheadUs = clampedPlayhead * 1000L
+        }
         _uiState.update {
             it.copy(
                 activeProject = prev,
+                playheadMs = clampedPlayhead,
                 canUndo = undoStack.isNotEmpty(),
                 canRedo = redoStack.isNotEmpty()
             )
@@ -686,10 +736,15 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         val current = _uiState.value.activeProject ?: return
         if (redoStack.isEmpty()) return
         undoStack.addLast(current)
-        val next = redoStack.removeLast()
+        val next = redoStack.removeLast().withSyncedDuration()
+        val clampedPlayhead = _uiState.value.playheadMs.coerceIn(0L, next.durationMs)
+        if (clampedPlayhead != _uiState.value.playheadMs) {
+            precisePlayheadUs = clampedPlayhead * 1000L
+        }
         _uiState.update {
             it.copy(
                 activeProject = next,
+                playheadMs = clampedPlayhead,
                 canUndo = undoStack.isNotEmpty(),
                 canRedo = redoStack.isNotEmpty()
             )
@@ -704,7 +759,6 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         resolution: ResolutionPreset,
         fps: Int,
         background: BackgroundStyle,
-        durationMs: Long,
         customBackgroundColor: Long? = _uiState.value.activeProject?.customBackgroundColor
     ) {
         mutateProject { p ->
@@ -714,8 +768,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 resolution = resolution,
                 fps = fps,
                 background = background,
-                customBackgroundColor = if (background == BackgroundStyle.TRANSPARENT) null else customBackgroundColor,
-                durationMs = durationMs.coerceIn(1000L, 120_000L)
+                customBackgroundColor = if (background == BackgroundStyle.TRANSPARENT) null else customBackgroundColor
             )
         }
         _uiState.update { it.copy(showProjectSettings = false) }
@@ -732,13 +785,14 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun setPlayhead(timeMs: Long, snapToBookmarks: Boolean = true) {
         val proj = _uiState.value.activeProject ?: return
-        var clamped = timeMs.coerceIn(0L, proj.durationMs)
-        if (snapToBookmarks && !_uiState.value.isPlaying) {
-            val snapThreshold = 75L
-            val nearest = proj.bookmarks.minByOrNull { abs(it.timeMs - clamped) }
-            if (nearest != null && abs(nearest.timeMs - clamped) <= snapThreshold) {
-                clamped = nearest.timeMs
-            }
+        val maxDur = proj.effectiveDurationMs
+        var clamped = timeMs.coerceIn(0L, maxDur)
+        if (snapToBookmarks && !_uiState.value.isPlaying && proj.bookmarks.isNotEmpty()) {
+            clamped = OfflineAiBeatSyncEngine.snapTimeToBeatMarker(
+                timeMs = clamped,
+                bookmarks = proj.bookmarks,
+                thresholdMs = 90L
+            ).coerceIn(0L, maxDur)
         }
         precisePlayheadUs = clamped * 1000L
         _uiState.update { it.copy(playheadMs = clamped) }
@@ -752,14 +806,15 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
      */
     fun advancePlaybackByUs(deltaUs: Long) {
         val proj = _uiState.value.activeProject ?: return
-        val maxUs = (proj.durationMs * 1000L).coerceAtLeast(1_000L)
+        val maxDur = proj.effectiveDurationMs
+        val maxUs = (maxDur * 1000L).coerceAtLeast(1_000L)
         val curUs = precisePlayheadUs.let {
             if (abs((it / 1000L) - _uiState.value.playheadMs) > 2L) _uiState.value.playheadMs * 1000L else it
         }
         val nextUs = curUs + deltaUs.coerceIn(0L, 100_000L)
         val wrappedUs = if (nextUs >= maxUs) 0L else nextUs
         precisePlayheadUs = wrappedUs
-        val nextMs = (wrappedUs / 1000L).coerceIn(0L, proj.durationMs)
+        val nextMs = (wrappedUs / 1000L).coerceIn(0L, maxDur)
         _uiState.update { it.copy(playheadMs = nextMs) }
         audioSync.sync(proj.layers, nextMs, _uiState.value.isPlaying)
         requestPreviewRender()
@@ -781,7 +836,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     fun stepFrame(deltaFrames: Int) {
         val proj = _uiState.value.activeProject ?: return
         _uiState.update { it.copy(isPlaying = false) }
-        val nextMs = (_uiState.value.playheadMs + deltaFrames * proj.frameDurationMs).coerceIn(0L, proj.durationMs)
+        val nextMs = (_uiState.value.playheadMs + deltaFrames * proj.frameDurationMs).coerceIn(0L, proj.effectiveDurationMs)
         setPlayhead(nextMs, snapToBookmarks = false)
     }
 
@@ -859,7 +914,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 multiSelectMode = stillMulti,
                 selectedLayerIds = nextSet,
                 showInspector = if (openInspector && !stillMulti && nextSet.size == 1) true else st.showInspector && nextSet.size == 1,
-                vectorEditMode = if (nextSet.size != 1) false else st.vectorEditMode
+                vectorEditMode = if (nextSet.size != 1) false else st.vectorEditMode,
+                showQuickFontStrip = false
             )
         }
     }
@@ -870,7 +926,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 selectedLayerIds = emptySet(),
                 showInspector = false,
                 vectorEditMode = false,
-                multiSelectMode = false
+                multiSelectMode = false,
+                showQuickFontStrip = false
             )
         }
     }
@@ -883,7 +940,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 selectedLayerIds = emptySet(),
                 multiSelectMode = false,
                 showInspector = false,
-                vectorEditMode = false
+                vectorEditMode = false,
+                showQuickFontStrip = false
             )
         }
         showSnackbar("Editing Group: ${group.name}")
@@ -897,13 +955,19 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 selectedLayerIds = setOf(prevGroupId),
                 multiSelectMode = false,
                 showInspector = false,
-                vectorEditMode = false
+                vectorEditMode = false,
+                showQuickFontStrip = false
             )
         }
     }
 
     fun setShowInspector(show: Boolean) {
-        _uiState.update { it.copy(showInspector = show) }
+        _uiState.update {
+            it.copy(
+                showInspector = show,
+                showQuickFontStrip = if (!show) false else it.showQuickFontStrip
+            )
+        }
     }
 
     fun setInspectorTab(tab: InspectorTab) {
@@ -924,14 +988,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun addShapeLayer(preset: ShapePreset) {
-        val proj = _uiState.value.activeProject ?: return
-        val start = _uiState.value.playheadMs
-        val end = (start + 4000L).coerceAtMost(proj.durationMs)
+        val start = _uiState.value.playheadMs.coerceAtLeast(0L)
         val layer = LayerNode(
             name = preset.label,
             type = LayerType.SHAPE,
             startTimeMs = start,
-            endTimeMs = end.coerceAtLeast(start + 500L),
+            endTimeMs = start + 4000L,
             shapePreset = preset,
             fillStyle = FillStyle(primaryColor = AnimatedColorProperty(0xFF8B5CF6))
         )
@@ -940,12 +1002,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun addTextLayer(initialText: String = "KINETIC TEXT") {
         val proj = _uiState.value.activeProject ?: return
-        val start = _uiState.value.playheadMs
+        val start = _uiState.value.playheadMs.coerceAtLeast(0L)
         val layer = LayerNode(
             name = "Text ${proj.layers.count { it.type == LayerType.TEXT } + 1}",
             type = LayerType.TEXT,
             startTimeMs = start,
-            endTimeMs = (start + 4000L).coerceAtMost(proj.durationMs).coerceAtLeast(start + 500L),
+            endTimeMs = start + 4000L,
             baseWidth = 760f,
             baseHeight = 200f,
             fillStyle = FillStyle(primaryColor = AnimatedColorProperty(0xFFF3F4F8)),
@@ -956,12 +1018,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun addVectorPathLayer(points: List<VectorPoint> = VectorPathData.defaultStarWavePath(), closed: Boolean = false) {
         val proj = _uiState.value.activeProject ?: return
-        val start = _uiState.value.playheadMs
+        val start = _uiState.value.playheadMs.coerceAtLeast(0L)
         val layer = LayerNode(
             name = "Vector ${proj.layers.count { it.type == LayerType.VECTOR_PATH } + 1}",
             type = LayerType.VECTOR_PATH,
             startTimeMs = start,
-            endTimeMs = (start + 4000L).coerceAtMost(proj.durationMs).coerceAtLeast(start + 500L),
+            endTimeMs = start + 4000L,
             baseWidth = 620f,
             baseHeight = 460f,
             fillStyle = FillStyle(primaryColor = AnimatedColorProperty(0xFF00E676)),
@@ -978,13 +1040,14 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun addNullOrAdjustmentLayer(asCopyBgAdjustment: Boolean = false) {
         val proj = _uiState.value.activeProject ?: return
-        val start = _uiState.value.playheadMs
+        val start = _uiState.value.playheadMs.coerceAtLeast(0L)
+        val spanEnd = max(proj.effectiveDurationMs, start + 4000L)
         val layer = if (asCopyBgAdjustment) {
             LayerNode(
                 name = "Adjustment (Copy BG)",
                 type = LayerType.SHAPE,
                 startTimeMs = start,
-                endTimeMs = proj.durationMs,
+                endTimeMs = spanEnd,
                 baseWidth = proj.width.toFloat(),
                 baseHeight = proj.height.toFloat(),
                 fillStyle = FillStyle(primaryColor = AnimatedColorProperty(0x00000000)),
@@ -998,7 +1061,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 name = "Null Rig ${proj.layers.count { it.type == LayerType.NULL_ADJUSTMENT } + 1}",
                 type = LayerType.NULL_ADJUSTMENT,
                 startTimeMs = start,
-                endTimeMs = proj.durationMs
+                endTimeMs = spanEnd
             )
         }
         insertLayer(layer)
@@ -1010,7 +1073,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             name = "Camera ${proj.layers.count { it.type == LayerType.CAMERA } + 1}",
             type = LayerType.CAMERA,
             startTimeMs = 0L,
-            endTimeMs = proj.durationMs,
+            endTimeMs = proj.effectiveDurationMs,
             cameraData = CameraLayerData(active = true)
         )
         insertLayer(layer)
@@ -1022,7 +1085,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             ctx.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         val projSnapshot = _uiState.value.activeProject ?: return
-        val start = _uiState.value.playheadMs
+        val start = _uiState.value.playheadMs.coerceAtLeast(0L)
         _uiState.update { it.copy(showAddLayerSheet = false) }
 
         viewModelScope.launch {
@@ -1032,8 +1095,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 displayName to probed
             }
             val proj = _uiState.value.activeProject ?: projSnapshot
-            val mediaDur = if (isVideo) (info?.durationMs ?: 5000L).coerceIn(300L, 120_000L) else 4500L
-            val end = (start + mediaDur).coerceAtMost(120_000L).coerceAtLeast(start + 300L)
+            val mediaDur = if (isVideo) (info?.durationMs ?: 5000L).coerceAtLeast(300L) else 4500L
+            val end = start + mediaDur
 
             // Compute exact aspect-ratio-preserving Fit-Inside box from native rotation-adjusted dimensions
             val natW = (info?.width ?: proj.width).coerceAtLeast(1).toFloat()
@@ -1064,10 +1127,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         if (l.id == groupId && l.type == LayerType.GROUP) l.copy(children = l.children + layer) else l
                     }
                 }
-                p.copy(
-                    durationMs = max(p.durationMs, end),
-                    layers = updatedLayers
-                )
+                p.copy(layers = updatedLayers)
             }
             _uiState.update {
                 it.copy(selectedLayerIds = setOf(layer.id))
@@ -1082,18 +1142,17 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         runCatching {
             ctx.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
-        val projSnapshot = _uiState.value.activeProject ?: return
-        val start = _uiState.value.playheadMs
+        val start = _uiState.value.playheadMs.coerceAtLeast(0L)
         _uiState.update { it.copy(showAddLayerSheet = false) }
 
         viewModelScope.launch {
             val (name, dur, peaks) = withContext(Dispatchers.IO) {
                 val n = mediaCache.resolveDisplayName(uri, "Audio Track")
-                val d = mediaCache.probeMediaDurationMs(uri, projSnapshot.durationMs)
+                val d = mediaCache.probeMediaDurationMs(uri, 5000L).coerceAtLeast(300L)
                 val wf = mediaCache.generateWaveformPeaks(uri)
                 Triple(n, d, wf)
             }
-            val end = (start + dur).coerceAtMost(120_000L).coerceAtLeast(start + 300L)
+            val end = start + dur
             val layer = LayerNode(
                 name = name.substringBeforeLast('.').take(24),
                 type = LayerType.AUDIO,
@@ -1107,10 +1166,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 )
             )
             mutateProject { p ->
-                p.copy(
-                    durationMs = max(p.durationMs, end),
-                    layers = p.layers + layer
-                )
+                p.copy(layers = p.layers + layer)
             }
             _uiState.update { it.copy(selectedLayerIds = setOf(layer.id)) }
             showSnackbar("Added audio track \"${layer.name}\"")
@@ -1118,12 +1174,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun insertSavedElement(item: SavedElementItem) {
-        val proj = _uiState.value.activeProject ?: return
-        val start = _uiState.value.playheadMs
+        val start = _uiState.value.playheadMs.coerceAtLeast(0L)
         val dur = (item.layer.endTimeMs - item.layer.startTimeMs).coerceAtLeast(1000L)
         val cloned = cloneLayerWithNewIds(item.layer).copy(
             startTimeMs = start,
-            endTimeMs = (start + dur).coerceAtMost(max(proj.durationMs, start + 1000L))
+            endTimeMs = start + dur
         )
         insertLayer(cloned)
         showSnackbar("Inserted Element \"${item.name}\"")
@@ -1160,8 +1215,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     fun trimLayer(layerId: String, newStartMs: Long, newEndMs: Long) {
         val target = _uiState.value.currentTimelineLayers.firstOrNull { it.id == layerId } ?: return
         if (target.locked) return
-        val maxTimelineMs = 120_000L
-        val e = newEndMs.coerceIn(120L, maxTimelineMs)
+        val e = newEndMs.coerceAtLeast(120L)
         val s = newStartMs.coerceIn(0L, (e - 120L).coerceAtLeast(0L))
         val finalEnd = e.coerceAtLeast(s + 120L)
         if (s == target.startTimeMs && finalEnd == target.endTimeMs) return
@@ -1176,10 +1230,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     } else l
                 }
             }
-            p.copy(
-                durationMs = max(p.durationMs, finalEnd),
-                layers = updatedLayers
-            )
+            p.copy(layers = updatedLayers)
         }
     }
 
@@ -1187,8 +1238,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         val target = _uiState.value.currentTimelineLayers.firstOrNull { it.id == layerId } ?: return
         if (target.locked || deltaMs == 0L) return
         val clipDur = (target.endTimeMs - target.startTimeMs).coerceAtLeast(120L)
-        val maxStart = (120_000L - clipDur).coerceAtLeast(0L)
-        val newStart = (target.startTimeMs + deltaMs).coerceIn(0L, maxStart)
+        val newStart = (target.startTimeMs + deltaMs).coerceAtLeast(0L)
         val newEnd = newStart + clipDur
         if (newStart == target.startTimeMs && newEnd == target.endTimeMs) return
         val groupId = _uiState.value.editingGroupId
@@ -1202,23 +1252,31 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     } else l
                 }
             }
-            p.copy(
-                durationMs = max(p.durationMs, newEnd),
-                layers = updatedLayers
-            )
+            p.copy(layers = updatedLayers)
         }
     }
 
     fun splitSelectedAtPlayhead() {
+        val proj = _uiState.value.activeProject ?: return
         val layer = _uiState.value.primarySelectedLayer ?: return
         if (layer.locked) {
             showSnackbar("Unlock layer to split")
             return
         }
-        val t = _uiState.value.playheadMs
+        val rawT = _uiState.value.playheadMs
+        val snappedT = OfflineAiBeatSyncEngine.snapTimeToBeatMarker(
+            timeMs = rawT,
+            bookmarks = proj.bookmarks,
+            thresholdMs = 110L
+        )
+        val useSnapped = snappedT != rawT &&
+            snappedT > layer.startTimeMs + 80L &&
+            snappedT < layer.endTimeMs - 80L
+        val splitT = if (useSnapped) snappedT else rawT
+
         val parts = com.example.ui.TimelineContextOps.splitAtPlayhead(
             layer = layer,
-            playheadMs = t,
+            playheadMs = splitT,
             cloneWithNewIds = ::cloneLayerWithNewIds
         )
         if (parts == null) {
@@ -1235,8 +1293,14 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 mutable
             }
         }
-        _uiState.update { it.copy(selectedLayerIds = setOf(secondPart.id)) }
-        showSnackbar("Split layer at playhead")
+        if (useSnapped) {
+            precisePlayheadUs = splitT * 1000L
+            _uiState.update { it.copy(playheadMs = splitT, selectedLayerIds = setOf(secondPart.id)) }
+            showSnackbar("Split snapped to Beat Marker")
+        } else {
+            _uiState.update { it.copy(selectedLayerIds = setOf(secondPart.id)) }
+            showSnackbar("Split layer at playhead")
+        }
     }
 
     fun duplicateSelectedLayers() {
@@ -1803,7 +1867,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         val proj = _uiState.value.activeProject ?: return
         val newDur = if (adjustDuration) {
             val availSrc = (md.mediaDurationMs - md.mediaTrimOffsetMs).coerceAtLeast(300L)
-            (availSrc / clamped).roundToLong().coerceIn(250L, 120_000L)
+            (availSrc / clamped).roundToLong().coerceAtLeast(250L)
         } else {
             (layer.endTimeMs - layer.startTimeMs).coerceAtLeast(250L)
         }
@@ -1817,7 +1881,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     )
                 } else l
             }
-            p.copy(durationMs = max(p.durationMs, newEnd), layers = updatedLayers)
+            p.copy(layers = updatedLayers)
         }
     }
 
@@ -2032,7 +2096,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 val probed = mediaCache.probeMediaInfo(uri, isVideo)
                 n to probed
             }
-            val dur = if (isVideo) (info?.durationMs ?: 5000L).coerceIn(300L, 120_000L) else 4500L
+            val dur = if (isVideo) (info?.durationMs ?: 5000L).coerceAtLeast(300L) else 4500L
             val natW = (info?.width ?: proj.width).coerceAtLeast(1).toFloat()
             val natH = (info?.height ?: proj.height).coerceAtLeast(1).toFloat()
             val fitScale = min(proj.width.toFloat() / natW, proj.height.toFloat() / natH)
@@ -2087,22 +2151,142 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         showSnackbar("Applied $presetName velocity ramp")
     }
 
-    // ==================== CUSTOM FONTS & PROJECT PACKAGES (XML / JSON) ====================
+    // ==================== 3-LEVEL FONT SYSTEM & PROJECT PACKAGES (XML / JSON) ====================
+
+    fun setShowQuickFontStrip(show: Boolean) {
+        _uiState.update { it.copy(showQuickFontStrip = show) }
+    }
+
+    fun setShowAllFontsBrowser(show: Boolean) {
+        _uiState.update {
+            it.copy(
+                showAllFontsBrowser = show,
+                showQuickFontStrip = if (show) false else it.showQuickFontStrip,
+                showDafontBrowser = if (!show) false else it.showDafontBrowser
+            )
+        }
+    }
+
+    fun setShowDafontBrowser(show: Boolean) {
+        _uiState.update {
+            it.copy(
+                showDafontBrowser = show,
+                showQuickFontStrip = if (show) false else it.showQuickFontStrip
+            )
+        }
+    }
+
+    fun selectFontForSelectedTextLayer(fontOption: FontOption) {
+        fontManager.markRecentlyUsed(fontOption)
+        _uiState.update { it.copy(availableFonts = fontManager.listAllFonts()) }
+        updateSelectedLayer { layer ->
+            layer.textData?.let { td ->
+                layer.copy(
+                    textData = td.copy(
+                        fontName = fontOption.displayName,
+                        customFontPath = fontOption.customPath
+                    )
+                )
+            } ?: layer
+        }
+    }
+
+    fun toggleFontFavorite(fontOption: FontOption) {
+        fontManager.toggleFavorite(fontOption.id)
+        _uiState.update { it.copy(availableFonts = fontManager.listAllFonts()) }
+    }
 
     fun importCustomFont(uri: Uri) {
+        importCustomFonts(listOf(uri))
+    }
+
+    fun importCustomFonts(uris: List<Uri>) {
+        if (uris.isEmpty()) return
         viewModelScope.launch(Dispatchers.IO) {
-            val res = fontManager.importFont(uri)
+            val imported = fontManager.importFonts(uris)
+            val refreshed = fontManager.listAllFonts()
             withContext(Dispatchers.Main) {
-                res.onSuccess { opt ->
+                if (imported.isNotEmpty()) {
+                    val primary = imported.first()
+                    fontManager.markRecentlyUsed(primary)
                     _uiState.update { it.copy(availableFonts = fontManager.listAllFonts()) }
                     updateSelectedLayer { l ->
                         l.textData?.let { td ->
-                            l.copy(textData = td.copy(fontName = opt.displayName, customFontPath = opt.customPath))
+                            l.copy(textData = td.copy(fontName = primary.displayName, customFontPath = primary.customPath))
                         } ?: l
                     }
-                    showSnackbar("Imported font \"${opt.displayName}\"")
-                }.onFailure {
-                    showSnackbar("Could not load font file (.ttf/.otf)")
+                    val msg = if (imported.size == 1) {
+                        "Imported font \"${primary.displayName}\""
+                    } else {
+                        "Imported ${imported.size} fonts (applied \"${primary.displayName}\")"
+                    }
+                    showSnackbar(msg)
+                } else {
+                    _uiState.update { it.copy(availableFonts = refreshed) }
+                    showSnackbar("Could not load selected font file (.ttf/.otf)")
+                }
+            }
+        }
+    }
+
+    fun onDafontFontsImported(imported: List<FontOption>) {
+        if (imported.isEmpty()) return
+        val primary = imported.first()
+        fontManager.markRecentlyUsed(primary)
+        _uiState.update { it.copy(availableFonts = fontManager.listAllFonts()) }
+        if (_uiState.value.primarySelectedLayer?.type == LayerType.TEXT) {
+            updateSelectedLayer { l ->
+                l.textData?.let { td ->
+                    l.copy(textData = td.copy(fontName = primary.displayName, customFontPath = primary.customPath))
+                } ?: l
+            }
+        }
+        val msg = if (imported.size == 1) {
+            "Imported \"${primary.displayName}\" from Dafont!"
+        } else {
+            "Imported ${imported.size} fonts from Dafont!"
+        }
+        showSnackbar(msg)
+    }
+
+    fun deleteImportedFont(fontOption: FontOption) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val deleted = fontManager.deleteImportedFont(fontOption)
+            val refreshed = fontManager.listAllFonts()
+            withContext(Dispatchers.Main) {
+                _uiState.update { it.copy(availableFonts = refreshed) }
+                if (deleted) {
+                    val deletedPath = fontOption.customPath
+                    if (!deletedPath.isNullOrBlank()) {
+                        updateSelectedLayer(false) { l ->
+                            val td = l.textData
+                            if (td != null && td.customFontPath == deletedPath) {
+                                l.copy(textData = td.copy(fontName = "Space Grotesk", customFontPath = null))
+                            } else l
+                        }
+                    }
+                    showSnackbar("Deleted \"${fontOption.displayName}\"")
+                }
+            }
+        }
+    }
+
+    fun deleteAllImportedFonts() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val count = fontManager.deleteAllImportedFonts()
+            val refreshed = fontManager.listAllFonts()
+            withContext(Dispatchers.Main) {
+                _uiState.update { it.copy(availableFonts = refreshed) }
+                if (count > 0) {
+                    updateSelectedLayer(false) { l ->
+                        val td = l.textData
+                        if (td != null && !td.customFontPath.isNullOrBlank()) {
+                            l.copy(textData = td.copy(fontName = "Space Grotesk", customFontPath = null))
+                        } else l
+                    }
+                    showSnackbar("Deleted $count imported ${if (count == 1) "font" else "fonts"}")
+                } else {
+                    showSnackbar("No imported fonts to delete")
                 }
             }
         }
@@ -2219,7 +2403,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         audioSampleRate: Int = TimelineAudioMixer.DEFAULT_SAMPLE_RATE,
         audioBitrateKbps: Int = 192
     ) {
-        val project = _uiState.value.activeProject ?: return
+        val project = (_uiState.value.activeProject ?: return).withSyncedDuration()
         exportJob?.cancel()
         val isAudio = format.isAudio
         val hasTwixtorSmooth = !isAudio && format == ExportFormat.MP4_VIDEO && TwixtorVideoEngine.hasActiveTwixtorSmoothClip(project)
@@ -2227,10 +2411,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         val estFrames = when (format) {
             ExportFormat.STILL_FRAME -> 1
             ExportFormat.ANIMATED_GIF -> ((project.durationMs / 1000.0) * fps.coerceIn(8, 20)).toInt().coerceIn(1, 150)
-            ExportFormat.PNG_SEQUENCE -> ((project.durationMs / 1000.0) * fps).toInt().coerceIn(1, 300)
-            ExportFormat.MP4_VIDEO -> ((project.durationMs / 1000.0) * effectiveFps).toInt().coerceIn(1, 7200)
+            ExportFormat.PNG_SEQUENCE -> ((project.durationMs / 1000.0) * fps).toInt().coerceAtLeast(1)
+            ExportFormat.MP4_VIDEO -> ((project.durationMs / 1000.0) * effectiveFps).toInt().coerceAtLeast(1)
             ExportFormat.AUDIO_M4A,
-            ExportFormat.AUDIO_WAV -> ((project.durationMs / 100L).toInt()).coerceIn(10, 1200)
+            ExportFormat.AUDIO_WAV -> ((project.durationMs / 100L).toInt()).coerceAtLeast(10)
         }
         val (rawW, rawH) = project.aspectRatio.resolveDimensions(resolution)
         val fileName = ExportEngine.defaultExportFileName(project.name, format)
@@ -2781,6 +2965,423 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         requestPreviewRender()
     }
 
+    // ==================== OFFLINE AI TOOLS SUITE (PHASE 1) ====================
+
+    fun setTopazSplitCompare(enabled: Boolean) {
+        _uiState.update {
+            it.copy(
+                topazSplitCompareEnabled = enabled,
+                previewOriginalBitmap = if (enabled) it.previewOriginalBitmap else null
+            )
+        }
+        requestPreviewRender()
+    }
+
+    fun setTopazSplitPosition(position: Float) {
+        _uiState.update { it.copy(topazSplitPosition = position.coerceIn(0.05f, 0.95f)) }
+    }
+
+    fun applyAiAutoCutout(config: AiCutoutConfig) {
+        val layer = _uiState.value.primarySelectedLayer
+        if (layer == null || (layer.type != LayerType.VIDEO && layer.type != LayerType.IMAGE) || layer.mediaData == null) {
+            showSnackbar("Select a video or image layer to apply AI Auto Cutout")
+            return
+        }
+        val clean = config.copy(edgeFeather = config.edgeFeather.coerceIn(0f, 1f))
+        updateSelectedLayer(recordUndo = true) { l ->
+            val md = l.mediaData ?: return@updateSelectedLayer l
+            l.copy(mediaData = md.copy(aiCutout = clean))
+        }
+        _uiState.update { it.copy(activeProToolModal = null, showProToolsDrawer = false) }
+        val msg = if (clean.enabled) {
+            val mode = if (clean.invertMask) "Background Kept (Inverted)" else "Subject Isolated"
+            "AI Auto Cutout ON · $mode · Feather ${(clean.edgeFeather * 100f).toInt()}%"
+        } else {
+            "AI Auto Cutout disabled"
+        }
+        showSnackbar(msg)
+        requestPreviewRender()
+    }
+
+    /**
+     * One-tap "Text Behind Subject" setup:
+     * Places the original full clip on the bottom, inserts a bold centered Text layer in the middle,
+     * and keeps the AI Auto Cutout subject layer on top (rendered bottom-to-top in RenderEngine).
+     */
+    fun addTextBehindSubjectLayer() {
+        val layer = _uiState.value.primarySelectedLayer
+        if (layer == null || (layer.type != LayerType.VIDEO && layer.type != LayerType.IMAGE) || layer.mediaData == null) {
+            showSnackbar("Select a video or image layer first")
+            return
+        }
+        val md = layer.mediaData
+        val topCutoutConfig = md.aiCutout.copy(enabled = true, invertMask = false)
+        val textLayer = LayerNode(
+            name = "Behind Subject Text",
+            type = LayerType.TEXT,
+            startTimeMs = layer.startTimeMs,
+            endTimeMs = layer.endTimeMs,
+            textData = TextLayerData(
+                text = "SUBJECT",
+                fontSize = 110f,
+                bold = true,
+                letterSpacing = 0.06f
+            ),
+            fillStyle = FillStyle(primaryColor = AnimatedColorProperty(0xFFFFFFFF))
+        )
+        mutateCurrentLayers(recordUndo = true) { list ->
+            val idx = list.indexOfFirst { it.id == layer.id }
+            if (idx < 0) return@mutateCurrentLayers list
+            val mutable = list.toMutableList()
+            val prevLayer = mutable.getOrNull(idx - 1)
+            val alreadyHasBgBelow = prevLayer != null &&
+                prevLayer.type == layer.type &&
+                prevLayer.mediaData?.uriString == md.uriString &&
+                prevLayer.mediaData?.aiCutout?.enabled == false
+
+            if (alreadyHasBgBelow) {
+                // Background is already below; ensure top layer has cutout ON and insert text between them
+                mutable[idx] = layer.copy(
+                    mediaData = md.copy(
+                        aiCutout = topCutoutConfig,
+                        muteAudio = if (layer.type == LayerType.VIDEO) true else md.muteAudio
+                    )
+                )
+                mutable.add(idx, textLayer)
+            } else {
+                // Bottom = full original clip (keeps audio), Middle = Text, Top = AI Subject Cutout (muted if video)
+                val bgLayer = cloneLayerWithNewIds(layer).copy(
+                    name = "${layer.name} (BG)",
+                    mediaData = md.copy(aiCutout = md.aiCutout.copy(enabled = false))
+                )
+                val topSubjectLayer = layer.copy(
+                    name = if (layer.name.endsWith("(Subject)")) layer.name else "${layer.name} (Subject)",
+                    mediaData = md.copy(
+                        aiCutout = topCutoutConfig,
+                        muteAudio = if (layer.type == LayerType.VIDEO) true else md.muteAudio
+                    )
+                )
+                mutable[idx] = bgLayer
+                mutable.add(idx + 1, textLayer)
+                mutable.add(idx + 2, topSubjectLayer)
+            }
+            mutable
+        }
+        _uiState.update {
+            it.copy(
+                activeProToolModal = null,
+                showProToolsDrawer = false,
+                selectedLayerIds = setOf(textLayer.id),
+                multiSelectMode = false,
+                activeInspectorTab = InspectorTab.CONTENT,
+                showInspector = true
+            )
+        }
+        showSnackbar("Added Text behind AI subject cutout")
+        requestPreviewRender()
+    }
+
+    fun applyTopazAiEnhancer(config: TopazAiConfig, closeModal: Boolean) {
+        val layer = _uiState.value.primarySelectedLayer
+        if (layer == null || (layer.type != LayerType.VIDEO && layer.type != LayerType.IMAGE) || layer.mediaData == null) {
+            showSnackbar("Select a video or image layer to apply Topaz AI Enhancer")
+            return
+        }
+        val clean = config.copy(
+            fixCompression = config.fixCompression.coerceIn(0f, 1f),
+            improveDetail = config.improveDetail.coerceIn(0f, 1f),
+            sharpen = config.sharpen.coerceIn(0f, 1f),
+            reduceNoise = config.reduceNoise.coerceIn(0f, 1f),
+            antiAliasDeblur = config.antiAliasDeblur.coerceIn(0f, 1f),
+            recoverOriginalDetail = config.recoverOriginalDetail.coerceIn(0f, 1f),
+            grainAmount = config.grainAmount.coerceIn(0f, 1f),
+            grainSize = config.grainSize.coerceIn(0f, 1f),
+            motionDeblurStrength = config.motionDeblurStrength.coerceIn(0f, 1f),
+            stabilizationSmoothness = config.stabilizationSmoothness.coerceIn(0f, 1f)
+        )
+        updateSelectedLayer(recordUndo = closeModal) { l ->
+            val md = l.mediaData ?: return@updateSelectedLayer l
+            l.copy(
+                mediaData = md.copy(
+                    topazAi = clean,
+                    // Keep Twixtor Smooth active when FPS Boost 60fps is enabled
+                    twixtorSmooth = if (clean.enabled && clean.fpsBoost60) true else md.twixtorSmooth
+                )
+            )
+        }
+        if (closeModal) {
+            _uiState.update { it.copy(activeProToolModal = null, showProToolsDrawer = false) }
+            val extras = buildList {
+                if (clean.fpsBoost60) add("60fps Boost")
+                if (clean.motionDeblurStrength > 0.05f) add("Themis Deblur")
+                if (clean.stabilizationEnabled) add("Stabilized")
+            }
+            val extraTag = if (extras.isEmpty()) "" else " · ${extras.joinToString(" + ")}"
+            val msg = if (clean.enabled) {
+                "Topaz AI: ${clean.preset.label} · ${clean.upscaleQuality.label}$extraTag"
+            } else {
+                "Topaz AI Enhancer disabled"
+            }
+            showSnackbar(msg)
+        }
+        requestPreviewRender()
+    }
+
+    // ==================== PHASE 2 OFFLINE AI TOOLS SUITE ====================
+
+    /**
+     * Topaz Motion & Stability Suite: runs offline frame-to-frame video stabilization with
+     * Auto-Crop on Dispatchers.Default and saves both stabilized keyframes and Topaz config.
+     */
+    fun runTopazStabilization(smoothness: Float, autoCrop: Boolean, config: TopazAiConfig) {
+        val proj = _uiState.value.activeProject ?: return
+        val layer = _uiState.value.primarySelectedLayer
+        if (layer == null || layer.type != LayerType.VIDEO || layer.mediaData == null) {
+            showSnackbar("Select a video layer to stabilize")
+            return
+        }
+        if (_uiState.value.proToolBusyMessage != null) return
+
+        val cleanSmooth = smoothness.coerceIn(0.05f, 1f)
+        val cleanConfig = config.copy(
+            enabled = true,
+            stabilizationEnabled = true,
+            stabilizationSmoothness = cleanSmooth,
+            stabilizationAutoCrop = autoCrop
+        )
+
+        viewModelScope.launch {
+            _uiState.update { it.copy(proToolBusyMessage = "Tracking camera motion (0%)...") }
+            try {
+                val result = withContext(Dispatchers.Default) {
+                    ProToolsEngine.analyzeAndStabilizeVideo(
+                        mediaCache = mediaCache,
+                        layer = layer,
+                        projectWidth = proj.width,
+                        projectHeight = proj.height,
+                        smoothness = cleanSmooth,
+                        strength = 0.90f,
+                        autoCropScale = autoCrop,
+                        onProgress = { pct ->
+                            val pInt = (pct * 100f).roundToInt().coerceIn(0, 100)
+                            _uiState.update { it.copy(proToolBusyMessage = "Tracking camera motion ($pInt%)...") }
+                        }
+                    )
+                }
+                mutateCurrentLayers(recordUndo = true) { list ->
+                    list.map { l ->
+                        if (l.id == layer.id) {
+                            val md = result.layer.mediaData ?: l.mediaData
+                            result.layer.copy(mediaData = md?.copy(topazAi = cleanConfig))
+                        } else l
+                    }
+                }
+                val cropNote = if (autoCrop && result.appliedScale > 1.01f) {
+                    " · Auto-Crop ${"%.0f".format(result.appliedScale * 100f)}%"
+                } else ""
+                showSnackbar("Stabilized ${result.framesAnalyzed} frames$cropNote")
+                requestPreviewRender()
+            } catch (t: Throwable) {
+                showSnackbar("Stabilization failed: ${t.message ?: "unexpected error"}")
+            } finally {
+                _uiState.update { it.copy(proToolBusyMessage = null) }
+            }
+        }
+    }
+
+    /**
+     * AI Auto Beat-Sync (100% Offline Audio Analysis): analyzes sub-bass drops and onset peaks
+     * on Dispatchers.Default and places emerald-green Beat Markers on the timeline.
+     */
+    fun runAiAutoBeatSync(layerId: String, sensitivity: Float, replaceExisting: Boolean) {
+        val proj = _uiState.value.activeProject ?: return
+        val targetLayer = proj.layers.firstOrNull { it.id == layerId }
+        if (targetLayer == null || !OfflineAiBeatSyncEngine.isAudioCapableLayer(targetLayer)) {
+            showSnackbar("Select an audio or unmuted video layer first")
+            return
+        }
+        if (_uiState.value.proToolBusyMessage != null) return
+
+        viewModelScope.launch {
+            _uiState.update { it.copy(proToolBusyMessage = "Analyzing bass & onset peaks offline...") }
+            try {
+                val result = withContext(Dispatchers.Default) {
+                    OfflineAiBeatSyncEngine.analyzeLayerBeatsOffline(
+                        context = getApplication(),
+                        layer = targetLayer,
+                        sensitivity = sensitivity.coerceIn(0f, 1f)
+                    )
+                }
+                if (result.beatTimesMs.isEmpty()) {
+                    showSnackbar("No audio beats found — try increasing Sensitivity or checking track audio")
+                } else {
+                    mutateProject(recordUndo = true) { p ->
+                        val base = if (replaceExisting) emptyList() else p.bookmarks
+                        val aiMarkers = result.beatTimesMs.mapIndexed { idx, t ->
+                            Bookmark(timeMs = t, label = "Beat ${idx + 1}", isAiBeat = true)
+                        }
+                        val merged = (base + aiMarkers)
+                            .sortedBy { it.timeMs }
+                            .fold(mutableListOf<Bookmark>()) { acc, b ->
+                                if (acc.isEmpty() || abs(acc.last().timeMs - b.timeMs) >= 75L) acc.add(b)
+                                acc
+                            }
+                        p.copy(bookmarks = merged)
+                    }
+                    _uiState.update { it.copy(activeProToolModal = null, showProToolsDrawer = false) }
+                    val bpmNote = if (result.estimatedBpm > 0) " (~${result.estimatedBpm} BPM)" else ""
+                    showSnackbar("Placed ${result.beatTimesMs.size} emerald Beat Markers$bpmNote · Auto-Snap ON")
+                }
+            } catch (t: Throwable) {
+                showSnackbar("Beat analysis failed: ${t.message ?: "unable to decode audio"}")
+            } finally {
+                _uiState.update { it.copy(proToolBusyMessage = null) }
+            }
+        }
+    }
+
+    /**
+     * AI Face Track — Mode 1: Auto-Reframe (9:16 Center).
+     * Runs offline ML Kit Face Detection across video frames on Dispatchers.Default and generates
+     * smooth zero-black-border pan/position keyframes keeping the subject's face centered.
+     */
+    fun runAiAutoReframe916(videoLayerId: String, switchTo916: Boolean, smoothness: Float) {
+        val proj = _uiState.value.activeProject ?: return
+        val videoLayer = proj.layers.firstOrNull { it.id == videoLayerId && it.type == LayerType.VIDEO }
+        if (videoLayer == null || videoLayer.mediaData?.uriString.isNullOrBlank()) {
+            showSnackbar("Select a valid video clip first")
+            return
+        }
+        if (_uiState.value.proToolBusyMessage != null) return
+
+        viewModelScope.launch {
+            _uiState.update { it.copy(proToolBusyMessage = "Tracking face offline (0%)...") }
+            try {
+                val analysis = withContext(Dispatchers.Default) {
+                    OfflineAiFaceTrackEngine.trackPrimaryFaceAcrossVideo(
+                        mediaCache = mediaCache,
+                        videoLayer = videoLayer,
+                        onProgress = { pct ->
+                            val pInt = (pct * 100f).roundToInt().coerceIn(0, 100)
+                            _uiState.update { it.copy(proToolBusyMessage = "Tracking face offline ($pInt%)...") }
+                        }
+                    )
+                }
+                if (analysis.facesDetectedCount == 0) {
+                    showSnackbar("No face detected in this clip — try a clearer face shot")
+                    return@launch
+                }
+
+                val targetAspect = if (switchTo916) AspectRatioPreset.RATIO_9_16 else proj.aspectRatio
+                val (targetW, targetH) = targetAspect.resolveDimensions(proj.resolution)
+                val reframedLayer = withContext(Dispatchers.Default) {
+                    OfflineAiFaceTrackEngine.buildAutoReframe916Layer(
+                        videoLayer = videoLayer,
+                        rawSamples = analysis.samples,
+                        videoWidth = analysis.videoWidth,
+                        videoHeight = analysis.videoHeight,
+                        targetCanvasWidth = targetW,
+                        targetCanvasHeight = targetH,
+                        smoothness = smoothness.coerceIn(0f, 1f)
+                    )
+                }
+
+                mutateProject(recordUndo = true) { p ->
+                    p.copy(
+                        aspectRatio = targetAspect,
+                        layers = p.layers.map { l -> if (l.id == videoLayer.id) reframedLayer else l }
+                    )
+                }
+                _uiState.update {
+                    it.copy(
+                        activeProToolModal = null,
+                        showProToolsDrawer = false,
+                        selectedLayerIds = setOf(videoLayer.id),
+                        multiSelectMode = false
+                    )
+                }
+                val aspectTag = if (switchTo916) "9:16 " else ""
+                showSnackbar("${aspectTag}Auto-Reframe applied (${analysis.facesDetectedCount}/${analysis.framesSampled} frames tracked)")
+                requestPreviewRender()
+            } catch (t: Throwable) {
+                showSnackbar("Auto-Reframe failed: ${t.message ?: "unexpected error"}")
+            } finally {
+                _uiState.update { it.copy(proToolBusyMessage = null) }
+            }
+        }
+    }
+
+    /**
+     * AI Face Track — Mode 2: Pin to Face.
+     * Tracks the subject's face on [videoLayerId] via offline ML Kit Face Detection and writes
+     * matching smooth X/Y position keyframes onto [targetLayerId] (Text, Shape, or Sticker/Image).
+     */
+    fun runAiPinLayerToFace(
+        videoLayerId: String,
+        targetLayerId: String,
+        anchor: FacePinAnchor,
+        smoothness: Float
+    ) {
+        val proj = _uiState.value.activeProject ?: return
+        val videoLayer = proj.layers.firstOrNull { it.id == videoLayerId && it.type == LayerType.VIDEO }
+        val targetLayer = proj.layers.firstOrNull { it.id == targetLayerId }
+        if (videoLayer == null || targetLayer == null) {
+            showSnackbar("Select both a source video clip and a Text/Shape/Sticker layer")
+            return
+        }
+        if (_uiState.value.proToolBusyMessage != null) return
+
+        viewModelScope.launch {
+            _uiState.update { it.copy(proToolBusyMessage = "Tracking face for Pin-to-Face (0%)...") }
+            try {
+                val analysis = withContext(Dispatchers.Default) {
+                    OfflineAiFaceTrackEngine.trackPrimaryFaceAcrossVideo(
+                        mediaCache = mediaCache,
+                        videoLayer = videoLayer,
+                        onProgress = { pct ->
+                            val pInt = (pct * 100f).roundToInt().coerceIn(0, 100)
+                            _uiState.update { it.copy(proToolBusyMessage = "Tracking face for Pin-to-Face ($pInt%)...") }
+                        }
+                    )
+                }
+                if (analysis.facesDetectedCount == 0) {
+                    showSnackbar("No face detected in source video — unable to pin layer")
+                    return@launch
+                }
+
+                val pinnedTarget = withContext(Dispatchers.Default) {
+                    OfflineAiFaceTrackEngine.buildPinToFaceLayer(
+                        targetLayer = targetLayer,
+                        videoLayer = videoLayer,
+                        rawSamples = analysis.samples,
+                        videoWidth = analysis.videoWidth,
+                        videoHeight = analysis.videoHeight,
+                        anchor = anchor,
+                        smoothness = smoothness.coerceIn(0f, 1f)
+                    )
+                }
+
+                mutateCurrentLayers(recordUndo = true) { list ->
+                    list.map { l -> if (l.id == targetLayer.id) pinnedTarget else l }
+                }
+                _uiState.update {
+                    it.copy(
+                        activeProToolModal = null,
+                        showProToolsDrawer = false,
+                        selectedLayerIds = setOf(targetLayer.id),
+                        multiSelectMode = false
+                    )
+                }
+                showSnackbar("Pinned \"${targetLayer.name}\" to face (${anchor.label} · ${analysis.facesDetectedCount} frames)")
+                requestPreviewRender()
+            } catch (t: Throwable) {
+                showSnackbar("Pin to Face failed: ${t.message ?: "unexpected error"}")
+            } finally {
+                _uiState.update { it.copy(proToolBusyMessage = null) }
+            }
+        }
+    }
+
     // ==================== CRISP NATIVE HD LIVE PREVIEW RENDERER ====================
 
     fun updatePreviewViewport(widthPx: Int, heightPx: Int, zoom: Float) {
@@ -2836,6 +3437,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         thumbnailJob?.cancel()
         audioSync.releaseAll()
         renderEngine.clearRenderCache()
+        OfflineAiCutoutEngine.release()
+        TopazAiEnhancerEngine.release()
+        OfflineAiFaceTrackEngine.release()
         mediaCache.clear()
     }
 

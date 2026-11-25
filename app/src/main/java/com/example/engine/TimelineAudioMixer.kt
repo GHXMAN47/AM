@@ -82,7 +82,7 @@ object TimelineAudioMixer {
                         layerId = node.id,
                         uriString = md.uriString,
                         startTimeMs = node.startTimeMs.coerceAtLeast(0L),
-                        endTimeMs = node.endTimeMs.coerceAtMost(project.durationMs),
+                        endTimeMs = node.endTimeMs.coerceAtMost(project.effectiveDurationMs),
                         trimOffsetMs = md.mediaTrimOffsetMs.coerceAtLeast(0L),
                         volume = md.volume.coerceIn(0f, 2f),
                         fadeInMs = md.audioFadeInMs.coerceAtLeast(0L),
@@ -140,7 +140,7 @@ object TimelineAudioMixer {
         onProgress: (Float, String) -> Unit = { _, _ -> }
     ): MixedPcmBuffer = withContext(Dispatchers.Default) {
         val safeRate = sampleRate.coerceIn(22_050, 48_000)
-        val durMs = project.durationMs.coerceIn(500L, 180_000L)
+        val durMs = project.effectiveDurationMs.coerceAtLeast(500L)
         val totalFrames = ((durMs / 1000.0) * safeRate).roundToInt().coerceAtLeast(1)
         val totalSamples = totalFrames * CHANNELS
 
@@ -207,11 +207,12 @@ object TimelineAudioMixer {
         sampleRate: Int = DEFAULT_SAMPLE_RATE,
         onProgress: (progress: Float, currentStep: Int, totalSteps: Int, timecodeMs: Long, message: String) -> Unit
     ): MixedPcmBuffer = withContext(Dispatchers.Default) {
-        val totalSteps = ((project.durationMs / 100L).toInt()).coerceIn(10, 1200)
+        val durMs = project.effectiveDurationMs
+        val totalSteps = ((durMs / 100L).toInt()).coerceAtLeast(10)
         onProgress(0.05f, 0, totalSteps, 0L, "Mixing timeline audio tracks...")
         val mixed = mixTimelineToPcm(context, project, sampleRate) { p, msg ->
             val step = (p * totalSteps * 0.65f).roundToInt().coerceIn(0, totalSteps)
-            onProgress(p * 0.65f, step, totalSteps, (p * project.durationMs).roundToLong(), msg)
+            onProgress(p * 0.65f, step, totalSteps, (p * durMs).roundToLong(), msg)
         }
 
         coroutineContext.ensureActive()
@@ -267,11 +268,12 @@ object TimelineAudioMixer {
         bitrateBps: Int = 192_000,
         onProgress: (progress: Float, currentStep: Int, totalSteps: Int, timecodeMs: Long, message: String) -> Unit
     ): MixedPcmBuffer = withContext(Dispatchers.Default) {
-        val totalSteps = ((project.durationMs / 100L).toInt()).coerceIn(10, 1200)
+        val durMs = project.effectiveDurationMs
+        val totalSteps = ((durMs / 100L).toInt()).coerceAtLeast(10)
         onProgress(0.05f, 0, totalSteps, 0L, "Mixing timeline audio tracks...")
         val mixed = mixTimelineToPcm(context, project, sampleRate) { p, msg ->
             val step = (p * totalSteps * 0.45f).roundToInt().coerceIn(0, totalSteps)
-            onProgress(p * 0.45f, step, totalSteps, (p * project.durationMs).roundToLong(), msg)
+            onProgress(p * 0.45f, step, totalSteps, (p * durMs).roundToLong(), msg)
         }
 
         encodePcmToM4aFile(

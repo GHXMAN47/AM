@@ -83,6 +83,7 @@ object ProjectSerializer {
                     put("id", b.id)
                     put("timeMs", b.timeMs)
                     put("label", b.label)
+                    put("isAiBeat", b.isAiBeat)
                 })
             }
         })
@@ -98,7 +99,8 @@ object ProjectSerializer {
             Bookmark(
                 id = b.optString("id", "").ifBlank { UUID.randomUUID().toString() },
                 timeMs = b.optLong("timeMs", 0L).coerceAtLeast(0L),
-                label = b.optString("label", "Beat").ifBlank { "Beat" }
+                label = b.optString("label", "Beat").ifBlank { "Beat" },
+                isAiBeat = b.optBoolean("isAiBeat", false)
             )
         }
         val layersArr = o.optJSONArray("layers") ?: JSONArray()
@@ -106,6 +108,7 @@ object ProjectSerializer {
             val lo = layersArr.optJSONObject(i) ?: return@mapNotNull null
             runCatching { decodeLayer(lo) }.getOrNull()
         }
+        val dynamicDurationMs = ProjectDuration.computeDynamicDurationMs(layers)
         return Project(
             id = o.optString("id", "").ifBlank { UUID.randomUUID().toString() },
             name = o.optString("name", "Imported Comp").ifBlank { "Imported Comp" },
@@ -114,7 +117,7 @@ object ProjectSerializer {
             fps = o.optInt("fps", 30).coerceIn(15, 60),
             background = enumOrDefault(o.optString("background"), BackgroundStyle.BLACK),
             customBackgroundColor = if (o.has("customBackgroundColor") && !o.isNull("customBackgroundColor")) o.optLong("customBackgroundColor") else null,
-            durationMs = o.optLong("durationMs", 6000L).coerceIn(1000L, 600_000L),
+            durationMs = dynamicDurationMs,
             bookmarks = bookmarks,
             layers = layers,
             createdAt = o.optLong("createdAt", System.currentTimeMillis()),
@@ -232,6 +235,30 @@ object ProjectSerializer {
                 put("cropTop", md.cropTop.toDouble())
                 put("cropRight", md.cropRight.toDouble())
                 put("cropBottom", md.cropBottom.toDouble())
+                put("aiCutout", JSONObject().apply {
+                    put("enabled", md.aiCutout.enabled)
+                    put("edgeFeather", md.aiCutout.edgeFeather.toDouble())
+                    put("invertMask", md.aiCutout.invertMask)
+                })
+                put("topazAi", JSONObject().apply {
+                    put("enabled", md.topazAi.enabled)
+                    put("preset", md.topazAi.preset.name)
+                    put("fixCompression", md.topazAi.fixCompression.toDouble())
+                    put("improveDetail", md.topazAi.improveDetail.toDouble())
+                    put("sharpen", md.topazAi.sharpen.toDouble())
+                    put("reduceNoise", md.topazAi.reduceNoise.toDouble())
+                    put("antiAliasDeblur", md.topazAi.antiAliasDeblur.toDouble())
+                    put("recoverOriginalDetail", md.topazAi.recoverOriginalDetail.toDouble())
+                    put("upscaleQuality", md.topazAi.upscaleQuality.name)
+                    put("grainAmount", md.topazAi.grainAmount.toDouble())
+                    put("grainSize", md.topazAi.grainSize.toDouble())
+                    put("fpsBoost60", md.topazAi.fpsBoost60)
+                    put("duplicateFrameSmoothing", md.topazAi.duplicateFrameSmoothing)
+                    put("motionDeblurStrength", md.topazAi.motionDeblurStrength.toDouble())
+                    put("stabilizationEnabled", md.topazAi.stabilizationEnabled)
+                    put("stabilizationSmoothness", md.topazAi.stabilizationSmoothness.toDouble())
+                    put("stabilizationAutoCrop", md.topazAi.stabilizationAutoCrop)
+                })
             })
         }
         put("children", JSONArray().apply { l.children.forEach { put(encodeLayer(it)) } })
@@ -342,7 +369,35 @@ object ProjectSerializer {
                 cropLeft = m.optDouble("cropLeft", 0.0).toFloat().coerceIn(0f, 0.45f),
                 cropTop = m.optDouble("cropTop", 0.0).toFloat().coerceIn(0f, 0.45f),
                 cropRight = m.optDouble("cropRight", 0.0).toFloat().coerceIn(0f, 0.45f),
-                cropBottom = m.optDouble("cropBottom", 0.0).toFloat().coerceIn(0f, 0.45f)
+                cropBottom = m.optDouble("cropBottom", 0.0).toFloat().coerceIn(0f, 0.45f),
+                aiCutout = m.optJSONObject("aiCutout")?.let { ac ->
+                    AiCutoutConfig(
+                        enabled = ac.optBoolean("enabled", false),
+                        edgeFeather = ac.optDouble("edgeFeather", 0.25).toFloat().coerceIn(0f, 1f),
+                        invertMask = ac.optBoolean("invertMask", false)
+                    )
+                } ?: AiCutoutConfig(),
+                topazAi = m.optJSONObject("topazAi")?.let { ta ->
+                    TopazAiConfig(
+                        enabled = ta.optBoolean("enabled", false),
+                        preset = enumOrDefault(ta.optString("preset"), TopazAiModelPreset.PROTEUS),
+                        fixCompression = ta.optDouble("fixCompression", 0.35).toFloat().coerceIn(0f, 1f),
+                        improveDetail = ta.optDouble("improveDetail", 0.45).toFloat().coerceIn(0f, 1f),
+                        sharpen = ta.optDouble("sharpen", 0.40).toFloat().coerceIn(0f, 1f),
+                        reduceNoise = ta.optDouble("reduceNoise", 0.25).toFloat().coerceIn(0f, 1f),
+                        antiAliasDeblur = ta.optDouble("antiAliasDeblur", 0.30).toFloat().coerceIn(0f, 1f),
+                        recoverOriginalDetail = ta.optDouble("recoverOriginalDetail", 0.35).toFloat().coerceIn(0f, 1f),
+                        upscaleQuality = enumOrDefault(ta.optString("upscaleQuality"), TopazUpscaleQuality.ORIGINAL),
+                        grainAmount = ta.optDouble("grainAmount", 0.12).toFloat().coerceIn(0f, 1f),
+                        grainSize = ta.optDouble("grainSize", 0.35).toFloat().coerceIn(0f, 1f),
+                        fpsBoost60 = ta.optBoolean("fpsBoost60", false),
+                        duplicateFrameSmoothing = ta.optBoolean("duplicateFrameSmoothing", true),
+                        motionDeblurStrength = ta.optDouble("motionDeblurStrength", 0.0).toFloat().coerceIn(0f, 1f),
+                        stabilizationEnabled = ta.optBoolean("stabilizationEnabled", false),
+                        stabilizationSmoothness = ta.optDouble("stabilizationSmoothness", 0.65).toFloat().coerceIn(0f, 1f),
+                        stabilizationAutoCrop = ta.optBoolean("stabilizationAutoCrop", true)
+                    )
+                } ?: TopazAiConfig()
             )
         }
         val childrenArr = o.optJSONArray("children") ?: JSONArray()

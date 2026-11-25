@@ -23,9 +23,19 @@ object EffectProcessorAePro {
         src: Bitmap,
         fx: EffectInstance,
         timeMs: Long,
-        scaleToProject: Float = 1f
+        scaleToProject: Float = 1f,
+        interactiveFastPath: Boolean = false,
+        isExport: Boolean = false
     ): Bitmap? {
         return when (fx.definitionId) {
+            ProElectricEdgeSaberRenderer.EFFECT_ID -> ProElectricEdgeSaberRenderer.process(
+                src = src,
+                fx = fx,
+                timeMs = timeMs,
+                scaleToProject = scaleToProject,
+                interactiveFastPath = interactiveFastPath,
+                isExport = isExport
+            )
             "ae_deep_glow" -> ProDeepGlowRenderer.process(src, fx, timeMs, scaleToProject)
             "ae_drop_shadow" -> processDropShadow(src, fx, timeMs, scaleToProject)
             "ae_bevel_alpha" -> processBevelAlpha(src, fx, timeMs, scaleToProject)

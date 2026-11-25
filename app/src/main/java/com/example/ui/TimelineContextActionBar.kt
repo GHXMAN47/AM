@@ -54,7 +54,6 @@ import kotlin.math.roundToLong
 object TimelineContextOps {
 
     const val MIN_CLIP_DURATION_MS = 50L
-    const val MAX_TIMELINE_MS = 120_000L
 
     enum class PlayheadRelation {
         BEFORE_START,
@@ -74,7 +73,7 @@ object TimelineContextOps {
      * while preserving all timeline-space keyframes intact.
      */
     fun trimLeftToPlayhead(layer: LayerNode, playheadMs: Long): LayerNode? {
-        val t = playheadMs.coerceIn(0L, MAX_TIMELINE_MS)
+        val t = playheadMs.coerceAtLeast(0L)
         if (t <= layer.startTimeMs || t >= layer.endTimeMs - MIN_CLIP_DURATION_MS) return null
         val delta = t - layer.startTimeMs
         return layer.copy(
@@ -92,7 +91,7 @@ object TimelineContextOps {
      * removing the portion to the right while preserving keyframes and start sync.
      */
     fun trimRightToPlayhead(layer: LayerNode, playheadMs: Long): LayerNode? {
-        val t = playheadMs.coerceIn(0L, MAX_TIMELINE_MS)
+        val t = playheadMs.coerceAtLeast(0L)
         if (t >= layer.endTimeMs || t <= layer.startTimeMs + MIN_CLIP_DURATION_MS) return null
         return layer.copy(endTimeMs = t)
     }
@@ -106,7 +105,7 @@ object TimelineContextOps {
         playheadMs: Long,
         cloneWithNewIds: (LayerNode) -> LayerNode
     ): Pair<LayerNode, LayerNode>? {
-        val t = playheadMs.coerceIn(0L, MAX_TIMELINE_MS)
+        val t = playheadMs.coerceAtLeast(0L)
         if (t <= layer.startTimeMs + MIN_CLIP_DURATION_MS || t >= layer.endTimeMs - MIN_CLIP_DURATION_MS) {
             return null
         }
@@ -131,7 +130,7 @@ object TimelineContextOps {
      * - If playhead is after endTimeMs: extends endTimeMs forward to playheadMs.
      */
     fun extendEdgeToPlayhead(layer: LayerNode, playheadMs: Long): Pair<LayerNode, Boolean>? {
-        val t = playheadMs.coerceIn(0L, MAX_TIMELINE_MS)
+        val t = playheadMs.coerceAtLeast(0L)
         return when {
             t < layer.startTimeMs -> {
                 val deltaBack = layer.startTimeMs - t
@@ -162,12 +161,12 @@ object TimelineContextOps {
      * - Playhead after end   -> snaps layer end to playheadMs.
      */
     fun moveLayerToPlayhead(layer: LayerNode, playheadMs: Long): Pair<LayerNode, Long>? {
-        val t = playheadMs.coerceIn(0L, MAX_TIMELINE_MS)
+        val t = playheadMs.coerceAtLeast(0L)
         val dur = (layer.endTimeMs - layer.startTimeMs).coerceAtLeast(MIN_CLIP_DURATION_MS)
         val targetStart = when {
-            t <= layer.startTimeMs -> t.coerceIn(0L, (MAX_TIMELINE_MS - dur).coerceAtLeast(0L))
-            t >= layer.endTimeMs -> (t - dur).coerceIn(0L, (MAX_TIMELINE_MS - dur).coerceAtLeast(0L))
-            else -> t.coerceIn(0L, (MAX_TIMELINE_MS - dur).coerceAtLeast(0L))
+            t <= layer.startTimeMs -> t
+            t >= layer.endTimeMs -> (t - dur).coerceAtLeast(0L)
+            else -> t
         }
         val deltaMs = targetStart - layer.startTimeMs
         if (deltaMs == 0L) return null

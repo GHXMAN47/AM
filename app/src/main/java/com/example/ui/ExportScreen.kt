@@ -300,17 +300,18 @@ private fun ProDarkExportConfigView(
     val (resW, resH) = project.aspectRatio.resolveDimensions(resolution)
     val hasTwixtorSmooth = remember(project) { TwixtorVideoEngine.hasActiveTwixtorSmoothClip(project) }
     val effectiveFps = if (!isAudioTab && videoFormat == ExportFormat.MP4_VIDEO && hasTwixtorSmooth) maxOf(fps, 60) else fps
+    val dynamicDurationMs = project.effectiveDurationMs
     val estMb = ExportEngine.estimateFileSizeMb(
         format = activeFormat,
         resolution = resolution,
         fps = effectiveFps,
-        durationMs = project.durationMs,
+        durationMs = dynamicDurationMs,
         quality = quality,
         audioSampleRate = audioSampleRate,
         audioBitrateKbps = audioBitrateKbps
     )
     val estBitrateMbps = ExportEngine.estimateBitrateMbps(resolution, effectiveFps, quality)
-    val durationLabel = formatDurationMmSs(project.durationMs)
+    val durationLabel = formatDurationMmSs(dynamicDurationMs)
     val audioTrackCount = remember(project) { TimelineAudioMixer.collectAudioSources(project).size }
 
     Column(modifier = Modifier.fillMaxSize()) {

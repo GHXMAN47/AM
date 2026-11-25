@@ -150,11 +150,13 @@ fun AfterEffectsAppRoot(
         uri?.let { viewModel.addAudioLayer(it) }
     }
 
-    // SAF OpenDocument for Custom .TTF / .OTF Fonts
+    // SAF OpenMultipleDocuments for Custom .TTF / .OTF Fonts (single or batch import)
     val fontPickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
-    ) { uri ->
-        uri?.let { viewModel.importCustomFont(it) }
+        contract = ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            viewModel.importCustomFonts(uris)
+        }
     }
 
     // SAF OpenDocument for XML / Alight Motion XML / JSON Project Package Import
