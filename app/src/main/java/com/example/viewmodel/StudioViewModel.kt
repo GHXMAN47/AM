@@ -160,7 +160,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         extraBufferCapacity = 0,
         onBufferOverflow = BufferOverflow.DROP_OLDEST
     )
+    @Volatile
     private var renderRequestSeq = 0L
+    @Volatile
+    private var precisePlayheadUs = 0L
     private var exportJob: Job? = null
     private var saveDebounceJob: Job? = null
     private var thumbnailJob: Job? = null
@@ -183,14 +186,17 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 _uiState.update { it.copy(elements = list) }
             }
         }
-        // Single latest-only conflated off-main-thread preview render pipeline:
-        // Immediately cancels any stale in-flight render when playhead/sliders/layers change,
-        // uses fast draft resolution during active scrubbing/dragging, and upgrades to crisp HD when idle.
+        // Conflated off-main-thread preview render pipeline on Dispatchers.Default:
+        // - During live playback: NEVER cancels an in-flight frame on vsync tick (eliminates playback
+        //   starvation & micro-stutter), always rendering the latest conflated playhead immediately.
+        // - During scrubbing/dragging while paused: aborts stale frames immediately for snappy feedback.
         viewModelScope.launch(Dispatchers.Default) {
-            renderRequests.collectLatest {
+            renderRequests.collect { reqSeq ->
                 val st = _uiState.value
-                val proj = st.activeProject ?: return@collectLatest
+                val proj = st.activeProject ?: return@collect
                 val t = st.playheadMs
+                val rawUs = precisePlayheadUs
+                val tUs = if (abs((rawUs / 1000L) - t) <= 1L) rawUs else t * 1000L
                 val playing = st.isPlaying
                 val interacting = st.isInteracting
                 val scrubbing = st.isScrubbing
@@ -223,13 +229,14 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         drawTransparentChecker = true,
                         useCamera = useCamera,
                         interactiveFastPath = isFastDraft || playing,
-                        shouldCancel = { !ctx.isActive }
+                        shouldCancel = { !ctx.isActive || (!playing && reqSeq != renderRequestSeq) },
+                        timeUs = tUs
                     )
-                }.getOrNull() ?: return@collectLatest
+                }.getOrNull() ?: return@collect
 
-                if (!ctx.isActive) {
+                if (!ctx.isActive || (!playing && reqSeq != renderRequestSeq)) {
                     if (!bmp.isRecycled) bmp.recycle()
-                    return@collectLatest
+                    return@collect
                 }
                 val scopeData = if (_uiState.value.showVectorscope) {
                     runCatching { ProToolsEngine.computeVectorscope(bmp) }.getOrNull()
@@ -630,13 +637,34 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 clamped = nearest.timeMs
             }
         }
+        precisePlayheadUs = clamped * 1000L
         _uiState.update { it.copy(playheadMs = clamped) }
         audioSync.sync(proj.layers, clamped, _uiState.value.isPlaying)
         requestPreviewRender()
     }
 
+    /**
+     * Advances live playback using exact microsecond deltas from the Compose frame clock,
+     * eliminating 1ms integer truncation drift on 60Hz/120Hz displays for buttery Twixtor playback.
+     */
+    fun advancePlaybackByUs(deltaUs: Long) {
+        val proj = _uiState.value.activeProject ?: return
+        val maxUs = (proj.durationMs * 1000L).coerceAtLeast(1_000L)
+        val curUs = precisePlayheadUs.let {
+            if (abs((it / 1000L) - _uiState.value.playheadMs) > 2L) _uiState.value.playheadMs * 1000L else it
+        }
+        val nextUs = curUs + deltaUs.coerceIn(0L, 100_000L)
+        val wrappedUs = if (nextUs >= maxUs) 0L else nextUs
+        precisePlayheadUs = wrappedUs
+        val nextMs = (wrappedUs / 1000L).coerceIn(0L, proj.durationMs)
+        _uiState.update { it.copy(playheadMs = nextMs) }
+        audioSync.sync(proj.layers, nextMs, _uiState.value.isPlaying)
+        requestPreviewRender()
+    }
+
     fun togglePlayPause() {
         val next = !_uiState.value.isPlaying
+        precisePlayheadUs = _uiState.value.playheadMs * 1000L
         _uiState.update { it.copy(isPlaying = next) }
         _uiState.value.activeProject?.let { p ->
             audioSync.sync(p.layers, _uiState.value.playheadMs, next)

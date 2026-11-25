@@ -5,7 +5,6 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ImageFormat
-import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Rect
 import android.media.Image
@@ -14,22 +13,32 @@ import android.media.MediaCodecInfo
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.net.Uri
+import java.nio.ByteBuffer
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 
 /**
- * Frame-accurate sequential video decoder built on MediaExtractor + MediaCodec.
+ * Pure-logic ring-buffer action decision used by [SequentialVideoDecoder] and verified by JVM tests.
+ */
+enum class RingSeekAction {
+    HIT_IN_RING,
+    ADVANCE_SEQUENTIAL,
+    SEEK_REQUIRED
+}
+
+/**
+ * Frame-accurate sequential video decoder built on MediaExtractor + MediaCodec with a
+ * fixed 3-frame ring buffer (previous, current, next) and pre-allocated YUV/ARGB scratch pools.
  *
- * Replaces keyframe-only MediaMetadataRetriever (OPTION_CLOSEST_SYNC) snapping with
- * true sequential frame-by-frame decoding on Dispatchers.Default:
- * - Decodes YUV_420_888 directly to software ARGB_8888 Bitmaps with rotation & scaling
- * - Maintains a compact sliding window of the most recent sequential frames so 60fps
- *   Twixtor slow-motion export decodes each source frame ONCE and serves exact
- *   adjacent frame pairs (Frame A @ ptsA, Frame B @ ptsB) with zero redundant seeks
- * - Strictly clamps end-of-clip requests and holds the last valid decoded frame so
- *   zero black end frames ever occur
- * - Explicitly recycles every evicted/intermediate Bitmap to prevent OOM or GC spikes
+ * Eliminates playback & export stutter:
+ * - Zero repeated seeking: consecutive interpolated 60fps sub-frames inside [prev, curr, next]
+ *   reuse already-decoded pixel arrays & bitmaps in memory with zero MediaExtractor.seekTo calls.
+ * - Zero steady-state GC churn: the 3 ring slots reuse their pre-allocated IntArrays & Bitmaps
+ *   in place as new sequential frames arrive, and bulk-copy YUV planes via reusable ByteArrays.
+ * - Direct rotation in the YUV->ARGB pass: avoids allocating temporary rotated Bitmaps on portrait video.
+ * - Zero black end frames: strictly clamps end-of-clip requests and holds the last valid decoded frame.
+ * - Supports 480p fast preview proxy AND full 720p / 1080p / 4K (3840px) export resolution.
  */
 class SequentialVideoDecoder private constructor(
     private val extractor: MediaExtractor,
@@ -39,6 +48,64 @@ class SequentialVideoDecoder private constructor(
     private val rotationDeg: Int,
     private val maxDim: Int
 ) {
+    /**
+     * Reusable ring-buffer frame slot owning a pre-allocated ARGB pixel array and matching Bitmap.
+     * Mutated in place only under the decoder monitor; callers must never recycle [bitmap].
+     */
+    class RingSlot {
+        var valid: Boolean = false
+        var ptsUs: Long = -1L
+        var frameNumber: Long = -1L
+        var width: Int = 0
+        var height: Int = 0
+        var pixels: IntArray = IntArray(0)
+        var bitmap: Bitmap? = null
+
+        val ptsMs: Double get() = ptsUs / 1000.0
+
+        fun ensureBuffers(w: Int, h: Int): Bitmap {
+            val needed = w * h
+            if (pixels.size < needed) {
+                pixels = IntArray(needed)
+            }
+            var bmp = bitmap
+            if (bmp == null || bmp.isRecycled || bmp.width != w || bmp.height != h) {
+                if (bmp != null && !bmp.isRecycled) bmp.recycle()
+                bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                bitmap = bmp
+            }
+            width = w
+            height = h
+            return bmp
+        }
+
+        fun copyFrom(other: RingSlot) {
+            if (!other.valid || other.width < 1 || other.height < 1) return
+            val count = other.width * other.height
+            val bmp = ensureBuffers(other.width, other.height)
+            System.arraycopy(other.pixels, 0, pixels, 0, count)
+            bmp.setPixels(pixels, 0, width, 0, 0, width, height)
+            ptsUs = other.ptsUs
+            frameNumber = other.frameNumber
+            valid = true
+        }
+
+        fun invalidateKeepBuffers() {
+            valid = false
+            ptsUs = -1L
+            frameNumber = -1L
+        }
+
+        fun release() {
+            valid = false
+            bitmap?.let { if (!it.isRecycled) it.recycle() }
+            bitmap = null
+            pixels = IntArray(0)
+            width = 0
+            height = 0
+        }
+    }
+
     data class DecodedFrame(
         val ptsMs: Double,
         val bitmap: Bitmap
@@ -50,154 +117,239 @@ class SequentialVideoDecoder private constructor(
     )
 
     private val bufferInfo = MediaCodec.BufferInfo()
-    private val window = ArrayDeque<DecodedFrame>(MAX_WINDOW_FRAMES + 1)
-    private var lastValidFrame: DecodedFrame? = null
+
+    // Fixed 3-frame sequential ring buffer: logical slots [0]=prev, [1]=curr, [2]=next
+    private val ring = Array(RING_CAPACITY) { RingSlot() }
+    private var ringStart = 0
+    private var ringCount = 0
+
+    // Backup slot holding the most recent valid frame across seeks or EOS (guarantees zero black frames)
+    private val backupLastValidSlot = RingSlot()
+
     private var inputEos = false
     private var outputEos = false
     private var released = false
     private var lastDecodedPtsUs = -1L
-    private var measuredFrameStepMs = (1000.0 / sourceFps.coerceIn(10f, 120f))
+    private var nextDecodedFrameCounter = 0L
+    private var measuredFrameStepUs = (1_000_000.0 / sourceFps.coerceIn(10f, 120f))
 
-    // Reusable pixel scratch buffers to minimize GC pressure across hundreds of decoded frames
-    private var scratchArgb: IntArray? = null
+    // Pre-allocated reusable YUV bulk-transfer ByteArrays (zero per-frame heap allocation)
+    private var scratchYBytes = ByteArray(0)
+    private var scratchUBytes = ByteArray(0)
+    private var scratchVBytes = ByteArray(0)
+    private var scratchPackedYuvBytes = ByteArray(0)
+
+    val durationUs: Long
+        get() = durationMs * 1000L
+
+    val frameDurationUs: Double
+        get() = measuredFrameStepUs.coerceIn(8_000.0, 100_000.0)
 
     val frameDurationMs: Double
-        get() = measuredFrameStepMs.coerceIn(8.0, 100.0)
+        get() = frameDurationUs / 1000.0
 
-    val maxValidTimeMs: Double
+    val maxValidTimeUs: Double
         get() {
-            val endByDur = (durationMs.toDouble() - frameDurationMs).coerceAtLeast(0.0)
-            val lastPts = lastValidFrame?.ptsMs
-            return if (outputEos && lastPts != null) min(endByDur, lastPts).coerceAtLeast(0.0) else endByDur
+            val endByDur = (durationUs.toDouble() - frameDurationUs).coerceAtLeast(0.0)
+            val newestPts = newestValidSlot()?.ptsUs?.toDouble()
+            return if (outputEos && newestPts != null) min(endByDur, newestPts).coerceAtLeast(0.0) else endByDur
         }
 
+    val maxValidTimeMs: Double
+        get() = maxValidTimeUs / 1000.0
+
     /**
-     * Returns the exact bracketing pair (Frame A <= targetMs <= Frame B) for optical-flow
+     * Zero-copy borrowed access to the exact bracketing ring slots (slotA <= targetTimeUs <= slotB).
+     * Consecutive 60fps sub-frames between the same pair hit the 3-frame ring buffer directly with
+     * ZERO seeks, ZERO MediaCodec calls, ZERO bitmap allocations, and ZERO pixel copies!
+     */
+    @Synchronized
+    fun <T> withBracketingSlots(
+        targetTimeUs: Long,
+        block: (slotA: RingSlot, slotB: RingSlot?) -> T
+    ): T? {
+        if (released) return null
+        val pair = resolveBracketingSlotsLocked(targetTimeUs) ?: return null
+        return block(pair.first, pair.second)
+    }
+
+    /**
+     * Returns the exact bracketing pair (Frame A <= targetTimeMs <= Frame B) for optical-flow
      * interpolation, or holds the last valid decoded frame when at/past end-of-clip.
-     * Returned Bitmaps are owned by the decoder window — callers MUST NOT recycle them.
+     * Returned Bitmaps are owned by the ring buffer — callers MUST NOT recycle them.
      */
     @Synchronized
     fun getBracketingFrames(targetTimeMs: Double): FrameBracket? {
         if (released) return null
-        val safeMaxMs = (durationMs.toDouble() - frameDurationMs).coerceAtLeast(0.0)
-        val clampedMs = targetTimeMs.coerceIn(0.0, safeMaxMs)
-
-        // Check if target is already covered inside our sliding decoded window
-        findBracketInWindow(clampedMs)?.let { return it }
-
-        val firstPts = window.firstOrNull()?.ptsMs
-        val lastPts = window.lastOrNull()?.ptsMs
-
-        // Decide whether we need to seek (backward jump or large forward jump > 2.4s)
-        val needsSeek = when {
-            window.isEmpty() -> true
-            firstPts != null && clampedMs < firstPts - 1.0 -> true
-            lastPts != null && clampedMs - lastPts > 2400.0 -> true
-            else -> false
+        val targetUs = (targetTimeMs * 1000.0).toLong().coerceAtLeast(0L)
+        val (slotA, slotB) = resolveBracketingSlotsLocked(targetUs) ?: return null
+        val bmpA = slotA.bitmap?.takeIf { !it.isRecycled } ?: return null
+        val frameA = DecodedFrame(ptsMs = slotA.ptsMs, bitmap = bmpA)
+        val frameB = slotB?.bitmap?.takeIf { !it.isRecycled && it !== bmpA }?.let {
+            DecodedFrame(ptsMs = slotB.ptsMs, bitmap = it)
         }
-
-        if (needsSeek) {
-            seekAndPrime(clampedMs)
-        }
-
-        // Sequentially decode forward until we have a frame at or past clampedMs (or hit EOS)
-        val targetWithMarginMs = clampedMs + frameDurationMs * 0.25
-        var safetySteps = 0
-        while (!outputEos && safetySteps < MAX_DECODE_STEPS_PER_CALL) {
-            val tailPts = window.lastOrNull()?.ptsMs
-            if (tailPts != null && tailPts >= targetWithMarginMs && window.size >= 2) {
-                break
-            }
-            if (tailPts != null && tailPts >= clampedMs && clampedMs >= safeMaxMs - frameDurationMs) {
-                // Near end of clip — try one more frame to see if Frame B exists, else hold last
-                val prevSize = window.size
-                decodeNextFrame()
-                if (window.size == prevSize || outputEos) break
-                break
-            }
-            val decoded = decodeNextFrame()
-            safetySteps++
-            if (decoded == null && outputEos) break
-        }
-
-        // Find exact bracket after decoding
-        findBracketInWindow(clampedMs)?.let { return it }
-
-        // If at/past end of stream or single frame available, strictly hold last valid frame (NEVER black!)
-        val fallback = window.lastOrNull() ?: lastValidFrame ?: return null
-        return FrameBracket(frameA = fallback, frameB = null)
+        return FrameBracket(frameA = frameA, frameB = frameB)
     }
 
     /**
      * Returns the single nearest frame at [targetTimeMs], strictly clamping end-of-clip to
-     * the last valid decoded frame. Returned Bitmap is owned by the decoder — DO NOT recycle.
+     * the last valid decoded frame. Returned Bitmap is owned by the ring buffer — DO NOT recycle.
      */
     @Synchronized
     fun getNearestFrame(targetTimeMs: Double): DecodedFrame? {
-        val bracket = getBracketingFrames(targetTimeMs) ?: return lastValidFrame
+        val bracket = getBracketingFrames(targetTimeMs)
+        if (bracket == null) {
+            val fallback = newestValidSlot() ?: return null
+            val bmp = fallback.bitmap?.takeIf { !it.isRecycled } ?: return null
+            return DecodedFrame(fallback.ptsMs, bmp)
+        }
         val a = bracket.frameA
         val b = bracket.frameB ?: return a
         return if (abs(targetTimeMs - a.ptsMs) <= abs(b.ptsMs - targetTimeMs)) a else b
     }
 
     @Synchronized
-    fun getLastValidBitmap(): Bitmap? = lastValidFrame?.bitmap?.takeIf { !it.isRecycled }
+    fun getLastValidBitmap(): Bitmap? = newestValidSlot()?.bitmap?.takeIf { !it.isRecycled }
 
     @Synchronized
     fun release() {
         if (released) return
         released = true
-        val pinned = lastValidFrame?.bitmap
-        while (window.isNotEmpty()) {
-            val f = window.removeFirst()
-            if (f.bitmap !== pinned && !f.bitmap.isRecycled) {
-                f.bitmap.recycle()
-            }
-        }
-        if (pinned != null && !pinned.isRecycled) {
-            pinned.recycle()
-        }
-        lastValidFrame = null
-        scratchArgb = null
+        for (slot in ring) slot.release()
+        ringStart = 0
+        ringCount = 0
+        backupLastValidSlot.release()
+        scratchYBytes = ByteArray(0)
+        scratchUBytes = ByteArray(0)
+        scratchVBytes = ByteArray(0)
+        scratchPackedYuvBytes = ByteArray(0)
         runCatching { codec.stop() }
         runCatching { codec.release() }
         runCatching { extractor.release() }
     }
 
-    private fun findBracketInWindow(targetMs: Double): FrameBracket? {
-        if (window.isEmpty()) return null
-        if (window.size == 1) {
-            val only = window.first()
-            if (outputEos || targetMs <= only.ptsMs + frameDurationMs * 0.5) {
-                return FrameBracket(only, null)
+    // ==================== 3-FRAME RING BUFFER MANAGEMENT ====================
+
+    private fun slotAt(logicalIdx: Int): RingSlot = ring[(ringStart + logicalIdx) % RING_CAPACITY]
+
+    private fun oldestRingSlot(): RingSlot? = if (ringCount > 0) slotAt(0) else null
+
+    private fun newestRingSlot(): RingSlot? = if (ringCount > 0) slotAt(ringCount - 1) else null
+
+    private fun newestValidSlot(): RingSlot? {
+        newestRingSlot()?.takeIf { it.valid && it.bitmap?.isRecycled == false }?.let { return it }
+        return backupLastValidSlot.takeIf { it.valid && it.bitmap?.isRecycled == false }
+    }
+
+    private fun acquireNextWriteSlot(): RingSlot {
+        return if (ringCount < RING_CAPACITY) {
+            val slot = ring[(ringStart + ringCount) % RING_CAPACITY]
+            slot
+        } else {
+            // Reuse the oldest slot's pre-allocated Bitmap & IntArray in place (zero allocation!)
+            ring[ringStart]
+        }
+    }
+
+    private fun commitWriteSlot(slot: RingSlot) {
+        if (ringCount < RING_CAPACITY) {
+            ringCount++
+        } else {
+            ringStart = (ringStart + 1) % RING_CAPACITY
+        }
+    }
+
+    private fun resolveBracketingSlotsLocked(targetTimeUs: Long): Pair<RingSlot, RingSlot?>? {
+        val safeMaxUs = (durationUs.toDouble() - frameDurationUs).toLong().coerceAtLeast(0L)
+        val clampedUs = targetTimeUs.coerceIn(0L, safeMaxUs)
+
+        // 1. Fast path: check if target is already inside our 3-frame ring buffer (ZERO seeks, ZERO decode!)
+        findBracketInRingLocked(clampedUs)?.let { return it }
+
+        val oldestPts = oldestRingSlot()?.ptsUs ?: -1L
+        val newestPts = newestRingSlot()?.ptsUs ?: -1L
+        val action = decideRingAction(
+            targetUs = clampedUs,
+            ringCount = ringCount,
+            oldestPtsUs = oldestPts,
+            newestPtsUs = newestPts,
+            outputEos = outputEos,
+            maxSequentialAdvanceUs = MAX_SEQUENTIAL_ADVANCE_US
+        )
+
+        if (action == RingSeekAction.SEEK_REQUIRED) {
+            seekAndPrimeLocked(clampedUs)
+        }
+
+        // 2. Sequentially decode forward into the 3-frame ring until newest.ptsUs >= target (+ small margin)
+        val marginUs = (frameDurationUs * 0.15).toLong()
+        val targetWithMarginUs = clampedUs + marginUs
+        var safetySteps = 0
+        while (!outputEos && safetySteps < MAX_DECODE_STEPS_PER_CALL) {
+            val tailPts = newestRingSlot()?.ptsUs
+            if (tailPts != null && tailPts >= targetWithMarginUs && ringCount >= 2) {
+                break
+            }
+            if (tailPts != null && tailPts >= clampedUs && clampedUs >= safeMaxUs - frameDurationUs.toLong()) {
+                // Near end of clip: check if one more frame exists, otherwise hold last cleanly
+                val beforePts = tailPts
+                decodeNextFrameLocked()
+                val afterPts = newestRingSlot()?.ptsUs
+                if (afterPts == beforePts || outputEos) break
+                break
+            }
+            val decoded = decodeNextFrameLocked()
+            safetySteps++
+            if (decoded == null && outputEos) break
+        }
+
+        findBracketInRingLocked(clampedUs)?.let { return it }
+
+        // 3. End-of-clip or single-frame guarantee: strictly hold last valid frame (NEVER black!)
+        val fallback = newestValidSlot() ?: return null
+        return fallback to null
+    }
+
+    private fun findBracketInRingLocked(targetUs: Long): Pair<RingSlot, RingSlot?>? {
+        if (ringCount == 0) return null
+        if (ringCount == 1) {
+            val only = slotAt(0)
+            if (!only.valid) return null
+            if (outputEos || targetUs <= only.ptsUs + (frameDurationUs * 0.45).toLong()) {
+                return only to null
             }
             return null
         }
 
-        val first = window.first()
-        if (targetMs <= first.ptsMs) {
-            return FrameBracket(first, window.elementAtOrNull(1))
+        val first = slotAt(0)
+        if (targetUs <= first.ptsUs) {
+            val second = slotAt(1).takeIf { it.valid && it.ptsUs > first.ptsUs }
+            return first to second
         }
 
-        for (i in 0 until window.size - 1) {
-            val a = window[i]
-            val b = window[i + 1]
-            if (targetMs >= a.ptsMs - 0.5 && targetMs <= b.ptsMs + 0.5) {
-                return FrameBracket(a, b)
+        for (i in 0 until ringCount - 1) {
+            val a = slotAt(i)
+            val b = slotAt(i + 1)
+            if (a.valid && b.valid && targetUs >= a.ptsUs - 500L && targetUs <= b.ptsUs + 500L) {
+                return a to b
             }
         }
 
-        val last = window.last()
-        if (outputEos && targetMs >= last.ptsMs) {
-            // Reached true EOS — hold last valid frame cleanly so no black screen ever appears
-            return FrameBracket(last, null)
+        val last = slotAt(ringCount - 1)
+        if (outputEos && last.valid && targetUs >= last.ptsUs) {
+            return last to null
         }
         return null
     }
 
-    private fun seekAndPrime(targetMs: Double) {
-        clearWindowKeepingLastValid()
-        val seekUs = (targetMs * 1000.0).toLong().coerceAtLeast(0L)
+    private fun seekAndPrimeLocked(targetUs: Long) {
+        // Preserve the last valid frame in backup slot before invalidating ring slots (keeps pre-allocated buffers!)
+        newestRingSlot()?.takeIf { it.valid }?.let { backupLastValidSlot.copyFrom(it) }
+        for (slot in ring) slot.invalidateKeepBuffers()
+        ringStart = 0
+        ringCount = 0
+
+        val seekUs = targetUs.coerceAtLeast(0L)
         runCatching {
             codec.flush()
             extractor.seekTo(seekUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
@@ -206,32 +358,21 @@ class SequentialVideoDecoder private constructor(
         outputEos = false
         lastDecodedPtsUs = -1L
 
-        // Decode forward from the sync keyframe up to the target timestamp,
-        // only converting frames near targetMs to full Bitmaps for maximum seek speed!
-        val fastSkipBeforeUs = ((targetMs - frameDurationMs * 2.5) * 1000.0).toLong().coerceAtLeast(0L)
+        // Decode forward from sync keyframe up to targetUs, skipping YUV->RGB conversion on distant preroll frames
+        val fastSkipBeforeUs = (targetUs - (frameDurationUs * 2.5).toLong()).coerceAtLeast(0L)
         var steps = 0
         while (!outputEos && steps < MAX_SEEK_PREROLL_FRAMES) {
-            val keepBitmap = lastDecodedPtsUs >= fastSkipBeforeUs || seekUs == 0L
-            val decoded = decodeNextFrame(skipConversionBeforeUs = if (keepBitmap) -1L else fastSkipBeforeUs)
+            val keepConversion = lastDecodedPtsUs >= fastSkipBeforeUs || seekUs == 0L
+            val decoded = decodeNextFrameLocked(skipConversionBeforeUs = if (keepConversion) -1L else fastSkipBeforeUs)
             steps++
-            if (decoded != null && decoded.ptsMs >= targetMs) {
+            if (decoded != null && decoded.ptsUs >= targetUs) {
                 break
             }
             if (outputEos) break
         }
     }
 
-    private fun clearWindowKeepingLastValid() {
-        val pinned = lastValidFrame?.bitmap
-        while (window.isNotEmpty()) {
-            val f = window.removeFirst()
-            if (f.bitmap !== pinned && !f.bitmap.isRecycled) {
-                f.bitmap.recycle()
-            }
-        }
-    }
-
-    private fun decodeNextFrame(skipConversionBeforeUs: Long = -1L): DecodedFrame? {
+    private fun decodeNextFrameLocked(skipConversionBeforeUs: Long = -1L): RingSlot? {
         if (outputEos || released) return null
         var noProgressIterations = 0
 
@@ -256,7 +397,8 @@ class SequentialVideoDecoder private constructor(
             }
 
             // 2. Drain decoded output frame
-            val outIdx = runCatching { codec.dequeueOutputBuffer(bufferInfo, 8_000L) }.getOrDefault(MediaCodec.INFO_TRY_AGAIN_LATER)
+            val outIdx = runCatching { codec.dequeueOutputBuffer(bufferInfo, 8_000L) }
+                .getOrDefault(MediaCodec.INFO_TRY_AGAIN_LATER)
             when {
                 outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> {
                     noProgressIterations++
@@ -267,39 +409,42 @@ class SequentialVideoDecoder private constructor(
                 outIdx >= 0 -> {
                     noProgressIterations = 0
                     val isEos = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
-                    val ptsUs = bufferInfo.presentationTimeUs
+                    val ptsUs = bufferInfo.presentationTimeUs.coerceAtLeast(0L)
                     val hasData = bufferInfo.size > 0 && !isEos
 
                     if (hasData && skipConversionBeforeUs > 0L && ptsUs < skipConversionBeforeUs) {
-                        // Fast preroll skip: discard decoded YUV frame without RGB conversion
                         lastDecodedPtsUs = ptsUs
                         codec.releaseOutputBuffer(outIdx, false)
                         continue
                     }
 
-                    var resultFrame: DecodedFrame? = null
+                    var filledSlot: RingSlot? = null
                     if (hasData) {
-                        val bmp = extractBitmapFromOutputBuffer(outIdx)
-                        if (bmp != null) {
-                            val ptsMs = ptsUs / 1000.0
+                        val targetSlot = acquireNextWriteSlot()
+                        val ok = extractOutputIntoSlotLocked(outIdx, targetSlot)
+                        if (ok) {
                             if (lastDecodedPtsUs >= 0L && ptsUs > lastDecodedPtsUs) {
-                                val deltaMs = (ptsUs - lastDecodedPtsUs) / 1000.0
-                                if (deltaMs in 6.0..100.0) {
-                                    measuredFrameStepMs = measuredFrameStepMs * 0.7 + deltaMs * 0.3
+                                val deltaUs = (ptsUs - lastDecodedPtsUs).toDouble()
+                                if (deltaUs in 6_000.0..100_000.0) {
+                                    measuredFrameStepUs = measuredFrameStepUs * 0.7 + deltaUs * 0.3
                                 }
                             }
                             lastDecodedPtsUs = ptsUs
-                            resultFrame = DecodedFrame(ptsMs = ptsMs, bitmap = bmp)
-                            pushToWindow(resultFrame)
+                            targetSlot.ptsUs = ptsUs
+                            targetSlot.frameNumber = nextDecodedFrameCounter++
+                            targetSlot.valid = true
+                            commitWriteSlot(targetSlot)
+                            filledSlot = targetSlot
                         }
                     }
 
                     codec.releaseOutputBuffer(outIdx, false)
                     if (isEos) {
                         outputEos = true
+                        newestRingSlot()?.takeIf { it.valid }?.let { backupLastValidSlot.copyFrom(it) }
                     }
-                    if (resultFrame != null) {
-                        return resultFrame
+                    if (filledSlot != null) {
+                        return filledSlot
                     }
                 }
             }
@@ -307,56 +452,59 @@ class SequentialVideoDecoder private constructor(
         return null
     }
 
-    private fun pushToWindow(frame: DecodedFrame) {
-        val oldPinned = lastValidFrame
-        lastValidFrame = frame
-        window.addLast(frame)
+    // ==================== FAST BULK-BUFFER YUV -> ROTATED ARGB EXTRACTION ====================
 
-        while (window.size > MAX_WINDOW_FRAMES) {
-            val evicted = window.removeFirst()
-            if (evicted.bitmap !== lastValidFrame?.bitmap && !evicted.bitmap.isRecycled) {
-                evicted.bitmap.recycle()
-            }
-        }
-        // Recycle previous lastValidFrame if it is no longer inside the active sliding window
-        if (oldPinned != null && oldPinned.bitmap !== frame.bitmap && window.none { it.bitmap === oldPinned.bitmap }) {
-            if (!oldPinned.bitmap.isRecycled) oldPinned.bitmap.recycle()
-        }
-    }
-
-    private fun extractBitmapFromOutputBuffer(outIdx: Int): Bitmap? {
+    private fun extractOutputIntoSlotLocked(outIdx: Int, targetSlot: RingSlot): Boolean {
         val outputFormat = runCatching { codec.getOutputFormat(outIdx) }.getOrNull() ?: codec.outputFormat
         val image = runCatching { codec.getOutputImage(outIdx) }.getOrNull()
         if (image != null) {
             return try {
-                yuvImageToScaledArgbBitmap(image)
+                yuvImageIntoSlotLocked(image, targetSlot)
             } finally {
                 runCatching { image.close() }
             }
         }
-        // Fallback for codecs that expose ByteBuffer instead of Image
-        val buf = runCatching { codec.getOutputBuffer(outIdx) }.getOrNull() ?: return null
-        return yuvByteBufferToScaledArgbBitmap(buf, outputFormat)
+        val buf = runCatching { codec.getOutputBuffer(outIdx) }.getOrNull() ?: return false
+        return yuvByteBufferIntoSlotLocked(buf, outputFormat, targetSlot)
     }
 
-    private fun yuvImageToScaledArgbBitmap(image: Image): Bitmap? {
-        if (image.format != ImageFormat.YUV_420_888 || image.planes.size < 3) return null
+    private fun ensureByteArray(current: ByteArray, minSize: Int): ByteArray {
+        return if (current.size >= minSize) current else ByteArray(minSize)
+    }
+
+    private fun bulkCopyByteBuffer(src: ByteBuffer, scratch: ByteArray): Pair<ByteArray, Int> {
+        val dup = src.duplicate()
+        val len = dup.limit().coerceAtLeast(0)
+        val arr = ensureByteArray(scratch, len)
+        dup.position(0)
+        dup.get(arr, 0, len)
+        return arr to len
+    }
+
+    private fun yuvImageIntoSlotLocked(image: Image, targetSlot: RingSlot): Boolean {
+        if (image.format != ImageFormat.YUV_420_888 || image.planes.size < 3) return false
         val crop: Rect = image.cropRect
         val srcW = crop.width()
         val srcH = crop.height()
-        if (srcW < 2 || srcH < 2) return null
+        if (srcW < 2 || srcH < 2) return false
 
         val scale = (maxDim.toFloat() / max(srcW, srcH)).coerceAtMost(1f)
-        val outW = (srcW * scale).toInt().coerceAtLeast(2)
-        val outH = (srcH * scale).toInt().coerceAtLeast(2)
+        val scaledW = (srcW * scale).toInt().coerceAtLeast(2)
+        val scaledH = (srcH * scale).toInt().coerceAtLeast(2)
+
+        val swapAxes = rotationDeg == 90 || rotationDeg == 270
+        val outW = if (swapAxes) scaledH else scaledW
+        val outH = if (swapAxes) scaledW else scaledH
 
         val yPlane = image.planes[0]
         val uPlane = image.planes[1]
         val vPlane = image.planes[2]
 
-        val yBuf = yPlane.buffer
-        val uBuf = uPlane.buffer
-        val vBuf = vPlane.buffer
+        // Bulk copy direct ByteBuffers into pre-allocated ByteArrays (5x-10x faster than per-pixel JNI get())
+        val (yArr, yLimit) = bulkCopyByteBuffer(yPlane.buffer, scratchYBytes).also { scratchYBytes = it.first }
+        val (uArr, uLimit) = bulkCopyByteBuffer(uPlane.buffer, scratchUBytes).also { scratchUBytes = it.first }
+        val (vArr, vLimit) = bulkCopyByteBuffer(vPlane.buffer, scratchVBytes).also { scratchVBytes = it.first }
+        if (yLimit <= 0 || uLimit <= 0 || vLimit <= 0) return false
 
         val yRowStride = yPlane.rowStride
         val yPixStride = yPlane.pixelStride
@@ -365,134 +513,177 @@ class SequentialVideoDecoder private constructor(
         val vRowStride = vPlane.rowStride
         val vPixStride = vPlane.pixelStride
 
-        val yLimit = yBuf.limit()
-        val uLimit = uBuf.limit()
-        val vLimit = vBuf.limit()
+        val bmp = targetSlot.ensureBuffers(outW, outH)
+        val argb = targetSlot.pixels
 
-        val count = outW * outH
-        var argb = scratchArgb
-        if (argb == null || argb.size < count) {
-            argb = IntArray(count)
-            scratchArgb = argb
-        }
+        val xScale = srcW.toFloat() / scaledW
+        val yScale = srcH.toFloat() / scaledH
+        val cropTop = crop.top
+        val cropLeft = crop.left
+        val maxSy = crop.bottom - 1
+        val maxSx = crop.right - 1
+        val yMaxIdx = yLimit - 1
+        val uMaxIdx = uLimit - 1
+        val vMaxIdx = vLimit - 1
 
-        val xScale = srcW.toFloat() / outW
-        val yScale = srcH.toFloat() / outH
-
-        for (dy in 0 until outH) {
-            val sy = (crop.top + (dy * yScale).toInt()).coerceIn(crop.top, crop.bottom - 1)
+        for (dy in 0 until scaledH) {
+            val sy = (cropTop + (dy * yScale).toInt()).coerceIn(cropTop, maxSy)
             val uvY = sy ushr 1
             val yRowBase = sy * yRowStride
             val uRowBase = uvY * uRowStride
             val vRowBase = uvY * vRowStride
-            val dstRow = dy * outW
 
-            for (dx in 0 until outW) {
-                val sx = (crop.left + (dx * xScale).toInt()).coerceIn(crop.left, crop.right - 1)
+            for (dx in 0 until scaledW) {
+                val sx = (cropLeft + (dx * xScale).toInt()).coerceIn(cropLeft, maxSx)
                 val uvX = sx ushr 1
 
-                val yIdx = (yRowBase + sx * yPixStride).coerceIn(0, yLimit - 1)
-                val uIdx = (uRowBase + uvX * uPixStride).coerceIn(0, uLimit - 1)
-                val vIdx = (vRowBase + uvX * vPixStride).coerceIn(0, vLimit - 1)
+                val yIdx = (yRowBase + sx * yPixStride).coerceIn(0, yMaxIdx)
+                val uIdx = (uRowBase + uvX * uPixStride).coerceIn(0, uMaxIdx)
+                val vIdx = (vRowBase + uvX * vPixStride).coerceIn(0, vMaxIdx)
 
-                val yVal = (yBuf.get(yIdx).toInt() and 0xFF)
-                val uVal = (uBuf.get(uIdx).toInt() and 0xFF) - 128
-                val vVal = (vBuf.get(vIdx).toInt() and 0xFF) - 128
+                val yVal = yArr[yIdx].toInt() and 0xFF
+                val uVal = (uArr[uIdx].toInt() and 0xFF) - 128
+                val vVal = (vArr[vIdx].toInt() and 0xFF) - 128
 
-                // BT.601 full-range fast fixed-point YUV -> RGB with guaranteed opaque alpha (0xFF)
                 val c = (yVal - 16).coerceAtLeast(0) * 298
                 val r = ((c + 409 * vVal + 128) shr 8).coerceIn(0, 255)
                 val g = ((c - 100 * uVal - 208 * vVal + 128) shr 8).coerceIn(0, 255)
                 val b = ((c + 516 * uVal + 128) shr 8).coerceIn(0, 255)
+                val pixel = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
 
-                argb[dstRow + dx] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                // Write directly in rotated orientation (zero extra Bitmap allocation!)
+                val dstIdx = when (rotationDeg) {
+                    90 -> dx * outW + (outW - 1 - dy)
+                    180 -> (outH - 1 - dy) * outW + (outW - 1 - dx)
+                    270 -> (outH - 1 - dx) * outW + dy
+                    else -> dy * outW + dx
+                }
+                argb[dstIdx] = pixel
             }
         }
 
-        val rawBmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
-        rawBmp.setPixels(argb, 0, outW, 0, 0, outW, outH)
-        return applyRotationIfNeeded(rawBmp)
+        bmp.setPixels(argb, 0, outW, 0, 0, outW, outH)
+        return true
     }
 
-    private fun yuvByteBufferToScaledArgbBitmap(buf: java.nio.ByteBuffer, format: MediaFormat): Bitmap? {
+    private fun yuvByteBufferIntoSlotLocked(
+        buf: ByteBuffer,
+        format: MediaFormat,
+        targetSlot: RingSlot
+    ): Boolean {
         val rawW = format.getInteger(MediaFormat.KEY_WIDTH)
         val rawH = format.getInteger(MediaFormat.KEY_HEIGHT)
         val stride = if (format.containsKey(MediaFormat.KEY_STRIDE)) format.getInteger(MediaFormat.KEY_STRIDE) else rawW
-        val sliceH = if (format.containsKey(MediaFormat.KEY_SLICE_HEIGHT)) format.getInteger(MediaFormat.KEY_SLICE_HEIGHT).coerceAtLeast(rawH) else rawH
-        val colorFmt = if (format.containsKey(MediaFormat.KEY_COLOR_FORMAT)) format.getInteger(MediaFormat.KEY_COLOR_FORMAT) else MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar
-        if (rawW < 2 || rawH < 2) return null
+        val sliceH = if (format.containsKey(MediaFormat.KEY_SLICE_HEIGHT)) {
+            format.getInteger(MediaFormat.KEY_SLICE_HEIGHT).coerceAtLeast(rawH)
+        } else rawH
+        val colorFmt = if (format.containsKey(MediaFormat.KEY_COLOR_FORMAT)) {
+            format.getInteger(MediaFormat.KEY_COLOR_FORMAT)
+        } else MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar
+        if (rawW < 2 || rawH < 2) return false
 
         val scale = (maxDim.toFloat() / max(rawW, rawH)).coerceAtMost(1f)
-        val outW = (rawW * scale).toInt().coerceAtLeast(2)
-        val outH = (rawH * scale).toInt().coerceAtLeast(2)
+        val scaledW = (rawW * scale).toInt().coerceAtLeast(2)
+        val scaledH = (rawH * scale).toInt().coerceAtLeast(2)
+        val swapAxes = rotationDeg == 90 || rotationDeg == 270
+        val outW = if (swapAxes) scaledH else scaledW
+        val outH = if (swapAxes) scaledW else scaledH
+
         val semiPlanar = colorFmt == MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar ||
             colorFmt == MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420PackedSemiPlanar
 
-        val limit = buf.limit()
+        val (arr, limit) = bulkCopyByteBuffer(buf, scratchPackedYuvBytes).also { scratchPackedYuvBytes = it.first }
         val ySize = stride * sliceH
-        if (ySize <= 0 || limit < ySize) return null
+        if (ySize <= 0 || limit < ySize) return false
 
-        val count = outW * outH
-        var argb = scratchArgb
-        if (argb == null || argb.size < count) {
-            argb = IntArray(count)
-            scratchArgb = argb
-        }
+        val bmp = targetSlot.ensureBuffers(outW, outH)
+        val argb = targetSlot.pixels
 
-        val xScale = rawW.toFloat() / outW
-        val yScale = rawH.toFloat() / outH
+        val xScale = rawW.toFloat() / scaledW
+        val yScale = rawH.toFloat() / scaledH
         val uvStride = if (semiPlanar) stride else (stride / 2).coerceAtLeast(1)
         val uPlaneOffset = ySize
         val vPlaneOffset = ySize + (uvStride * (sliceH / 2))
+        val maxIdx = limit - 1
 
-        for (dy in 0 until outH) {
+        for (dy in 0 until scaledH) {
             val sy = (dy * yScale).toInt().coerceIn(0, rawH - 1)
             val uvY = sy ushr 1
-            val dstRow = dy * outW
-            for (dx in 0 until outW) {
+            val yRow = sy * stride
+            val uvRow = uvY * uvStride
+            for (dx in 0 until scaledW) {
                 val sx = (dx * xScale).toInt().coerceIn(0, rawW - 1)
                 val uvX = sx ushr 1
-                val yIdx = (sy * stride + sx).coerceIn(0, limit - 1)
-                val yVal = buf.get(yIdx).toInt() and 0xFF
+                val yIdx = (yRow + sx).coerceIn(0, maxIdx)
+                val yVal = arr[yIdx].toInt() and 0xFF
                 val uVal: Int
                 val vVal: Int
                 if (semiPlanar) {
-                    val uvBase = (uPlaneOffset + uvY * uvStride + uvX * 2).coerceIn(0, (limit - 2).coerceAtLeast(0))
-                    uVal = (buf.get(uvBase).toInt() and 0xFF) - 128
-                    vVal = (buf.get((uvBase + 1).coerceAtMost(limit - 1)).toInt() and 0xFF) - 128
+                    val uvBase = (uPlaneOffset + uvRow + uvX * 2).coerceIn(0, (limit - 2).coerceAtLeast(0))
+                    uVal = (arr[uvBase].toInt() and 0xFF) - 128
+                    vVal = (arr[(uvBase + 1).coerceAtMost(maxIdx)].toInt() and 0xFF) - 128
                 } else {
-                    val uIdx = (uPlaneOffset + uvY * uvStride + uvX).coerceIn(0, limit - 1)
-                    val vIdx = (vPlaneOffset + uvY * uvStride + uvX).coerceIn(0, limit - 1)
-                    uVal = (buf.get(uIdx).toInt() and 0xFF) - 128
-                    vVal = (buf.get(vIdx).toInt() and 0xFF) - 128
+                    val uIdx = (uPlaneOffset + uvRow + uvX).coerceIn(0, maxIdx)
+                    val vIdx = (vPlaneOffset + uvRow + uvX).coerceIn(0, maxIdx)
+                    uVal = (arr[uIdx].toInt() and 0xFF) - 128
+                    vVal = (arr[vIdx].toInt() and 0xFF) - 128
                 }
                 val c = (yVal - 16).coerceAtLeast(0) * 298
                 val r = ((c + 409 * vVal + 128) shr 8).coerceIn(0, 255)
                 val g = ((c - 100 * uVal - 208 * vVal + 128) shr 8).coerceIn(0, 255)
                 val b = ((c + 516 * uVal + 128) shr 8).coerceIn(0, 255)
-                argb[dstRow + dx] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                val pixel = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+
+                val dstIdx = when (rotationDeg) {
+                    90 -> dx * outW + (outW - 1 - dy)
+                    180 -> (outH - 1 - dy) * outW + (outW - 1 - dx)
+                    270 -> (outH - 1 - dx) * outW + dy
+                    else -> dy * outW + dx
+                }
+                argb[dstIdx] = pixel
             }
         }
 
-        val rawBmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
-        rawBmp.setPixels(argb, 0, outW, 0, 0, outW, outH)
-        return applyRotationIfNeeded(rawBmp)
-    }
-
-    private fun applyRotationIfNeeded(src: Bitmap): Bitmap {
-        if (rotationDeg == 0) return src
-        val m = Matrix().apply { postRotate(rotationDeg.toFloat()) }
-        val rotated = runCatching {
-            Bitmap.createBitmap(src, 0, 0, src.width, src.height, m, true)
-        }.getOrNull() ?: return src
-        if (rotated !== src && !src.isRecycled) src.recycle()
-        return rotated
+        bmp.setPixels(argb, 0, outW, 0, 0, outW, outH)
+        return true
     }
 
     companion object {
-        private const val MAX_WINDOW_FRAMES = 4
+        const val RING_CAPACITY = 3 // Fixed 3-frame ring buffer: prev, curr, next
+        private const val MAX_SEQUENTIAL_ADVANCE_US = 2_500_000L
         private const val MAX_DECODE_STEPS_PER_CALL = 90
         private const val MAX_SEEK_PREROLL_FRAMES = 220
+
+        /**
+         * Pure-logic ring buffer lookup decision so consecutive sub-frames within [prev, curr, next]
+         * NEVER trigger MediaExtractor.seekTo(), and sequential forward playback advances in place.
+         */
+        fun decideRingAction(
+            targetUs: Long,
+            ringCount: Int,
+            oldestPtsUs: Long,
+            newestPtsUs: Long,
+            outputEos: Boolean,
+            maxSequentialAdvanceUs: Long = MAX_SEQUENTIAL_ADVANCE_US
+        ): RingSeekAction {
+            if (ringCount <= 0 || oldestPtsUs < 0L || newestPtsUs < 0L) {
+                return RingSeekAction.SEEK_REQUIRED
+            }
+            if (targetUs < oldestPtsUs - 1_000L) {
+                return RingSeekAction.SEEK_REQUIRED
+            }
+            if (targetUs <= newestPtsUs + 500L) {
+                return RingSeekAction.HIT_IN_RING
+            }
+            if (outputEos && targetUs >= newestPtsUs) {
+                return RingSeekAction.HIT_IN_RING
+            }
+            return if (targetUs - newestPtsUs <= maxSequentialAdvanceUs) {
+                RingSeekAction.ADVANCE_SEQUENTIAL
+            } else {
+                RingSeekAction.SEEK_REQUIRED
+            }
+        }
 
         fun open(
             context: Context,
@@ -566,7 +757,7 @@ class SequentialVideoDecoder private constructor(
                     durationMs = durationMs,
                     sourceFps = fps,
                     rotationDeg = cleanRot,
-                    maxDim = maxDim.coerceIn(240, 1920)
+                    maxDim = maxDim.coerceIn(240, 3840)
                 )
             } catch (_: Throwable) {
                 runCatching { codec?.stop() }
@@ -579,10 +770,18 @@ class SequentialVideoDecoder private constructor(
         fun copyAsOpaqueArgb8888(src: Bitmap): Bitmap {
             val w = src.width.coerceAtLeast(1)
             val h = src.height.coerceAtLeast(1)
-            val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            val out = TwixtorOpticalFlow.obtainPooledBitmap(w, h)
             val c = Canvas(out)
             c.drawColor(Color.BLACK)
             c.drawBitmap(src, 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG))
+            return out
+        }
+
+        fun copyPixelsToPooledBitmap(pixels: IntArray, width: Int, height: Int): Bitmap {
+            val w = width.coerceAtLeast(1)
+            val h = height.coerceAtLeast(1)
+            val out = TwixtorOpticalFlow.obtainPooledBitmap(w, h)
+            out.setPixels(pixels, 0, w, 0, 0, w, h)
             return out
         }
     }

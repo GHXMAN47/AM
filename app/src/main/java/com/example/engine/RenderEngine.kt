@@ -44,13 +44,26 @@ class RenderEngine(
         useCamera: Boolean = true,
         interactiveFastPath: Boolean = false,
         isExport: Boolean = false,
-        shouldCancel: () -> Boolean = { false }
+        shouldCancel: () -> Boolean = { false },
+        timeUs: Long = timeMs * 1000L,
+        reusableTargetBitmap: Bitmap? = null
     ): Bitmap {
         val w = outWidth.coerceIn(64, 3840)
         val h = outHeight.coerceIn(64, 3840)
         val scaleToProject = w.toFloat() / project.width.coerceAtLeast(1)
 
-        val masterBitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val masterBitmap = if (
+            reusableTargetBitmap != null &&
+            !reusableTargetBitmap.isRecycled &&
+            reusableTargetBitmap.isMutable &&
+            reusableTargetBitmap.config == Bitmap.Config.ARGB_8888 &&
+            reusableTargetBitmap.width == w &&
+            reusableTargetBitmap.height == h
+        ) {
+            reusableTargetBitmap
+        } else {
+            Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        }
         val masterCanvas = Canvas(masterBitmap)
 
         // 1. Background
@@ -93,7 +106,8 @@ class RenderEngine(
                 canvasH = h,
                 interactiveFastPath = interactiveFastPath,
                 isExport = isExport,
-                shouldCancel = shouldCancel
+                shouldCancel = shouldCancel,
+                timeUs = timeUs
             )
         }
 
@@ -139,7 +153,8 @@ class RenderEngine(
         canvasH: Int,
         interactiveFastPath: Boolean = false,
         isExport: Boolean = false,
-        shouldCancel: () -> Boolean = { false }
+        shouldCancel: () -> Boolean = { false },
+        timeUs: Long = timeMs * 1000L
     ) {
         if (shouldCancel()) return
         val world = RiggingSolver.resolveWorldTransform(layer, layerMap, timeMs)
@@ -152,7 +167,8 @@ class RenderEngine(
         val useFullFrameTextExplosion = hasTextExplosion && layer.type == LayerType.TEXT
         val useFullFrameDeepGlow = hasDeepGlow && !hasCopyBg && layer.type != LayerType.GROUP
         val dgPad = if (hasDeepGlow) (min(canvasW, canvasH) * 0.22f).roundToInt().coerceIn(72, 260) else 0
-        val canUseCache = !isExport && !hasCopyBg && proj.dofBlurRadius <= 1.2f && proj.fogFactor <= 0.02f && canvasW <= 1920 && canvasH <= 1920
+        val canUseCache = !isExport && !hasCopyBg && layer.type != LayerType.VIDEO &&
+            proj.dofBlurRadius <= 1.2f && proj.fogFactor <= 0.02f && canvasW <= 1920 && canvasH <= 1920
         val cacheKey = if (canUseCache) layerContentCacheKey(layer, timeMs, scaleToProject, canvasW, canvasH) else null
 
         var fromCache = false
@@ -175,7 +191,8 @@ class RenderEngine(
                     canvasH = canvasH,
                     interactiveFastPath = interactiveFastPath,
                     isExport = isExport,
-                    shouldCancel = shouldCancel
+                    shouldCancel = shouldCancel,
+                    timeUs = timeUs
                 )
                 hasCopyBg -> {
                     // Full-frame buffer so Copy Background samples exact canvas pixels seamlessly
@@ -190,7 +207,8 @@ class RenderEngine(
                             scaleToProject = scaleToProject,
                             fullFrame = true,
                             interactiveFastPath = interactiveFastPath,
-                            isExport = isExport
+                            isExport = isExport,
+                            timeUs = timeUs
                         )
                     }
                 }
@@ -215,7 +233,8 @@ class RenderEngine(
                             scaleToProject = scaleToProject,
                             fullFrame = false,
                             interactiveFastPath = interactiveFastPath,
-                            isExport = isExport
+                            isExport = isExport,
+                            timeUs = timeUs
                         )
                     }
                 }
@@ -235,7 +254,8 @@ class RenderEngine(
                             scaleToProject = scaleToProject,
                             fullFrame = false,
                             interactiveFastPath = interactiveFastPath,
-                            isExport = isExport
+                            isExport = isExport,
+                            timeUs = timeUs
                         )
                     }
                 }
@@ -255,7 +275,8 @@ class RenderEngine(
                             scaleToProject = scaleToProject,
                             fullFrame = false,
                             interactiveFastPath = interactiveFastPath,
-                            isExport = isExport
+                            isExport = isExport,
+                            timeUs = timeUs
                         )
                     }
                 }
@@ -398,7 +419,8 @@ class RenderEngine(
         canvasH: Int,
         interactiveFastPath: Boolean = false,
         isExport: Boolean = false,
-        shouldCancel: () -> Boolean = { false }
+        shouldCancel: () -> Boolean = { false },
+        timeUs: Long = timeMs * 1000L
     ): Bitmap {
         val groupBmp = Bitmap.createBitmap(canvasW, canvasH, Bitmap.Config.ARGB_8888)
         val groupCanvas = Canvas(groupBmp)
@@ -424,7 +446,8 @@ class RenderEngine(
                     canvasH = canvasH,
                     interactiveFastPath = interactiveFastPath,
                     isExport = isExport,
-                    shouldCancel = shouldCancel
+                    shouldCancel = shouldCancel,
+                    timeUs = timeUs
                 )
             }
             return groupBmp
@@ -457,7 +480,8 @@ class RenderEngine(
                 canvasH = canvasH,
                 interactiveFastPath = interactiveFastPath,
                 isExport = isExport,
-                shouldCancel = shouldCancel
+                shouldCancel = shouldCancel,
+                timeUs = timeUs
             )
         }
 
@@ -482,7 +506,8 @@ class RenderEngine(
                 canvasH = canvasH,
                 interactiveFastPath = interactiveFastPath,
                 isExport = isExport,
-                shouldCancel = shouldCancel
+                shouldCancel = shouldCancel,
+                timeUs = timeUs
             )
 
             val xfer = when (group.groupMaskMode) {
@@ -509,7 +534,8 @@ class RenderEngine(
         scaleToProject: Float,
         fullFrame: Boolean,
         interactiveFastPath: Boolean = false,
-        isExport: Boolean = false
+        isExport: Boolean = false,
+        timeUs: Long = timeMs * 1000L
     ) {
         val style = layer.strokeShadowGlow
         val fillPaint = buildFillPaint(layer.fillStyle, timeMs, w, h)
@@ -523,7 +549,7 @@ class RenderEngine(
             }
             canvas.save()
             canvas.translate(style.shadowOffsetX * scaleToProject, style.shadowOffsetY * scaleToProject)
-            drawLayerGeometry(canvas, layer, timeMs, w, h, scaleToProject, shadowPaint, isStroke = false, fullFrame = fullFrame, interactiveFastPath = interactiveFastPath, isExport = isExport)
+            drawLayerGeometry(canvas, layer, timeMs, w, h, scaleToProject, shadowPaint, isStroke = false, fullFrame = fullFrame, interactiveFastPath = interactiveFastPath, isExport = isExport, timeUs = timeUs)
             canvas.restore()
         }
 
@@ -538,11 +564,11 @@ class RenderEngine(
                     strokeCap = Paint.Cap.ROUND
                 }
             }
-            drawLayerGeometry(canvas, layer, timeMs, w, h, scaleToProject, glowPaint, isStroke = layer.type == LayerType.VECTOR_PATH, fullFrame = fullFrame, interactiveFastPath = interactiveFastPath, isExport = isExport)
+            drawLayerGeometry(canvas, layer, timeMs, w, h, scaleToProject, glowPaint, isStroke = layer.type == LayerType.VECTOR_PATH, fullFrame = fullFrame, interactiveFastPath = interactiveFastPath, isExport = isExport, timeUs = timeUs)
         }
 
         // Main Fill / Content
-        drawLayerGeometry(canvas, layer, timeMs, w, h, scaleToProject, fillPaint, isStroke = false, fullFrame = fullFrame, interactiveFastPath = interactiveFastPath, isExport = isExport)
+        drawLayerGeometry(canvas, layer, timeMs, w, h, scaleToProject, fillPaint, isStroke = false, fullFrame = fullFrame, interactiveFastPath = interactiveFastPath, isExport = isExport, timeUs = timeUs)
 
         // Inner Glow
         if (style.innerGlowEnabled && layer.type != LayerType.IMAGE && layer.type != LayerType.VIDEO) {
@@ -551,7 +577,7 @@ class RenderEngine(
                 val rad = (style.innerGlowRadius.evaluate(timeMs) * scaleToProject).coerceAtLeast(2f)
                 maskFilter = BlurMaskFilter(rad, BlurMaskFilter.Blur.INNER)
             }
-            drawLayerGeometry(canvas, layer, timeMs, w, h, scaleToProject, innerPaint, isStroke = false, fullFrame = fullFrame, interactiveFastPath = interactiveFastPath, isExport = isExport)
+            drawLayerGeometry(canvas, layer, timeMs, w, h, scaleToProject, innerPaint, isStroke = false, fullFrame = fullFrame, interactiveFastPath = interactiveFastPath, isExport = isExport, timeUs = timeUs)
         }
 
         // Stroke / Border
@@ -563,7 +589,7 @@ class RenderEngine(
                 strokeCap = Paint.Cap.ROUND
                 strokeJoin = Paint.Join.ROUND
             }
-            drawLayerGeometry(canvas, layer, timeMs, w, h, scaleToProject, strokePaint, isStroke = true, fullFrame = fullFrame, interactiveFastPath = interactiveFastPath, isExport = isExport)
+            drawLayerGeometry(canvas, layer, timeMs, w, h, scaleToProject, strokePaint, isStroke = true, fullFrame = fullFrame, interactiveFastPath = interactiveFastPath, isExport = isExport, timeUs = timeUs)
         }
     }
 
@@ -578,7 +604,8 @@ class RenderEngine(
         isStroke: Boolean,
         fullFrame: Boolean,
         interactiveFastPath: Boolean = false,
-        isExport: Boolean = false
+        isExport: Boolean = false,
+        timeUs: Long = timeMs * 1000L
     ) {
         when (layer.type) {
             LayerType.SHAPE -> {
@@ -637,10 +664,10 @@ class RenderEngine(
             LayerType.VIDEO -> {
                 if (!isStroke) {
                     val md = layer.mediaData
-                    val targetDim = if (interactiveFastPath) {
-                        max(w, h).toInt().coerceIn(360, 640)
-                    } else {
-                        max(w, h).toInt().coerceIn(720, 1920)
+                    val targetDim = when {
+                        isExport -> max(w, h).toInt().coerceIn(720, 3840)
+                        interactiveFastPath -> TwixtorVideoEngine.PROXY_PREVIEW_MAX_DIM
+                        else -> max(w, h).toInt().coerceIn(480, 1280)
                     }
                     val ownedBmp = TwixtorVideoEngine.renderVideoFrameOwned(
                         mediaCache = mediaCache,
@@ -648,11 +675,12 @@ class RenderEngine(
                         timeMs = timeMs,
                         targetMaxDim = targetDim,
                         fastDraft = interactiveFastPath && !isExport,
-                        isExport = isExport
+                        isExport = isExport,
+                        timeUs = timeUs
                     )
                     if (ownedBmp != null) {
                         drawMediaBitmapWithCropAndFlip(canvas, ownedBmp, md, w, h)
-                        ownedBmp.recycle()
+                        TwixtorVideoEngine.releaseVideoFrame(ownedBmp)
                     } else {
                         drawMissingMediaCard(canvas, w, h, md?.displayName?.ifBlank { "MISSING VIDEO" } ?: "MISSING VIDEO")
                     }

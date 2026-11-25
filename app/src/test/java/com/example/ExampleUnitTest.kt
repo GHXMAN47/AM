@@ -952,6 +952,99 @@ class ExampleUnitTest {
       3
     )
   }
+
+  @Test
+  fun twixtorZeroStutter_ringBuffer_proxyVsExport_exactSubFrameAndLinear60fpsTimestamps() {
+    // 1. Sequential 3-frame ring buffer zero-seek decisions
+    assertEquals(3, com.example.engine.SequentialVideoDecoder.RING_CAPACITY)
+    assertEquals(
+      com.example.engine.RingSeekAction.SEEK_REQUIRED,
+      com.example.engine.SequentialVideoDecoder.decideRingAction(
+        targetUs = 0L, ringCount = 0, oldestPtsUs = -1L, newestPtsUs = -1L, outputEos = false
+      )
+    )
+    // Active 3-frame ring covering [33_333us, 66_666us, 100_000us]: consecutive 60fps sub-frames hit ring with ZERO seeks
+    for (subUs in listOf(33_333L, 41_666L, 50_000L, 66_666L, 75_000L, 91_666L, 100_000L)) {
+      assertEquals(
+        "Sub-frame at ${subUs}us must hit 3-frame ring buffer without seeking",
+        com.example.engine.RingSeekAction.HIT_IN_RING,
+        com.example.engine.SequentialVideoDecoder.decideRingAction(
+          targetUs = subUs, ringCount = 3, oldestPtsUs = 33_333L, newestPtsUs = 100_000L, outputEos = false
+        )
+      )
+    }
+    // Advancing just past next slot advances sequentially (ZERO seeks!)
+    assertEquals(
+      com.example.engine.RingSeekAction.ADVANCE_SEQUENTIAL,
+      com.example.engine.SequentialVideoDecoder.decideRingAction(
+        targetUs = 133_333L, ringCount = 3, oldestPtsUs = 33_333L, newestPtsUs = 100_000L, outputEos = false
+      )
+    )
+    // Backward scrub before oldest slot or large forward jump triggers seek
+    assertEquals(
+      com.example.engine.RingSeekAction.SEEK_REQUIRED,
+      com.example.engine.SequentialVideoDecoder.decideRingAction(
+        targetUs = 10_000L, ringCount = 3, oldestPtsUs = 33_333L, newestPtsUs = 100_000L, outputEos = false
+      )
+    )
+    assertEquals(
+      com.example.engine.RingSeekAction.SEEK_REQUIRED,
+      com.example.engine.SequentialVideoDecoder.decideRingAction(
+        targetUs = 4_000_000L, ringCount = 3, oldestPtsUs = 33_333L, newestPtsUs = 100_000L, outputEos = false
+      )
+    )
+    // At EOS, end-of-clip holds last valid frame inside ring (zero black screen)
+    assertEquals(
+      com.example.engine.RingSeekAction.HIT_IN_RING,
+      com.example.engine.SequentialVideoDecoder.decideRingAction(
+        targetUs = 4_999_000L, ringCount = 3, oldestPtsUs = 4_900_000L, newestPtsUs = 4_966_666L, outputEos = true
+      )
+    )
+
+    // 2. Fast 480p proxy for live preview vs full 720p / 1080p / 4K for export
+    assertEquals(480, com.example.engine.TwixtorVideoEngine.PROXY_PREVIEW_MAX_DIM)
+    assertEquals(480, com.example.engine.TwixtorVideoEngine.resolveWorkingMaxDim(1080, isExport = false))
+    assertEquals(480, com.example.engine.TwixtorVideoEngine.resolveWorkingMaxDim(3840, isExport = false))
+    assertEquals(1280, com.example.engine.TwixtorVideoEngine.resolveWorkingMaxDim(1280, isExport = true))
+    assertEquals(1920, com.example.engine.TwixtorVideoEngine.resolveWorkingMaxDim(1920, isExport = true))
+    assertEquals(3840, com.example.engine.TwixtorVideoEngine.resolveWorkingMaxDim(3840, isExport = true))
+
+    // 3. Strictly linear 60fps presentation timestamps: frameIndex * 1_000_000L / 60L
+    val ptsList = (0..60).map { idx -> com.example.engine.ExportEngine.computeLinearPresentationTimeUs(idx, 60) }
+    assertEquals(0L, ptsList[0])
+    assertEquals(16_666L, ptsList[1])
+    assertEquals(33_333L, ptsList[2])
+    assertEquals(50_000L, ptsList[3])
+    assertEquals(1_000_000L, ptsList[60])
+    assertTrue("60fps timestamps must be strictly increasing", ptsList.zipWithNext().all { (a, b) -> b > a })
+
+    // 4. Exact sub-frame floating-point math across 0.25x slow-mo at 60fps (30fps source -> 8 sub-frames per source frame)
+    val clip = com.example.model.LayerNode(
+      name = "SlowClip",
+      type = com.example.model.LayerType.VIDEO,
+      startTimeMs = 0L,
+      endTimeMs = 20_000L,
+      mediaData = com.example.model.MediaLayerData(mediaDurationMs = 5000L, speed = 0.25f, twixtorSmooth = true)
+    )
+    val srcFrameDurUs = 1_000_000.0 / 30.0
+    val subPositions = (0 until 9).map { frameIdx ->
+      val outPtsUs = com.example.engine.ExportEngine.computeLinearPresentationTimeUs(frameIdx, 60)
+      val sample = com.example.engine.TwixtorVideoEngine.resolveSourceTimestampUs(clip, outPtsUs, 5000L, 30f)
+      com.example.engine.TwixtorVideoEngine.computeSubFramePosition(sample.sourceTimeUs, 5_000_000.0, srcFrameDurUs)
+    }
+    // Frames 0..7 all share baseFrameIndex == 0 with strictly increasing alphas 0.000, 0.125, 0.250, ..., 0.875
+    for (i in 0 until 8) {
+      assertEquals("Sub-frame $i should stay on base frame 0", 0L, subPositions[i].baseFrameIndex)
+      assertEquals("Sub-frame $i exact alpha", i * 0.125f, subPositions[i].alpha, 0.002f)
+    }
+    // Frame 8 lands cleanly on baseFrameIndex == 1 with alpha == 0.0 (zero skipped or duplicated frames!)
+    assertEquals(1L, subPositions[8].baseFrameIndex)
+    assertEquals(0.0f, subPositions[8].alpha, 0.002f)
+
+    // End-of-clip strictly clamped to [0, durationUs - frameDurationUs]
+    val endPos = com.example.engine.TwixtorVideoEngine.computeSubFramePosition(9_999_999.0, 5_000_000.0, srcFrameDurUs)
+    assertTrue("End sourceTimeUs must clamp strictly below durationUs", endPos.clampedSourceTimeUs <= 5_000_000.0 - srcFrameDurUs + 1.0)
+  }
 }
 
 

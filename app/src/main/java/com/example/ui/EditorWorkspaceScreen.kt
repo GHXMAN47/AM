@@ -114,17 +114,15 @@ fun EditorWorkspaceScreen(
         }
     }
 
-    // Real-time playback loop locked to Compose frame clock
+    // Real-time playback loop locked to Compose frame clock with microsecond precision (zero ms drift)
     LaunchedEffect(state.isPlaying, project.durationMs) {
         if (!state.isPlaying) return@LaunchedEffect
         var lastNanos = withFrameNanos { it }
         while (true) {
             val now = withFrameNanos { it }
-            val dtMs = ((now - lastNanos) / 1_000_000L).coerceIn(0L, 100L)
+            val dtUs = ((now - lastNanos) / 1_000L).coerceIn(0L, 100_000L)
             lastNanos = now
-            val next = (viewModel.uiState.value.playheadMs + dtMs)
-            val wrapped = if (next >= project.durationMs) 0L else next
-            viewModel.setPlayhead(wrapped, snapToBookmarks = false)
+            viewModel.advancePlaybackByUs(dtUs)
         }
     }
 

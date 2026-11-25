@@ -215,6 +215,150 @@ class MediaCache(private val context: Context) {
     }
 
     /**
+     * Zero-copy 3-frame ring-buffer optical-flow synthesis path for Twixtor preview & 60fps export.
+     *
+     * Reads pre-decoded IntArray pixel buffers directly from [SequentialVideoDecoder]'s 3-frame ring
+     * buffer (prev, curr, next) and reuses cached flow vectors & pooled output bitmaps — eliminating
+     * repeated seeks, per-sub-frame bitmap cloning, getPixels() overhead, and GC pauses.
+     *
+     * Caller should return the returned Bitmap via [TwixtorOpticalFlow.recycleOrPoolBitmap].
+     */
+    fun synthesizeAdjacentVideoFramePooled(
+        uriString: String,
+        targetTimeUs: Double,
+        maxDim: Int,
+        isExport: Boolean,
+        frameInterp: Int = 2,
+        motionSensitivity: Float = 0.80f,
+        contrastEdgePrep: Boolean = false,
+        motionBlurEnabled: Boolean = true,
+        motionBlurAmount: Float = 0.50f,
+        speedRatio: Float = 0.50f
+    ): Bitmap? {
+        if (uriString.isBlank()) return null
+        val clampedMax = maxDim.coerceIn(240, if (isExport) 3840 else 1920)
+        val info = getOrProbeVideoInfo(uriString)
+
+        val decoder = if (isExport) {
+            getOrOpenExportDecoder(uriString, clampedMax, info)
+        } else {
+            getOrOpenPreviewDecoder(uriString, clampedMax, info)
+        }
+
+        if (decoder != null) {
+            videoFpsCache[uriString] = decoder.sourceFps
+            val targetUsLong = targetTimeUs.roundToLong().coerceAtLeast(0L)
+            val synthesized = runCatching {
+                decoder.withBracketingSlots(targetUsLong) { slotA, slotB ->
+                    if (!slotA.valid || slotA.width < 2 || slotA.height < 2) return@withBracketingSlots null
+
+                    val validB = slotB?.takeIf {
+                        it.valid && it !== slotA && it.width == slotA.width && it.height == slotA.height
+                    }
+
+                    // End-of-clip or nearest mode -> hold Frame A cleanly via pooled bitmap (NEVER black!)
+                    if (frameInterp == 0 || validB == null) {
+                        return@withBracketingSlots SequentialVideoDecoder.copyPixelsToPooledBitmap(
+                            slotA.pixels, slotA.width, slotA.height
+                        )
+                    }
+
+                    // Exact floating-point sub-frame blend factor alpha in [0, 1]
+                    val spanUs = (validB.ptsUs - slotA.ptsUs).toDouble()
+                    val alpha = if (spanUs > 100.0) {
+                        ((targetTimeUs - slotA.ptsUs.toDouble()) / spanUs).toFloat().coerceIn(0f, 1f)
+                    } else {
+                        val frameDurUs = decoder.frameDurationUs.coerceAtLeast(1_000.0)
+                        val exactFrame = targetTimeUs / frameDurUs
+                        (exactFrame - floor(exactFrame)).toFloat().coerceIn(0f, 1f)
+                    }
+
+                    if (alpha < 0.012f && !motionBlurEnabled) {
+                        return@withBracketingSlots SequentialVideoDecoder.copyPixelsToPooledBitmap(
+                            slotA.pixels, slotA.width, slotA.height
+                        )
+                    }
+                    if (alpha > 0.988f && !motionBlurEnabled) {
+                        return@withBracketingSlots SequentialVideoDecoder.copyPixelsToPooledBitmap(
+                            validB.pixels, validB.width, validB.height
+                        )
+                    }
+
+                    val pairCacheKey = "$uriString:${slotA.ptsUs}:${validB.ptsUs}"
+                    TwixtorOpticalFlow.synthesizeFromPixels(
+                        pxA = slotA.pixels,
+                        pxB = validB.pixels,
+                        w = slotA.width,
+                        h = slotA.height,
+                        alpha = alpha,
+                        pairCacheKey = pairCacheKey,
+                        motionSensitivity = motionSensitivity,
+                        contrastEdgePrep = contrastEdgePrep,
+                        motionBlurEnabled = motionBlurEnabled,
+                        motionBlurAmount = motionBlurAmount,
+                        speedRatio = speedRatio,
+                        isProxyPreview = !isExport
+                    )
+                }
+            }.getOrNull()
+
+            if (synthesized != null) return synthesized
+
+            // Hold last valid frame cleanly if decoder hit EOS
+            decoder.getLastValidBitmap()?.let { lastBmp ->
+                return SequentialVideoDecoder.copyAsOpaqueArgb8888(lastBmp)
+            }
+        }
+
+        // Fallback path if MediaCodec could not decode this container/codec
+        val bracket = getAdjacentVideoFramesOwned(
+            uriString = uriString,
+            targetTimeMs = targetTimeUs / 1000.0,
+            maxDim = clampedMax,
+            isExport = isExport
+        ) ?: return null
+
+        val bmpA = bracket.bitmapA
+        val bmpB = bracket.bitmapB
+        if (frameInterp == 0 ||
+            bmpB == null ||
+            bmpB === bmpA ||
+            bmpA.isRecycled ||
+            bmpB.isRecycled ||
+            bmpA.width != bmpB.width ||
+            bmpA.height != bmpB.height
+        ) {
+            if (bmpB != null && bmpB !== bmpA) TwixtorOpticalFlow.recycleOrPoolBitmap(bmpB)
+            return bmpA
+        }
+
+        val spanMs = (bracket.ptsBMs - bracket.ptsAMs).coerceAtLeast(1.0)
+        val alpha = (((targetTimeUs / 1000.0) - bracket.ptsAMs) / spanMs).toFloat().coerceIn(0f, 1f)
+        val pairCacheKey = "$uriString:${bracket.ptsAMs.roundToLong()}:${bracket.ptsBMs.roundToLong()}"
+        var out: Bitmap? = null
+        try {
+            out = runCatching {
+                TwixtorOpticalFlow.synthesizeFrame(
+                    bmpA = bmpA,
+                    bmpB = bmpB,
+                    alpha = alpha,
+                    pairCacheKey = pairCacheKey,
+                    motionSensitivity = motionSensitivity,
+                    contrastEdgePrep = contrastEdgePrep,
+                    motionBlurEnabled = motionBlurEnabled,
+                    motionBlurAmount = motionBlurAmount,
+                    speedRatio = speedRatio,
+                    fastDraft = !isExport
+                )
+            }.getOrNull()
+            return out ?: bmpA
+        } finally {
+            TwixtorOpticalFlow.recycleOrPoolBitmap(bmpB)
+            if (out != null) TwixtorOpticalFlow.recycleOrPoolBitmap(bmpA)
+        }
+    }
+
+    /**
      * Returns an owned adjacent bracketing pair (Frame A <= targetTimeMs <= Frame B) decoded
      * sequentially via MediaCodec (with frame-accurate OPTION_CLOSEST fallback).
      * Strictly clamps end-of-clip requests and holds the last valid decoded frame so
@@ -227,7 +371,7 @@ class MediaCache(private val context: Context) {
         isExport: Boolean
     ): VideoFrameBracketOwned? {
         if (uriString.isBlank()) return null
-        val clampedMax = maxDim.coerceIn(240, if (isExport) 2160 else 1920)
+        val clampedMax = maxDim.coerceIn(240, if (isExport) 3840 else 1920)
         val info = getOrProbeVideoInfo(uriString)
 
         // 1. Primary path: Sequential MediaExtractor + MediaCodec frame-accurate decoder
@@ -340,7 +484,7 @@ class MediaCache(private val context: Context) {
      */
     fun getExportVideoFrame(uriString: String, mediaTimeMs: Long, maxDim: Int = 1920): Bitmap? {
         if (uriString.isBlank()) return null
-        val clampedMax = maxDim.coerceIn(240, 2160)
+        val clampedMax = maxDim.coerceIn(240, 3840)
         val info = getOrProbeVideoInfo(uriString)
         val srcFps = getVideoSourceFps(uriString)
         val frameDurMs = (1000.0 / srcFps).roundToLong().coerceIn(16L, 50L)
@@ -348,15 +492,22 @@ class MediaCache(private val context: Context) {
         val safeMaxMs = (maxValidMs - frameDurMs).coerceAtLeast(0L)
         val safeMs = mediaTimeMs.coerceIn(0L, safeMaxMs)
 
-        // 1. Sequential MediaCodec frame-accurate decoder
+        // 1. Sequential MediaCodec 3-frame ring-buffer decoder (zero redundant seeks & pooled output)
         val decoder = getOrOpenExportDecoder(uriString, clampedMax, info)
         if (decoder != null) {
-            val frame = runCatching { decoder.getNearestFrame(safeMs.toDouble()) }.getOrNull()
-            val bmp = frame?.bitmap?.takeIf { !it.isRecycled } ?: decoder.getLastValidBitmap()
-            if (bmp != null) {
-                val owned = SequentialVideoDecoder.copyAsOpaqueArgb8888(bmp)
-                updateExportLastValidFrame(uriString, owned)
-                return owned
+            val targetUs = safeMs * 1000L
+            val pooled = runCatching {
+                decoder.withBracketingSlots(targetUs) { slotA, slotB ->
+                    val chosen = if (slotB != null && slotB.valid &&
+                        abs(targetUs - slotB.ptsUs) < abs(targetUs - slotA.ptsUs)
+                    ) slotB else slotA
+                    if (!chosen.valid || chosen.width < 1 || chosen.height < 1) return@withBracketingSlots null
+                    SequentialVideoDecoder.copyPixelsToPooledBitmap(chosen.pixels, chosen.width, chosen.height)
+                }
+            }.getOrNull()
+            if (pooled != null) return pooled
+            decoder.getLastValidBitmap()?.let { lastBmp ->
+                return SequentialVideoDecoder.copyAsOpaqueArgb8888(lastBmp)
             }
         }
 
@@ -573,8 +724,13 @@ class MediaCache(private val context: Context) {
         maxDim: Int,
         info: MediaMetadataInfo?
     ): SequentialVideoDecoder? {
-        // Bucket preview decoder maxDim so minor viewport changes don't churn codecs
-        val bucketDim = if (maxDim <= 540) 540 else 960
+        // Bucket preview decoder maxDim: exact 480p fast proxy for live Twixtor playback,
+        // 960p for high-detail static preview — avoids codec churn on minor viewport changes.
+        val bucketDim = when {
+            maxDim <= 480 -> 480
+            maxDim <= 640 -> 540
+            else -> 960
+        }
         val key = "$uriString@$bucketDim"
         return synchronized(previewDecoderLock) {
             if (key in previewDecoderFailed) return@synchronized null

@@ -79,12 +79,12 @@ class ExportEngine(
         val q = quality.coerceIn(0.1f, 1f)
         val (rawW, rawH) = project.aspectRatio.resolveDimensions(resolution)
 
-        // Align to multiples of 16 for H.264 compatibility while staying memory-safe on mobile
+        // Align to multiples of 16 for H.264 compatibility; allow full 720p / 1080p / 4K for MP4 export
         val capLongEdge = when (format) {
             ExportFormat.ANIMATED_GIF -> (320 + (q * 220f)).roundToInt().coerceIn(320, 540)
-            ExportFormat.MP4_VIDEO -> min(max(rawW, rawH), 1920)
+            ExportFormat.MP4_VIDEO -> min(max(rawW, rawH), 3840)
             ExportFormat.PNG_SEQUENCE -> min(max(rawW, rawH), 1280)
-            ExportFormat.STILL_FRAME -> min(max(rawW, rawH), 2160)
+            ExportFormat.STILL_FRAME -> min(max(rawW, rawH), 3840)
         }
         val scale = if (max(rawW, rawH) > capLongEdge) capLongEdge.toFloat() / max(rawW, rawH) else 1f
         val width = (((rawW * scale).toInt() / 16) * 16).coerceAtLeast(64)
@@ -327,12 +327,12 @@ class ExportEngine(
         val posterFile = File(exportCacheDir, "poster_mp4_$stamp.png")
 
         val baseBitrate = (w.toLong() * h.toLong() * (safeFps / 30f)).toLong()
-        val bitrate = (baseBitrate * (2.5f + quality * 9.5f)).toInt().coerceIn(1_500_000, 24_000_000)
+        val bitrate = (baseBitrate * (2.5f + quality * 9.5f)).toInt().coerceIn(1_500_000, 48_000_000)
 
-        // Pick a ByteBuffer YUV420 color format supported by the device's H.264 encoder so we pass exact
-        // deterministic presentationTimeUs instead of wall-clock Surface.unlockCanvasAndPost() timestamps!
-        val (encoderName, chosenColorFormat) = selectYuv420AvcEncoder()
-        val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h).apply {
+        // Pick a ByteBuffer YUV420 H.264 encoder supporting the target resolution (720p/1080p/4K)
+        // and pass strictly linear presentationTimeUs (frameIndex * 1_000_000L / safeFps).
+        val (encoderName, chosenColorFormat, encW, encH) = selectYuv420AvcEncoder(w, h)
+        val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, encW, encH).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, chosenColorFormat)
             setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
             setInteger(MediaFormat.KEY_FRAME_RATE, safeFps)
@@ -349,8 +349,13 @@ class ExportEngine(
         var muxerStarted = false
         var lastMuxedPtsUs = -1L
         val bufferInfo = MediaCodec.BufferInfo()
-        val argbPixels = IntArray(w * h)
-        val yuvFrameSize = (w * h * 3) / 2
+
+        // Pre-allocated reusable export frame buffers (eliminates per-frame GC pauses during 60fps export)
+        val reusableMasterBmp = Bitmap.createBitmap(encW, encH, Bitmap.Config.ARGB_8888)
+        val argbPixels = IntArray(encW * encH)
+        val yuvFrameSize = (encW * encH * 3) / 2
+        val yRowScratch = ByteArray(encW)
+        val yuvByteScratch = ByteArray(yuvFrameSize)
         val isSemiPlanarFallback = chosenColorFormat == MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar
 
         renderEngine.beginExportSession()
@@ -383,7 +388,7 @@ class ExportEngine(
                             if (!isCodecConfig && bufferInfo.size > 0 && muxerStarted) {
                                 val encoded = codec.getOutputBuffer(outIdx)
                                 if (encoded != null) {
-                                    // Guarantee strictly monotonic muxer PTS so players never stall or jump
+                                    // Guarantee strictly monotonic linear muxer PTS so players never stall or jump
                                     val safePts = if (bufferInfo.presentationTimeUs <= lastMuxedPtsUs) {
                                         lastMuxedPtsUs + 1L
                                     } else {
@@ -414,31 +419,34 @@ class ExportEngine(
 
             for (frameIndex in 0 until totalFrames) {
                 coroutineContext.ensureActive()
-                // Exact deterministic frame time & strictly monotonic PTS in microseconds
-                val frameTimeMs = (frameIndex.toLong() * 1000L) / safeFps
-                val presentationTimeUs = (frameIndex.toLong() * 1_000_000L) / safeFps
+                // Strictly linear presentation timestamp (frameIndex * 1_000_000L / 60L at 60fps)
+                // passed at exact microsecond precision into RenderEngine / TwixtorVideoEngine.
+                val presentationTimeUs = computeLinearPresentationTimeUs(frameIndex, safeFps)
+                val frameTimeMs = presentationTimeUs / 1000L
                 onProgress(
                     (frameIndex + 1).toFloat() / totalFrames,
                     frameIndex + 1,
                     totalFrames,
-                    "Encoding H.264 MP4 (${w}×${h} · ${safeFps}fps)..."
+                    "Encoding H.264 MP4 (${encW}×${encH} · ${safeFps}fps)..."
                 )
 
                 val bmp = renderEngine.renderFrame(
                     project = project,
                     timeMs = frameTimeMs,
-                    outWidth = w,
-                    outHeight = h,
+                    outWidth = encW,
+                    outHeight = encH,
                     drawTransparentChecker = false,
-                    isExport = true
+                    isExport = true,
+                    timeUs = presentationTimeUs,
+                    reusableTargetBitmap = reusableMasterBmp
                 )
                 try {
                     if (frameIndex == 0) {
                         FileOutputStream(posterFile).use { pf -> bmp.compress(Bitmap.CompressFormat.PNG, 92, pf) }
                     }
-                    bmp.getPixels(argbPixels, 0, w, 0, 0, w, h)
+                    bmp.getPixels(argbPixels, 0, encW, 0, 0, encW, encH)
                 } finally {
-                    if (!bmp.isRecycled) bmp.recycle()
+                    if (bmp !== reusableMasterBmp && !bmp.isRecycled) bmp.recycle()
                 }
 
                 val inIdx = dequeueInputWithDrain()
@@ -450,7 +458,7 @@ class ExportEngine(
 
                 val bytesQueued: Int = if (inputImage != null) {
                     try {
-                        writeArgbToYuv420Image(argbPixels, w, h, inputImage)
+                        writeArgbToYuv420Image(argbPixels, encW, encH, inputImage, yRowScratch)
                         yuvFrameSize
                     } finally {
                         inputImage.close()
@@ -459,7 +467,7 @@ class ExportEngine(
                     val inBuf = codec.getInputBuffer(inIdx)
                         ?: error("Video encoder returned null input buffer")
                     inBuf.clear()
-                    writeArgbToYuv420ByteBuffer(argbPixels, w, h, inBuf, semiPlanar = isSemiPlanarFallback)
+                    writeArgbToYuv420ByteBuffer(argbPixels, encW, encH, inBuf, yuvByteScratch, semiPlanar = isSemiPlanarFallback)
                     yuvFrameSize
                 }
 
@@ -467,15 +475,16 @@ class ExportEngine(
                 drainOutput(waitForEos = false)
             }
 
-            // Signal End-Of-Stream cleanly with deterministic final PTS and drain all remaining frames
+            // Signal End-Of-Stream cleanly with deterministic final linear PTS and drain remaining frames
             val eosIdx = dequeueInputWithDrain()
             if (eosIdx >= 0) {
-                val endPtsUs = (totalFrames.toLong() * 1_000_000L) / safeFps
+                val endPtsUs = computeLinearPresentationTimeUs(totalFrames, safeFps)
                 codec.queueInputBuffer(eosIdx, 0, 0, endPtsUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
             }
             drainOutput(waitForEos = true)
         } finally {
             renderEngine.endExportSession()
+            if (!reusableMasterBmp.isRecycled) reusableMasterBmp.recycle()
             runCatching { codec.stop(); codec.release() }
             if (muxerStarted) runCatching { muxer.stop() }
             runCatching { muxer.release() }
@@ -490,8 +499,8 @@ class ExportEngine(
             localPreviewPath = outFile.absolutePath,
             previewPosterPath = posterFile.absolutePath,
             mimeType = ExportFormat.MP4_VIDEO.mimeType,
-            width = w,
-            height = h,
+            width = encW,
+            height = encH,
             fps = safeFps,
             durationMs = project.durationMs,
             frameCount = totalFrames,
@@ -500,11 +509,19 @@ class ExportEngine(
         )
     }
 
+    private data class SelectedAvcEncoder(
+        val name: String?,
+        val colorFormat: Int,
+        val safeWidth: Int,
+        val safeHeight: Int
+    )
+
     /**
-     * Queries device H.264/AVC encoders to pick the highest-compatibility YUV420 ByteBuffer color format
-     * (preferring COLOR_FormatYUV420Flexible -> SemiPlanar NV12 -> Planar I420).
+     * Queries device H.264/AVC encoders to pick the highest-compatibility YUV420 ByteBuffer encoder
+     * that supports the requested target resolution (720p, 1080p, or 4K), clamping safely if hardware
+     * codec limits fall below 4K so configure() never crashes.
      */
-    private fun selectYuv420AvcEncoder(): Pair<String?, Int> {
+    private fun selectYuv420AvcEncoder(reqW: Int, reqH: Int): SelectedAvcEncoder {
         val preferredFormats = intArrayOf(
             MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible,
             MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar,
@@ -512,31 +529,60 @@ class ExportEngine(
         )
         runCatching {
             val codecList = MediaCodecList(MediaCodecList.REGULAR_CODECS)
-            // Prefer hardware encoders first, then software fallback
             val avcEncoders = codecList.codecInfos.filter { info ->
                 info.isEncoder && info.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_VIDEO_AVC, ignoreCase = true) }
             }.sortedBy { info ->
                 val n = info.name.lowercase()
                 if (n.startsWith("omx.google.") || n.startsWith("c2.android.")) 1 else 0
             }
+
+            // First pass: prefer an encoder that natively supports full requested dimensions (e.g., 4K)
             for (info in avcEncoders) {
                 val caps = runCatching { info.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC) }.getOrNull() ?: continue
+                val vc = caps.videoCapabilities
+                val fits = vc == null || vc.isSizeSupported(reqW, reqH)
+                if (!fits) continue
                 for (pref in preferredFormats) {
                     if (caps.colorFormats.contains(pref)) {
-                        return info.name to pref
+                        return SelectedAvcEncoder(info.name, pref, reqW, reqH)
+                    }
+                }
+            }
+
+            // Second pass: fit requested aspect ratio cleanly inside the first compatible encoder's max range
+            for (info in avcEncoders) {
+                val caps = runCatching { info.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC) }.getOrNull() ?: continue
+                val vc = caps.videoCapabilities
+                var fitW = reqW
+                var fitH = reqH
+                if (vc != null && !vc.isSizeSupported(fitW, fitH)) {
+                    val maxW = vc.supportedWidths.upper
+                    val maxH = vc.supportedHeights.upper
+                    val scale = min(maxW.toFloat() / reqW, maxH.toFloat() / reqH).coerceAtMost(1f)
+                    fitW = (((reqW * scale).toInt() / 16) * 16).coerceAtLeast(64)
+                    fitH = (((reqH * scale).toInt() / 16) * 16).coerceAtLeast(64)
+                }
+                for (pref in preferredFormats) {
+                    if (caps.colorFormats.contains(pref)) {
+                        return SelectedAvcEncoder(info.name, pref, fitW, fitH)
                     }
                 }
             }
         }
-        return null to MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible
+        return SelectedAvcEncoder(null, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible, reqW, reqH)
     }
 
     /**
      * Converts packed ARGB_8888 pixels into an Android MediaCodec YUV_420_888 [Image],
-     * strictly honoring each plane's exact [rowStride] and [pixelStride] so both NV12 and I420 hardware
-     * encoders receive distortion-free, crisp colors.
+     * using pre-allocated [yRowScratch] for bulk row writes when pixelStride == 1 (fast & zero GC).
      */
-    private fun writeArgbToYuv420Image(argb: IntArray, width: Int, height: Int, image: Image) {
+    private fun writeArgbToYuv420Image(
+        argb: IntArray,
+        width: Int,
+        height: Int,
+        image: Image,
+        yRowScratch: ByteArray
+    ) {
         val planes = image.planes
         val yPlane = planes[0]
         val uPlane = planes[1]
@@ -552,6 +598,7 @@ class ExportEngine(
         val uPixelStride = uPlane.pixelStride
         val vRowStride = vPlane.rowStride
         val vPixelStride = vPlane.pixelStride
+        val canBulkY = yPixelStride == 1 && yRowScratch.size >= width
 
         var idx = 0
         for (j in 0 until height) {
@@ -567,31 +614,42 @@ class ExportEngine(
                 val g = (px ushr 8) and 0xFF
                 val b = px and 0xFF
 
-                val yVal = (((66 * r + 129 * g + 25 * b + 128) shr 8) + 16).coerceIn(0, 255)
-                yBuf.put(yRowOffset + i * yPixelStride, yVal.toByte())
+                val yVal = (((66 * r + 129 * g + 25 * b + 128) shr 8) + 16).coerceIn(0, 255).toByte()
+                if (canBulkY) {
+                    yRowScratch[i] = yVal
+                } else {
+                    yBuf.put(yRowOffset + i * yPixelStride, yVal)
+                }
 
                 if (sampleChromaRow && (i and 1) == 0) {
                     val uvCol = i shr 1
-                    val uVal = (((-38 * r - 74 * g + 112 * b + 128) shr 8) + 128).coerceIn(0, 255)
-                    val vVal = (((112 * r - 94 * g - 18 * b + 128) shr 8) + 128).coerceIn(0, 255)
-                    uBuf.put(uRowOffset + uvCol * uPixelStride, uVal.toByte())
-                    vBuf.put(vRowOffset + uvCol * vPixelStride, vVal.toByte())
+                    val uVal = (((-38 * r - 74 * g + 112 * b + 128) shr 8) + 128).coerceIn(0, 255).toByte()
+                    val vVal = (((112 * r - 94 * g - 18 * b + 128) shr 8) + 128).coerceIn(0, 255).toByte()
+                    uBuf.put(uRowOffset + uvCol * uPixelStride, uVal)
+                    vBuf.put(vRowOffset + uvCol * vPixelStride, vVal)
                 }
+            }
+            if (canBulkY) {
+                yBuf.position(yRowOffset)
+                yBuf.put(yRowScratch, 0, width)
             }
         }
     }
 
     /**
-     * Fallback tightly-packed YUV420 ByteBuffer converter supporting both NV12 (SemiPlanar) and I420 (Planar).
+     * Fallback tightly-packed YUV420 ByteBuffer converter using pre-allocated [yuvScratch]
+     * for a single bulk JNI transfer into [dst] (NV12 SemiPlanar or I420 Planar).
      */
     private fun writeArgbToYuv420ByteBuffer(
         argb: IntArray,
         width: Int,
         height: Int,
         dst: ByteBuffer,
+        yuvScratch: ByteArray,
         semiPlanar: Boolean
     ) {
         val frameSize = width * height
+        val totalBytes = (frameSize * 3) / 2
         val chromaPlaneSize = frameSize / 4
         var yIndex = 0
         var uvIndex = frameSize
@@ -607,24 +665,26 @@ class ExportEngine(
                 val g = (px ushr 8) and 0xFF
                 val b = px and 0xFF
 
-                val yVal = (((66 * r + 129 * g + 25 * b + 128) shr 8) + 16).coerceIn(0, 255)
-                dst.put(yIndex++, yVal.toByte())
+                val yVal = (((66 * r + 129 * g + 25 * b + 128) shr 8) + 16).coerceIn(0, 255).toByte()
+                yuvScratch[yIndex++] = yVal
 
                 if (sampleChromaRow && (i and 1) == 0) {
-                    val uVal = (((-38 * r - 74 * g + 112 * b + 128) shr 8) + 128).coerceIn(0, 255)
-                    val vVal = (((112 * r - 94 * g - 18 * b + 128) shr 8) + 128).coerceIn(0, 255)
+                    val uVal = (((-38 * r - 74 * g + 112 * b + 128) shr 8) + 128).coerceIn(0, 255).toByte()
+                    val vVal = (((112 * r - 94 * g - 18 * b + 128) shr 8) + 128).coerceIn(0, 255).toByte()
                     if (semiPlanar) {
-                        dst.put(uvIndex++, uVal.toByte())
-                        dst.put(uvIndex++, vVal.toByte())
+                        yuvScratch[uvIndex++] = uVal
+                        yuvScratch[uvIndex++] = vVal
                     } else {
-                        dst.put(uIndex++, uVal.toByte())
-                        dst.put(vIndex++, vVal.toByte())
+                        yuvScratch[uIndex++] = uVal
+                        yuvScratch[vIndex++] = vVal
                     }
                 }
             }
         }
         dst.position(0)
-        dst.limit((frameSize * 3) / 2)
+        dst.put(yuvScratch, 0, totalBytes)
+        dst.position(0)
+        dst.limit(totalBytes)
     }
 
     private fun cleanupOldExports() {
@@ -672,6 +732,15 @@ class ExportEngine(
     }
 
     companion object {
+        /**
+         * Strictly linear presentation timestamp in microseconds for MediaCodec / MediaMuxer.
+         * At 60fps: frameIndex * 1_000_000L / 60L -> exact 16,666.67us cadence with zero jitter.
+         */
+        fun computeLinearPresentationTimeUs(frameIndex: Int, fps: Int): Long {
+            val safeFps = fps.coerceIn(1, 240).toLong()
+            return (frameIndex.coerceAtLeast(0).toLong() * 1_000_000L) / safeFps
+        }
+
         fun estimateBitrateMbps(resolution: ResolutionPreset, fps: Int, quality: Float): Float {
             val q = quality.coerceIn(0.1f, 1f)
             val resFactor = when (resolution) {
