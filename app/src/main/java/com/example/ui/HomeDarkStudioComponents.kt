@@ -938,13 +938,14 @@ private fun BottomNavItem(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun NewProjectBottomSheet(
+    defaultProjectName: String = "Project 1",
     defaultResolution: ResolutionPreset,
     defaultFps: Int,
     onDismiss: () -> Unit,
     onImportXmlClick: () -> Unit,
     onCreate: (String, AspectRatioPreset, ResolutionPreset, Int, BackgroundStyle, Long?) -> Unit
 ) {
-    var projectName by remember { mutableStateOf("") }
+    var projectName by remember(defaultProjectName) { mutableStateOf(defaultProjectName) }
     var aspectRatio by remember { mutableStateOf(AspectRatioPreset.RATIO_9_16) }
     var resolution by remember { mutableStateOf(defaultResolution) }
     var fps by remember { mutableIntStateOf(defaultFps) }
@@ -1010,7 +1011,7 @@ fun NewProjectBottomSheet(
             OutlinedTextField(
                 value = projectName,
                 onValueChange = { projectName = it },
-                placeholder = { Text("Untitled Composition", color = StudioTextMuted) },
+                placeholder = { Text(defaultProjectName, color = StudioTextMuted) },
                 singleLine = true,
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedBorderColor = EmeraldAccent,

@@ -119,21 +119,45 @@ data class AnimatedProperty(
 
     fun evaluate(timeMs: Long): Float {
         if (keyframes.isEmpty()) return baseValue
-        val sorted = keyframes.sortedBy { it.timeMs }
-        if (timeMs <= sorted.first().timeMs) return sorted.first().value
-        if (timeMs >= sorted.last().timeMs) return sorted.last().value
+        return evaluateAtMs(timeMs.toDouble()).toFloat()
+    }
 
-        for (i in 0 until sorted.size - 1) {
-            val k0 = sorted[i]
-            val k1 = sorted[i + 1]
-            if (timeMs in k0.timeMs..k1.timeMs) {
-                val span = (k1.timeMs - k0.timeMs).coerceAtLeast(1L).toFloat()
-                val rawT = (timeMs - k0.timeMs) / span
-                val eased = k0.easingToNext.evaluate(rawT)
-                return k0.value + (k1.value - k0.value) * eased
+    /**
+     * Exact floating-point millisecond evaluation eliminating integer-ms truncation jitter
+     * on 60fps / 120fps Twixtor speed-ramp integration.
+     */
+    fun evaluateAtMs(timeMs: Double): Double {
+        if (keyframes.isEmpty()) return baseValue.toDouble()
+        val sorted = keyframes.sortedBy { it.timeMs }
+        return evaluateAtMsSorted(sorted, timeMs)
+    }
+
+    companion object {
+        fun evaluateAtMsSorted(sorted: List<Keyframe>, timeMs: Double): Double {
+            if (sorted.isEmpty()) return 0.0
+            if (timeMs <= sorted.first().timeMs.toDouble()) return sorted.first().value.toDouble()
+            if (timeMs >= sorted.last().timeMs.toDouble()) return sorted.last().value.toDouble()
+
+            // Binary search for the bracketing keyframe segment
+            var lo = 0
+            var hi = sorted.size - 2
+            while (lo <= hi) {
+                val mid = (lo + hi) ushr 1
+                val k0 = sorted[mid]
+                val k1 = sorted[mid + 1]
+                when {
+                    timeMs < k0.timeMs.toDouble() -> hi = mid - 1
+                    timeMs > k1.timeMs.toDouble() -> lo = mid + 1
+                    else -> {
+                        val span = (k1.timeMs - k0.timeMs).coerceAtLeast(1L).toDouble()
+                        val rawT = ((timeMs - k0.timeMs.toDouble()) / span).toFloat().coerceIn(0f, 1f)
+                        val eased = k0.easingToNext.evaluate(rawT).toDouble()
+                        return k0.value.toDouble() + (k1.value - k0.value).toDouble() * eased
+                    }
+                }
             }
+            return sorted.last().value.toDouble()
         }
-        return sorted.last().value
     }
 
     fun hasKeyframeAt(timeMs: Long, toleranceMs: Long = 35L): Boolean =

@@ -130,6 +130,8 @@ class SequentialVideoDecoder private constructor(
     private var outputEos = false
     private var released = false
     private var lastDecodedPtsUs = -1L
+    private var ptsOriginUs = -1L
+    private var lastSeekWasZero = true
     private var nextDecodedFrameCounter = 0L
     private var measuredFrameStepUs = (1_000_000.0 / sourceFps.coerceIn(10f, 120f))
 
@@ -260,7 +262,7 @@ class SequentialVideoDecoder private constructor(
     }
 
     private fun resolveBracketingSlotsLocked(targetTimeUs: Long): Pair<RingSlot, RingSlot?>? {
-        val safeMaxUs = (durationUs.toDouble() - frameDurationUs).toLong().coerceAtLeast(0L)
+        val safeMaxUs = max(0L, durationUs - frameDurationUs.toLong())
         val clampedUs = targetTimeUs.coerceIn(0L, safeMaxUs)
 
         // 1. Fast path: check if target is already inside our 3-frame ring buffer (ZERO seeks, ZERO decode!)
@@ -278,24 +280,15 @@ class SequentialVideoDecoder private constructor(
         )
 
         if (action == RingSeekAction.SEEK_REQUIRED) {
-            seekAndPrimeLocked(clampedUs)
+            seekAndPrimeLocked(clampedUs, safeMaxUs)
         }
 
-        // 2. Sequentially decode forward into the 3-frame ring until newest.ptsUs >= target (+ small margin)
-        val marginUs = (frameDurationUs * 0.15).toLong()
-        val targetWithMarginUs = clampedUs + marginUs
+        // 2. Sequentially decode forward into the 3-frame ring until newest.ptsUs > clampedUs
+        //    so we always have a strict [a.ptsUs, b.ptsUs) bracket unless stream reached EOS.
         var safetySteps = 0
         while (!outputEos && safetySteps < MAX_DECODE_STEPS_PER_CALL) {
             val tailPts = newestRingSlot()?.ptsUs
-            if (tailPts != null && tailPts >= targetWithMarginUs && ringCount >= 2) {
-                break
-            }
-            if (tailPts != null && tailPts >= clampedUs && clampedUs >= safeMaxUs - frameDurationUs.toLong()) {
-                // Near end of clip: check if one more frame exists, otherwise hold last cleanly
-                val beforePts = tailPts
-                decodeNextFrameLocked()
-                val afterPts = newestRingSlot()?.ptsUs
-                if (afterPts == beforePts || outputEos) break
+            if (tailPts != null && tailPts > clampedUs && ringCount >= 2) {
                 break
             }
             val decoded = decodeNextFrameLocked()
@@ -315,22 +308,21 @@ class SequentialVideoDecoder private constructor(
         if (ringCount == 1) {
             val only = slotAt(0)
             if (!only.valid) return null
-            if (outputEos || targetUs <= only.ptsUs + (frameDurationUs * 0.45).toLong()) {
-                return only to null
-            }
-            return null
+            // Only return a single frame when we are at EOS; otherwise let caller decode the next frame
+            return if (outputEos) only to null else null
         }
 
         val first = slotAt(0)
-        if (targetUs <= first.ptsUs) {
+        if (first.valid && targetUs < first.ptsUs) {
             val second = slotAt(1).takeIf { it.valid && it.ptsUs > first.ptsUs }
             return first to second
         }
 
+        // Strict half-open [a.ptsUs, b.ptsUs) matching prevents snapping slow-mo sub-frames to frame B
         for (i in 0 until ringCount - 1) {
             val a = slotAt(i)
             val b = slotAt(i + 1)
-            if (a.valid && b.valid && targetUs >= a.ptsUs - 500L && targetUs <= b.ptsUs + 500L) {
+            if (a.valid && b.valid && targetUs >= a.ptsUs && targetUs < b.ptsUs) {
                 return a to b
             }
         }
@@ -342,14 +334,16 @@ class SequentialVideoDecoder private constructor(
         return null
     }
 
-    private fun seekAndPrimeLocked(targetUs: Long) {
+    private fun seekAndPrimeLocked(targetUs: Long, safeMaxUs: Long) {
         // Preserve the last valid frame in backup slot before invalidating ring slots (keeps pre-allocated buffers!)
         newestRingSlot()?.takeIf { it.valid }?.let { backupLastValidSlot.copyFrom(it) }
         for (slot in ring) slot.invalidateKeepBuffers()
         ringStart = 0
         ringCount = 0
 
-        val seekUs = targetUs.coerceAtLeast(0L)
+        val origin = if (ptsOriginUs > 0L) ptsOriginUs else 0L
+        val seekUs = (targetUs.coerceAtLeast(0L) + origin).coerceAtLeast(0L)
+        lastSeekWasZero = targetUs == 0L
         runCatching {
             codec.flush()
             extractor.seekTo(seekUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
@@ -358,17 +352,42 @@ class SequentialVideoDecoder private constructor(
         outputEos = false
         lastDecodedPtsUs = -1L
 
-        // Decode forward from sync keyframe up to targetUs, skipping YUV->RGB conversion on distant preroll frames
-        val fastSkipBeforeUs = (targetUs - (frameDurationUs * 2.5).toLong()).coerceAtLeast(0L)
+        // Near end-of-clip, never skip YUV->RGB conversion (audio track can be longer than video track)
+        val nearEnd = targetUs >= max(0L, safeMaxUs - (frameDurationUs * 4.0).toLong())
+        val fastSkipBeforeUs = if (nearEnd || targetUs == 0L) {
+            -1L
+        } else {
+            (targetUs - (frameDurationUs * 2.5).toLong()).coerceAtLeast(0L)
+        }
+
         var steps = 0
         while (!outputEos && steps < MAX_SEEK_PREROLL_FRAMES) {
-            val keepConversion = lastDecodedPtsUs >= fastSkipBeforeUs || seekUs == 0L
+            val keepConversion = fastSkipBeforeUs < 0L || lastDecodedPtsUs >= fastSkipBeforeUs
             val decoded = decodeNextFrameLocked(skipConversionBeforeUs = if (keepConversion) -1L else fastSkipBeforeUs)
             steps++
-            if (decoded != null && decoded.ptsUs >= targetUs) {
+            if (decoded != null && decoded.ptsUs > targetUs && ringCount >= 2) {
                 break
             }
             if (outputEos) break
+        }
+
+        // Recovery guarantee: if a seek near the end hit EOS with zero frames decoded, rewind earlier
+        // with conversion skipping disabled so the true final valid frame is always captured.
+        if (ringCount == 0 && outputEos) {
+            val recoverySeekUs = max(0L, seekUs - 2_000_000L)
+            lastSeekWasZero = recoverySeekUs == 0L
+            runCatching {
+                codec.flush()
+                extractor.seekTo(recoverySeekUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+            }
+            inputEos = false
+            outputEos = false
+            lastDecodedPtsUs = -1L
+            var recoverySteps = 0
+            while (!outputEos && recoverySteps < MAX_SEEK_PREROLL_FRAMES) {
+                decodeNextFrameLocked(skipConversionBeforeUs = -1L)
+                recoverySteps++
+            }
         }
     }
 
@@ -409,10 +428,15 @@ class SequentialVideoDecoder private constructor(
                 outIdx >= 0 -> {
                     noProgressIterations = 0
                     val isEos = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
-                    val ptsUs = bufferInfo.presentationTimeUs.coerceAtLeast(0L)
-                    val hasData = bufferInfo.size > 0 && !isEos
+                    val rawPtsUs = bufferInfo.presentationTimeUs.coerceAtLeast(0L)
+                    // IMPORTANT: Never drop the last valid decoded frame when BUFFER_FLAG_END_OF_STREAM is set!
+                    val hasData = bufferInfo.size > 0
+                    if (hasData && ptsOriginUs < 0L) {
+                        ptsOriginUs = if (lastSeekWasZero && rawPtsUs in 0L..500_000L) rawPtsUs else 0L
+                    }
+                    val ptsUs = (rawPtsUs - ptsOriginUs.coerceAtLeast(0L)).coerceAtLeast(0L)
 
-                    if (hasData && skipConversionBeforeUs > 0L && ptsUs < skipConversionBeforeUs) {
+                    if (hasData && skipConversionBeforeUs > 0L && ptsUs < skipConversionBeforeUs && !isEos) {
                         lastDecodedPtsUs = ptsUs
                         codec.releaseOutputBuffer(outIdx, false)
                         continue

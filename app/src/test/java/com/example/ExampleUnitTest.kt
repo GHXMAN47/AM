@@ -1045,6 +1045,170 @@ class ExampleUnitTest {
     val endPos = com.example.engine.TwixtorVideoEngine.computeSubFramePosition(9_999_999.0, 5_000_000.0, srcFrameDurUs)
     assertTrue("End sourceTimeUs must clamp strictly below durationUs", endPos.clampedSourceTimeUs <= 5_000_000.0 - srcFrameDurUs + 1.0)
   }
+
+  @Test
+  fun twixtorFixes_endClamping_smooth60fpsRamp_andAntiGhostingOpticalFlowWarp() {
+    val engine = com.example.engine.TwixtorVideoEngine
+
+    // 1. Strict end-of-clip clamping [0, max(0, clipDurationUs - frameDurationUs)]
+    val durUs = 3_000_000.0
+    val frameDurUs = 1_000_000.0 / 30.0
+    assertEquals(0.0, engine.clampSourceTimeUs(-50_000.0, durUs, frameDurUs), 0.001)
+    val clampedEnd = engine.clampSourceTimeUs(5_000_000.0, durUs, frameDurUs)
+    assertEquals(durUs - frameDurUs, clampedEnd, 1.0)
+    assertEquals(3_000_000L - 33_333L, engine.clampSourceTimeUsLong(9_000_000L, 3_000_000L, 33_333L))
+
+    // 2. Smooth 60fps keyframed slow-mo ramp: every 60fps output frame advances continuously with zero frame-stepping
+    val ramp = com.example.model.AnimatedProperty(
+      baseValue = 100f,
+      keyframes = listOf(
+        com.example.model.Keyframe(timeMs = 0L, value = 100f),
+        com.example.model.Keyframe(timeMs = 500L, value = 20f),
+        com.example.model.Keyframe(timeMs = 1000L, value = 100f)
+      )
+    )
+    val stepUs = (1_000_000.0 / 60.0)
+    val integrated = (0..60).map { i ->
+      engine.integrateSpeedPropertyUs(ramp, 0L, (i * stepUs).toLong())
+    }
+    for (i in 0 until integrated.lastIndex) {
+      val delta = integrated[i + 1] - integrated[i]
+      assertTrue("Every 60fps step must advance smoothly without stalling (step $i delta=$delta)", delta > 2000.0)
+    }
+
+    // 3. Multi-scale 16x16->8x8 bidirectional optical flow pixel warping eliminates double-exposure ghosting:
+    //    A bright 24x24 white square moves +16px right from x=[24..47] in Frame A to x=[40..63] in Frame B.
+    //    At alpha = 0.5, the warped square must sit crisply at x=[32..55] with NO ghost at x=26 or x=61!
+    val w = 128
+    val h = 96
+    val pxA = IntArray(w * h) { idx ->
+      val x = idx % w
+      val y = idx / w
+      if (x in 24..47 && y in 36..59) 0xFFFFFFFF.toInt() else 0xFF101218.toInt()
+    }
+    val pxB = IntArray(w * h) { idx ->
+      val x = idx % w
+      val y = idx / w
+      if (x in 40..63 && y in 36..59) 0xFFFFFFFF.toInt() else 0xFF101218.toInt()
+    }
+    val outPx = IntArray(w * h)
+    com.example.engine.TwixtorOpticalFlow.synthesizePixelsInto(
+      pxA = pxA,
+      pxB = pxB,
+      outPx = outPx,
+      w = w,
+      h = h,
+      alpha = 0.5f,
+      pairCacheKey = null,
+      motionBlurEnabled = false
+    )
+    fun lumaAt(px: IntArray, x: Int, y: Int): Int {
+      val c = px[y * w + x]
+      return (((c ushr 16) and 0xFF) + ((c ushr 8) and 0xFF) + (c and 0xFF)) / 3
+    }
+    val midCenter = lumaAt(outPx, 44, 48)
+    val midLeft = lumaAt(outPx, 36, 48)
+    assertTrue("Warped midpoint center must be bright white (got $midCenter)", midCenter > 220)
+    assertTrue("Warped midpoint left body must be bright white (got $midLeft)", midLeft > 200)
+    val oldGhost = lumaAt(outPx, 26, 48)
+    val futureGhost = lumaAt(outPx, 61, 48)
+    assertTrue("Old position must have zero double-exposure ghost (got $oldGhost)", oldGhost < 60)
+    assertTrue("Future position must have zero double-exposure ghost (got $futureGhost)", futureGhost < 60)
+  }
+
+  @Test
+  fun sequentialProjectNaming_exportFileNames_audioMixerMath_andExpandedShapes() {
+    // 1. Sequential default project naming never collides
+    val naming = com.example.model.ProjectNaming
+    assertEquals("Project 1", naming.nextSequentialProjectName(emptyList()))
+    assertEquals("Project 2", naming.nextSequentialProjectName(listOf("Project 1")))
+    assertEquals("Project 3", naming.nextSequentialProjectName(listOf("Project 1", "Project 2")))
+    assertEquals("Project 4", naming.nextSequentialProjectName(listOf("Kinetic Demo", "Project 1", "Project 3")))
+    assertEquals("Project 2", naming.nextSequentialProjectName(listOf("project 1", "My Custom Edit")))
+
+    // 2. Default export filenames match project name + extension
+    assertEquals(
+      "Project 1.mp4",
+      com.example.engine.ExportEngine.defaultExportFileName("Project 1", com.example.engine.ExportFormat.MP4_VIDEO)
+    )
+    assertEquals(
+      "Project 1.m4a",
+      com.example.engine.ExportEngine.defaultExportFileName("Project 1", com.example.engine.ExportFormat.AUDIO_M4A)
+    )
+    assertEquals(
+      "Project 1.wav",
+      com.example.engine.ExportEngine.defaultExportFileName("Project 1", com.example.engine.ExportFormat.AUDIO_WAV)
+    )
+    assertTrue(com.example.engine.ExportFormat.AUDIO_M4A.isAudio)
+    assertTrue(com.example.engine.ExportFormat.AUDIO_WAV.isAudio)
+    assertFalse(com.example.engine.ExportFormat.MP4_VIDEO.isAudio)
+
+    // 3. TimelineAudioMixer: WAV 44-byte RIFF/WAVE PCM header, fade envelope, soft limiter, and source collection
+    val baos = java.io.ByteArrayOutputStream()
+    com.example.engine.TimelineAudioMixer.writeWavHeader(baos, totalPcmBytes = 176_400L, sampleRate = 44_100)
+    val wavHeader = baos.toByteArray()
+    assertEquals(44, wavHeader.size)
+    assertEquals("RIFF", String(wavHeader, 0, 4, Charsets.US_ASCII))
+    assertEquals("WAVE", String(wavHeader, 8, 4, Charsets.US_ASCII))
+    assertEquals("fmt ", String(wavHeader, 12, 4, Charsets.US_ASCII))
+    assertEquals("data", String(wavHeader, 36, 4, Charsets.US_ASCII))
+
+    assertEquals(0.0f, com.example.engine.TimelineAudioMixer.computeEnvelopeGain(0, 1000, 100, 100), 0.001f)
+    assertEquals(0.5f, com.example.engine.TimelineAudioMixer.computeEnvelopeGain(50, 1000, 100, 100), 0.01f)
+    assertEquals(1.0f, com.example.engine.TimelineAudioMixer.computeEnvelopeGain(500, 1000, 100, 100), 0.001f)
+    assertEquals(0.0f, com.example.engine.TimelineAudioMixer.computeEnvelopeGain(999, 1000, 100, 100), 0.001f)
+
+    assertEquals(0.toShort(), com.example.engine.TimelineAudioMixer.floatToPcm16SoftLimit(0f))
+    assertTrue(com.example.engine.TimelineAudioMixer.floatToPcm16SoftLimit(3.5f) in 31000..32767)
+    assertTrue(com.example.engine.TimelineAudioMixer.floatToPcm16SoftLimit(-3.5f) in -32768..-31000)
+
+    val testProj = com.example.model.Project(
+      name = "Project 1",
+      durationMs = 5000L,
+      layers = listOf(
+        com.example.model.LayerNode(
+          name = "Active Audio",
+          type = com.example.model.LayerType.AUDIO,
+          startTimeMs = 500L,
+          endTimeMs = 4000L,
+          mediaData = com.example.model.MediaLayerData(uriString = "content://audio/1", volume = 0.8f, muteAudio = false)
+        ),
+        com.example.model.LayerNode(
+          name = "Muted Video",
+          type = com.example.model.LayerType.VIDEO,
+          startTimeMs = 0L,
+          endTimeMs = 5000L,
+          mediaData = com.example.model.MediaLayerData(uriString = "content://video/2", volume = 1f, muteAudio = true)
+        ),
+        com.example.model.LayerNode(
+          name = "Unmuted Video",
+          type = com.example.model.LayerType.VIDEO,
+          startTimeMs = 0L,
+          endTimeMs = 5000L,
+          mediaData = com.example.model.MediaLayerData(uriString = "content://video/3", volume = 1f, muteAudio = false)
+        )
+      )
+    )
+    val sources = com.example.engine.TimelineAudioMixer.collectAudioSources(testProj)
+    assertEquals(2, sources.size)
+    assertEquals(listOf("content://audio/1", "content://video/3"), sources.map { it.uriString })
+
+    // 4. Expanded Alight Motion-style vector shapes (3x7 = 21+ shapes while preserving all 8 legacy presets)
+    val allShapes = com.example.model.ShapePreset.entries
+    assertTrue("Must have at least 21 vector shapes for 3x7 grid (got ${allShapes.size})", allShapes.size >= 21)
+    listOf(
+      com.example.model.ShapePreset.RECTANGLE,
+      com.example.model.ShapePreset.ROUNDED_RECT,
+      com.example.model.ShapePreset.CIRCLE,
+      com.example.model.ShapePreset.TRIANGLE,
+      com.example.model.ShapePreset.STAR,
+      com.example.model.ShapePreset.POLYGON,
+      com.example.model.ShapePreset.RING,
+      com.example.model.ShapePreset.ARROW
+    ).forEach { legacy ->
+      assertTrue("Legacy shape $legacy must be preserved", allShapes.contains(legacy))
+    }
+  }
 }
 
 

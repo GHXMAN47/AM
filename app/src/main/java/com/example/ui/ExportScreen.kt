@@ -2,18 +2,28 @@ package com.example.ui
 
 import android.content.Intent
 import android.graphics.BitmapFactory
-import android.graphics.ImageDecoder
-import android.graphics.drawable.AnimatedImageDrawable
 import android.media.MediaPlayer
-import android.os.Build
-import android.widget.ImageView
+import android.net.Uri
 import android.widget.VideoView
 import androidx.activity.compose.BackHandler
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.foundation.*
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.*
@@ -23,17 +33,18 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -41,6 +52,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import com.example.engine.ExportEngine
 import com.example.engine.ExportFormat
 import com.example.engine.ExportResult
+import com.example.engine.TimelineAudioMixer
 import com.example.engine.TwixtorVideoEngine
 import com.example.model.Project
 import com.example.model.ResolutionPreset
@@ -48,7 +60,14 @@ import com.example.ui.theme.*
 import com.example.viewmodel.ExportUiState
 import kotlinx.coroutines.delay
 import java.io.File
+import kotlin.math.abs
 import kotlin.math.roundToInt
+import kotlin.math.sin
+
+private val ExportModalSurface = Color(0xFF14161D)
+private val ExportCardSurface = Color(0xFF1B1E27)
+private val ExportInnerSurface = Color(0xFF111319)
+private val ExportWarningYellow = Color(0xFFFACC15)
 
 @Composable
 fun ProExportFullScreen(
@@ -56,15 +75,39 @@ fun ProExportFullScreen(
     exportState: ExportUiState,
     isSavingToGallery: Boolean,
     onClose: () -> Unit,
-    onStartExport: (ExportFormat, ResolutionPreset, Int, Float) -> Unit,
+    onStartExport: (
+        format: ExportFormat,
+        resolution: ResolutionPreset,
+        fps: Int,
+        quality: Float,
+        audioSampleRate: Int,
+        audioBitrateKbps: Int
+    ) -> Unit,
     onCancelExport: () -> Unit,
     onSaveToGallery: () -> Unit,
-    onPrepareShare: ((android.net.Uri, String, String) -> Unit) -> Unit,
+    onPrepareShare: (onReady: (Uri, String, String) -> Unit) -> Unit,
     onExportJsonPackage: () -> Unit,
     onExportXmlPackage: () -> Unit,
-    onShareXmlPackage: () -> Unit = {}
+    onShareXmlPackage: () -> Unit
 ) {
     val context = LocalContext.current
+
+    var isAudioTab by remember(project.id) { mutableStateOf(false) }
+    var selectedVideoFormat by remember(project.id) { mutableStateOf(ExportFormat.MP4_VIDEO) }
+    var selectedAudioFormat by remember(project.id) { mutableStateOf(ExportFormat.AUDIO_M4A) }
+    var selectedResolution by remember(project.id) { mutableStateOf(project.resolution) }
+    val hasTwixtorSmooth = remember(project) { TwixtorVideoEngine.hasActiveTwixtorSmoothClip(project) }
+    var selectedFps by remember(project.id, hasTwixtorSmooth) {
+        mutableIntStateOf(
+            if (hasTwixtorSmooth) 60
+            else if (project.fps in listOf(24, 30, 60)) project.fps else 30
+        )
+    }
+    var quality by remember(project.id) { mutableFloatStateOf(0.85f) }
+    var audioSampleRate by remember(project.id) { mutableIntStateOf(TimelineAudioMixer.DEFAULT_SAMPLE_RATE) }
+    var audioBitrateKbps by remember(project.id) { mutableIntStateOf(192) }
+
+    val activeFormat = if (isAudioTab) selectedAudioFormat else selectedVideoFormat
 
     BackHandler {
         when (exportState) {
@@ -73,61 +116,94 @@ fun ProExportFullScreen(
         }
     }
 
-    Surface(
-        color = StudioBackground,
+    Box(
         modifier = Modifier
             .fillMaxSize()
+            .background(Color(0xFF0A0B0F))
+            .statusBarsPadding()
+            .navigationBarsPadding()
             .testTag("pro_export_screen")
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .statusBarsPadding()
-                .navigationBarsPadding()
-        ) {
-            when (exportState) {
-                is ExportUiState.Running -> {
-                    ExportProgressView(
-                        project = project,
-                        running = exportState,
-                        onCancel = onCancelExport
-                    )
-                }
+        when (exportState) {
+            is ExportUiState.Running -> {
+                ProDarkExportProgressModal(
+                    running = exportState,
+                    onCancel = onCancelExport
+                )
+            }
 
-                is ExportUiState.Success -> {
-                    PostExportPreviewView(
+            is ExportUiState.Success -> {
+                Column(modifier = Modifier.fillMaxSize()) {
+                    ProExportTopBar(
+                        title = "Export Preview",
+                        subtitle = exportState.result.fileName,
+                        canClose = true,
+                        onBack = onClose
+                    )
+                    ExportPreviewAndSaveView(
                         result = exportState.result,
-                        isSavingToGallery = isSavingToGallery,
+                        isSaving = isSavingToGallery,
                         onSaveToGallery = onSaveToGallery,
                         onShare = {
-                            onPrepareShare { uri, mimeType, fileName ->
+                            onPrepareShare { uri, mime, fileName ->
                                 val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                                    type = mimeType
+                                    type = mime
                                     putExtra(Intent.EXTRA_STREAM, uri)
                                     putExtra(Intent.EXTRA_SUBJECT, fileName)
                                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                                 }
                                 runCatching {
-                                    context.startActivity(
-                                        Intent.createChooser(shareIntent, "Share ${exportState.result.format.label}")
-                                    )
+                                    context.startActivity(Intent.createChooser(shareIntent, "Share $fileName"))
                                 }
                             }
                         },
-                        onReturnToEditor = onClose
+                        onExportAgain = onCancelExport,
+                        onDone = onClose
                     )
                 }
+            }
 
-                ExportUiState.Idle,
-                is ExportUiState.Error -> {
-                    ExportConfigurationView(
+            ExportUiState.Idle,
+            is ExportUiState.Error -> {
+                Column(modifier = Modifier.fillMaxSize()) {
+                    ProExportTopBar(
+                        title = "Export Studio",
+                        subtitle = ExportEngine.defaultExportFileName(project.name, activeFormat),
+                        canClose = true,
+                        onBack = onClose
+                    )
+                    ProDarkExportConfigView(
                         project = project,
+                        isAudioTab = isAudioTab,
+                        onSelectAudioTab = { isAudioTab = it },
+                        videoFormat = selectedVideoFormat,
+                        onSelectVideoFormat = { selectedVideoFormat = it },
+                        audioFormat = selectedAudioFormat,
+                        onSelectAudioFormat = { selectedAudioFormat = it },
+                        resolution = selectedResolution,
+                        onSelectResolution = { selectedResolution = it },
+                        fps = selectedFps,
+                        onSelectFps = { selectedFps = it },
+                        quality = quality,
+                        onQualityChange = { quality = it },
+                        audioSampleRate = audioSampleRate,
+                        onSelectAudioSampleRate = { audioSampleRate = it },
+                        audioBitrateKbps = audioBitrateKbps,
+                        onSelectAudioBitrate = { audioBitrateKbps = it },
                         errorMessage = (exportState as? ExportUiState.Error)?.message,
-                        onClose = onClose,
-                        onStartExport = onStartExport,
-                        onExportJsonPackage = onExportJsonPackage,
+                        onStartExport = {
+                            onStartExport(
+                                activeFormat,
+                                selectedResolution,
+                                selectedFps,
+                                quality,
+                                audioSampleRate,
+                                audioBitrateKbps
+                            )
+                        },
                         onExportXmlPackage = onExportXmlPackage,
-                        onShareXmlPackage = onShareXmlPackage
+                        onShareXmlPackage = onShareXmlPackage,
+                        onExportJsonPackage = onExportJsonPackage
                     )
                 }
             }
@@ -136,1091 +212,1460 @@ fun ProExportFullScreen(
 }
 
 @Composable
-private fun ColumnScope.ExportConfigurationView(
-    project: Project,
-    errorMessage: String?,
-    onClose: () -> Unit,
-    onStartExport: (ExportFormat, ResolutionPreset, Int, Float) -> Unit,
-    onExportJsonPackage: () -> Unit,
-    onExportXmlPackage: () -> Unit,
-    onShareXmlPackage: () -> Unit = {}
+private fun ProExportTopBar(
+    title: String,
+    subtitle: String,
+    canClose: Boolean,
+    onBack: () -> Unit
 ) {
-    val hasTwixtorSmooth = remember(project.layers) {
-        TwixtorVideoEngine.hasActiveTwixtorSmoothClip(project)
-    }
-    var selectedFormat by remember { mutableStateOf(ExportFormat.MP4_VIDEO) }
-    var selectedResolution by remember { mutableStateOf(project.resolution) }
-    var selectedFps by remember(hasTwixtorSmooth) {
-        mutableIntStateOf(if (hasTwixtorSmooth) maxOf(project.fps, 60) else project.fps)
-    }
-    var quality by remember { mutableFloatStateOf(0.8f) }
-    var settingsExpanded by remember { mutableStateOf(true) }
-    var packageExpanded by remember { mutableStateOf(true) }
-
-    val (outW, outH) = remember(project.aspectRatio, selectedResolution) {
-        project.aspectRatio.resolveDimensions(selectedResolution)
-    }
-    val estBitrateMbps = remember(selectedResolution, selectedFps, quality) {
-        ExportEngine.estimateBitrateMbps(selectedResolution, selectedFps, quality)
-    }
-    val estSizeMb = remember(selectedFormat, selectedResolution, selectedFps, project.durationMs, quality) {
-        ExportEngine.estimateFileSizeMb(selectedFormat, selectedResolution, selectedFps, project.durationMs, quality)
-    }
-    val qualityLabel = when {
-        quality < 0.35f -> "Low"
-        quality < 0.72f -> "Medium"
-        else -> "High"
-    }
-
-    // Top Header Bar
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(54.dp)
-            .background(StudioPanel)
-            .border(0.5.dp, StudioOutlineSubtle)
-            .padding(horizontal = 6.dp),
-        verticalAlignment = Alignment.CenterVertically
+    Surface(
+        color = ExportModalSurface,
+        tonalElevation = 0.dp,
+        modifier = Modifier.fillMaxWidth()
     ) {
-        IconButton(onClick = onClose, modifier = Modifier.testTag("export_back")) {
-            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back to editor", tint = StudioTextPrimary)
-        }
-        Column(modifier = Modifier.weight(1f).padding(horizontal = 4.dp)) {
-            Text("Export", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = StudioTextPrimary)
-            Text(
-                "${project.name} · ${project.aspectRatio.label} · ${"%.1f".format(project.durationMs / 1000f)}s",
-                style = MaterialTheme.typography.labelSmall,
-                color = StudioTextSecondary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-        }
-        Surface(
-            color = EmeraldAccentContainer,
-            shape = RoundedCornerShape(8.dp),
-            border = BorderStroke(1.dp, EmeraldAccent.copy(alpha = 0.5f))
-        ) {
-            Text(
-                text = "~${"%.1f".format(estSizeMb)} MB",
-                style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily, fontWeight = FontWeight.SemiBold),
-                color = EmeraldAccent,
-                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-            )
-        }
-        Spacer(Modifier.width(8.dp))
-    }
-
-    // Scrollable Body
-    Column(
-        modifier = Modifier
-            .weight(1f)
-            .fillMaxWidth()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp, vertical = 14.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
-    ) {
-        if (errorMessage != null) {
-            Surface(
-                color = StudioDanger.copy(alpha = 0.14f),
-                shape = RoundedCornerShape(12.dp),
-                border = BorderStroke(1.dp, StudioDanger.copy(alpha = 0.6f)),
-                modifier = Modifier.fillMaxWidth()
+        Column {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(58.dp)
+                    .padding(horizontal = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(
-                    modifier = Modifier.padding(12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                IconButton(
+                    onClick = { if (canClose) onBack() },
+                    enabled = canClose,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag("export_back_btn")
                 ) {
-                    Icon(Icons.Outlined.ErrorOutline, contentDescription = null, tint = StudioDanger, modifier = Modifier.size(18.dp))
-                    Text(errorMessage, style = MaterialTheme.typography.bodySmall, color = StudioTextPrimary)
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                        contentDescription = "Close Export",
+                        tint = if (canClose) StudioTextPrimary else StudioTextMuted
+                    )
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                        color = StudioTextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = EmeraldAccent,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
             }
+            HorizontalDivider(color = StudioOutlineSubtle, thickness = 1.dp)
         }
+    }
+}
 
-        // Format Tabs Grid (2x2 clean selectable tabs matching Alight Motion Pro Export)
-        Text("EXPORT FORMAT", style = MaterialTheme.typography.labelSmall, color = StudioTextSecondary, letterSpacing = 0.8.sp)
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            ExportFormat.entries.chunked(2).forEach { rowFormats ->
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+// =========================================================================
+// 1. SLEEK DARK MATTE STUDIO EXPORT CONFIGURATION VIEW
+// =========================================================================
+
+@Composable
+private fun ProDarkExportConfigView(
+    project: Project,
+    isAudioTab: Boolean,
+    onSelectAudioTab: (Boolean) -> Unit,
+    videoFormat: ExportFormat,
+    onSelectVideoFormat: (ExportFormat) -> Unit,
+    audioFormat: ExportFormat,
+    onSelectAudioFormat: (ExportFormat) -> Unit,
+    resolution: ResolutionPreset,
+    onSelectResolution: (ResolutionPreset) -> Unit,
+    fps: Int,
+    onSelectFps: (Int) -> Unit,
+    quality: Float,
+    onQualityChange: (Float) -> Unit,
+    audioSampleRate: Int,
+    onSelectAudioSampleRate: (Int) -> Unit,
+    audioBitrateKbps: Int,
+    onSelectAudioBitrate: (Int) -> Unit,
+    errorMessage: String?,
+    onStartExport: () -> Unit,
+    onExportXmlPackage: () -> Unit,
+    onShareXmlPackage: () -> Unit,
+    onExportJsonPackage: () -> Unit
+) {
+    val activeFormat = if (isAudioTab) audioFormat else videoFormat
+    val fileName = ExportEngine.defaultExportFileName(project.name, activeFormat)
+    val (resW, resH) = project.aspectRatio.resolveDimensions(resolution)
+    val hasTwixtorSmooth = remember(project) { TwixtorVideoEngine.hasActiveTwixtorSmoothClip(project) }
+    val effectiveFps = if (!isAudioTab && videoFormat == ExportFormat.MP4_VIDEO && hasTwixtorSmooth) maxOf(fps, 60) else fps
+    val estMb = ExportEngine.estimateFileSizeMb(
+        format = activeFormat,
+        resolution = resolution,
+        fps = effectiveFps,
+        durationMs = project.durationMs,
+        quality = quality,
+        audioSampleRate = audioSampleRate,
+        audioBitrateKbps = audioBitrateKbps
+    )
+    val estBitrateMbps = ExportEngine.estimateBitrateMbps(resolution, effectiveFps, quality)
+    val durationLabel = formatDurationMmSs(project.durationMs)
+    val audioTrackCount = remember(project) { TimelineAudioMixer.collectAudioSources(project).size }
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            if (!errorMessage.isNullOrBlank()) {
+                Surface(
+                    color = StudioDanger.copy(alpha = 0.14f),
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, StudioDanger.copy(alpha = 0.45f)),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    rowFormats.forEach { fmt ->
-                        val active = fmt == selectedFormat
-                        val icon: ImageVector = when (fmt) {
-                            ExportFormat.MP4_VIDEO -> Icons.Filled.Videocam
-                            ExportFormat.ANIMATED_GIF -> Icons.Filled.GifBox
-                            ExportFormat.PNG_SEQUENCE -> Icons.Filled.BurstMode
-                            ExportFormat.STILL_FRAME -> Icons.Filled.Image
-                        }
-                        Surface(
-                            color = if (active) EmeraldAccentContainer else StudioPanel,
-                            shape = RoundedCornerShape(14.dp),
-                            border = BorderStroke(
-                                width = if (active) 1.5.dp else 1.dp,
-                                color = if (active) EmeraldAccent else StudioOutlineSubtle
-                            ),
-                            modifier = Modifier
-                                .weight(1f)
-                                .clickable { selectedFormat = fmt }
-                                .testTag("export_tab_${fmt.name}")
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 13.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(34.dp)
-                                        .clip(RoundedCornerShape(9.dp))
-                                        .background(if (active) EmeraldAccent else StudioSurfaceVariant),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(
-                                        imageVector = icon,
-                                        contentDescription = fmt.label,
-                                        tint = if (active) StudioBackground else StudioTextSecondary,
-                                        modifier = Modifier.size(19.dp)
-                                    )
-                                }
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = fmt.label,
-                                        style = MaterialTheme.typography.titleSmall,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = if (active) EmeraldAccent else StudioTextPrimary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    Text(
-                                        text = ".${fmt.ext.uppercase()}",
-                                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily, fontSize = 10.sp),
-                                        color = StudioTextMuted
-                                    )
-                                }
-                            }
-                        }
+                    Row(
+                        modifier = Modifier.padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(Icons.Filled.ErrorOutline, contentDescription = "Error", tint = StudioDanger)
+                        Text(errorMessage, style = MaterialTheme.typography.bodySmall, color = StudioTextPrimary)
                     }
                 }
             }
-        }
 
-        // Expandable Output Settings Card
-        Surface(
-            color = StudioPanel,
-            shape = RoundedCornerShape(16.dp),
-            border = BorderStroke(1.dp, StudioOutlineSubtle),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable { settingsExpanded = !settingsExpanded }
-                        .testTag("export_settings_expand"),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+            // Video / Audio Pill Toggle (Emerald Green Active Pill)
+            VideoAudioPillToggle(
+                isAudioMode = isAudioTab,
+                onSelectAudio = onSelectAudioTab,
+                enabled = true
+            )
+
+            // Main Dark Matte Settings Modal Card
+            Surface(
+                color = ExportModalSurface,
+                shape = RoundedCornerShape(22.dp),
+                border = BorderStroke(1.dp, StudioOutlineSubtle),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Icon(Icons.Outlined.Tune, contentDescription = null, tint = EmeraldAccent, modifier = Modifier.size(18.dp))
-                        Column {
-                            Text("Export Settings", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = StudioTextPrimary)
+                    // Header with output filename & estimated size
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = buildString {
-                                    append(selectedResolution.label)
-                                    if (selectedFormat != ExportFormat.STILL_FRAME) append(" · ${selectedFps} fps")
-                                    append(" · $qualityLabel Quality")
-                                },
-                                style = MaterialTheme.typography.labelSmall,
-                                color = StudioTextSecondary
+                                text = if (isAudioTab) "Audio Export Settings" else "Video Export Settings",
+                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                                color = StudioTextPrimary
+                            )
+                            Text(
+                                text = fileName,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = EmeraldAccent,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Surface(
+                            color = EmeraldAccentContainer,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, EmeraldAccent.copy(alpha = 0.45f))
+                        ) {
+                            Text(
+                                text = "~%.1f MB".format(estMb),
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                color = EmeraldAccent,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
                             )
                         }
                     }
-                    Icon(
-                        imageVector = if (settingsExpanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
-                        contentDescription = "Toggle export settings",
-                        tint = StudioTextSecondary
-                    )
-                }
 
-                AnimatedVisibility(visible = settingsExpanded) {
-                    Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                        HorizontalDivider(color = StudioOutlineSubtle)
-
-                        // Resolution Selector
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text("RESOLUTION", style = MaterialTheme.typography.labelSmall, color = StudioTextSecondary)
-                                Text(
-                                    "${outW} × ${outH} px",
-                                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
-                                    color = EmeraldAccent
+                    if (!isAudioTab) {
+                        // Video Format Selector Row
+                        Text("FORMAT", style = MaterialTheme.typography.labelSmall, color = StudioTextSecondary)
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            listOf(
+                                ExportFormat.MP4_VIDEO to "MP4",
+                                ExportFormat.ANIMATED_GIF to "GIF",
+                                ExportFormat.PNG_SEQUENCE to "PNG Seq",
+                                ExportFormat.STILL_FRAME to "Frame"
+                            ).forEach { (fmt, shortLabel) ->
+                                ExportChoicePill(
+                                    label = shortLabel,
+                                    selected = videoFormat == fmt,
+                                    onClick = { onSelectVideoFormat(fmt) },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("export_fmt_${fmt.name}")
                                 )
                             }
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                                ResolutionPreset.entries.forEach { preset ->
-                                    val isSelected = preset == selectedResolution
-                                    Surface(
-                                        color = if (isSelected) EmeraldAccentContainer else StudioSurfaceVariant,
-                                        shape = RoundedCornerShape(10.dp),
-                                        border = BorderStroke(1.dp, if (isSelected) EmeraldAccent else StudioOutlineSubtle),
+                        }
+
+                        // Resolution Selector
+                        Text("RESOLUTION", style = MaterialTheme.typography.labelSmall, color = StudioTextSecondary)
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            ResolutionPreset.entries.forEach { preset ->
+                                ExportChoicePill(
+                                    label = preset.label,
+                                    selected = resolution == preset,
+                                    onClick = { onSelectResolution(preset) },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("export_res_${preset.name}")
+                                )
+                            }
+                        }
+
+                        // Frame Rate Selector
+                        if (videoFormat != ExportFormat.STILL_FRAME) {
+                            Text("FRAME RATE", style = MaterialTheme.typography.labelSmall, color = StudioTextSecondary)
+                            val fpsList = if (videoFormat == ExportFormat.ANIMATED_GIF) listOf(12, 15, 20) else listOf(24, 30, 60)
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                fpsList.forEach { f ->
+                                    val sel = if (videoFormat == ExportFormat.ANIMATED_GIF) fps.coerceAtMost(20) == f else fps == f
+                                    ExportChoicePill(
+                                        label = "$f fps",
+                                        selected = sel,
+                                        onClick = { onSelectFps(f) },
                                         modifier = Modifier
                                             .weight(1f)
-                                            .clickable { selectedResolution = preset }
-                                            .testTag("export_res_${preset.name}")
-                                    ) {
-                                        Column(
-                                            modifier = Modifier.padding(vertical = 10.dp),
-                                            horizontalAlignment = Alignment.CenterHorizontally
-                                        ) {
-                                            Text(
-                                                preset.label,
-                                                style = MaterialTheme.typography.titleSmall,
-                                                fontWeight = FontWeight.Bold,
-                                                color = if (isSelected) EmeraldAccent else StudioTextPrimary
-                                            )
-                                            Text(
-                                                when (preset) {
-                                                    ResolutionPreset.RES_720P -> "HD"
-                                                    ResolutionPreset.RES_1080P -> "Full HD"
-                                                    ResolutionPreset.RES_4K -> "Ultra HD"
-                                                },
-                                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                                                color = StudioTextMuted
-                                            )
-                                        }
-                                    }
+                                            .testTag("export_fps_$f")
+                                    )
                                 }
                             }
                         }
 
-                        // Frame Rate Selector (for animated formats)
-                        if (selectedFormat != ExportFormat.STILL_FRAME) {
-                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        // Bitrate / Quality Slider
+                        if (videoFormat == ExportFormat.MP4_VIDEO || videoFormat == ExportFormat.ANIMATED_GIF) {
+                            Column {
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Text("FRAME RATE", style = MaterialTheme.typography.labelSmall, color = StudioTextSecondary)
-                                    if (selectedFormat == ExportFormat.ANIMATED_GIF) {
-                                        Text(
-                                            "GIF capped at 20 fps for smooth size",
-                                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                                            color = StudioTextMuted
-                                        )
-                                    } else if (selectedFormat == ExportFormat.MP4_VIDEO && hasTwixtorSmooth) {
-                                        Text(
-                                            "Twixtor Smooth · 60 fps optical flow",
-                                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp, fontWeight = FontWeight.SemiBold),
-                                            color = EmeraldAccent
-                                        )
-                                    }
+                                    Text("QUALITY & BITRATE", style = MaterialTheme.typography.labelSmall, color = StudioTextSecondary)
+                                    Text(
+                                        text = if (videoFormat == ExportFormat.MP4_VIDEO) {
+                                            "%.1f Mbps · %d%%".format(estBitrateMbps, (quality * 100).roundToInt())
+                                        } else {
+                                            "${(quality * 100).roundToInt()}%"
+                                        },
+                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                        color = EmeraldAccent
+                                    )
                                 }
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                                    listOf(24, 30, 60).forEach { f ->
-                                        val isSelected = f == selectedFps
-                                        Surface(
-                                            color = if (isSelected) EmeraldAccentContainer else StudioSurfaceVariant,
-                                            shape = RoundedCornerShape(10.dp),
-                                            border = BorderStroke(1.dp, if (isSelected) EmeraldAccent else StudioOutlineSubtle),
-                                            modifier = Modifier
-                                                .weight(1f)
-                                                .clickable { selectedFps = f }
-                                                .testTag("export_fps_$f")
-                                        ) {
-                                            Box(
-                                                modifier = Modifier.padding(vertical = 10.dp),
-                                                contentAlignment = Alignment.Center
-                                            ) {
-                                                Text(
-                                                    "$f fps",
-                                                    style = MaterialTheme.typography.titleSmall,
-                                                    fontWeight = FontWeight.SemiBold,
-                                                    color = if (isSelected) EmeraldAccent else StudioTextPrimary
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        // Quality Slider with Live Bitrate & File Size Estimate
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text("QUALITY", style = MaterialTheme.typography.labelSmall, color = StudioTextSecondary)
-                                Text(
-                                    text = if (selectedFormat == ExportFormat.MP4_VIDEO) {
-                                        "$qualityLabel · ${"%.1f".format(estBitrateMbps)} Mbps"
-                                    } else {
-                                        "$qualityLabel · ${(quality * 100).roundToInt()}%"
-                                    },
-                                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
-                                    color = EmeraldAccent
+                                Slider(
+                                    value = quality,
+                                    onValueChange = onQualityChange,
+                                    valueRange = 0.25f..1.0f,
+                                    colors = SliderDefaults.colors(
+                                        thumbColor = EmeraldAccent,
+                                        activeTrackColor = EmeraldAccent,
+                                        inactiveTrackColor = StudioOutline
+                                    ),
+                                    modifier = Modifier.testTag("export_quality_slider")
                                 )
                             }
-                            Slider(
-                                value = quality,
-                                onValueChange = { quality = it },
-                                valueRange = 0.1f..1.0f,
-                                colors = studioSliderColors(),
-                                modifier = Modifier.fillMaxWidth().testTag("export_quality_slider")
-                            )
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween
+                        }
+
+                        if (videoFormat == ExportFormat.MP4_VIDEO && audioTrackCount > 0) {
+                            Surface(
+                                color = EmeraldAccentContainer.copy(alpha = 0.45f),
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, EmeraldAccent.copy(alpha = 0.35f)),
+                                modifier = Modifier.fillMaxWidth()
                             ) {
-                                Text("Low (Smaller File)", style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp), color = StudioTextMuted)
-                                Text("High (Max Sharpness)", style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp), color = StudioTextMuted)
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Filled.Audiotrack,
+                                        contentDescription = "Audio muxing enabled",
+                                        tint = EmeraldAccent,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Text(
+                                        text = "Synced AAC audio muxing active ($audioTrackCount timeline track${if (audioTrackCount == 1) "" else "s"})",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = StudioTextPrimary
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        // Standalone Audio Export Settings
+                        Text("AUDIO FORMAT", style = MaterialTheme.typography.labelSmall, color = StudioTextSecondary)
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            listOf(
+                                ExportFormat.AUDIO_M4A to "M4A (AAC)",
+                                ExportFormat.AUDIO_WAV to "WAV (PCM)"
+                            ).forEach { (fmt, label) ->
+                                ExportChoicePill(
+                                    label = label,
+                                    selected = audioFormat == fmt,
+                                    onClick = { onSelectAudioFormat(fmt) },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("export_fmt_${fmt.name}")
+                                )
                             }
                         }
 
-                        // Live Summary Strip
+                        Text("SAMPLE RATE", style = MaterialTheme.typography.labelSmall, color = StudioTextSecondary)
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            listOf(44_100 to "44.1 kHz", 48_000 to "48.0 kHz").forEach { (rate, label) ->
+                                ExportChoicePill(
+                                    label = label,
+                                    selected = audioSampleRate == rate,
+                                    onClick = { onSelectAudioSampleRate(rate) },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("export_rate_$rate")
+                                )
+                            }
+                        }
+
+                        if (audioFormat == ExportFormat.AUDIO_M4A) {
+                            Text("AAC BITRATE", style = MaterialTheme.typography.labelSmall, color = StudioTextSecondary)
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                listOf(128, 192, 256, 320).forEach { kbps ->
+                                    ExportChoicePill(
+                                        label = "${kbps}k",
+                                        selected = audioBitrateKbps == kbps,
+                                        onClick = { onSelectAudioBitrate(kbps) },
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .testTag("export_audio_bitrate_$kbps")
+                                    )
+                                }
+                            }
+                        }
+
                         Surface(
-                            color = StudioBackground,
+                            color = ExportInnerSurface,
                             shape = RoundedCornerShape(10.dp),
-                            border = BorderStroke(0.75.dp, StudioOutlineSubtle),
+                            border = BorderStroke(1.dp, StudioOutlineSubtle),
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Row(
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
+                                modifier = Modifier.padding(10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Column {
-                                    Text("Estimated Output", style = MaterialTheme.typography.labelSmall, color = StudioTextMuted)
-                                    Text(
-                                        selectedFormat.subtitle,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = StudioTextSecondary
-                                    )
-                                }
-                                Column(horizontalAlignment = Alignment.End) {
-                                    Text(
-                                        "~${"%.1f".format(estSizeMb)} MB",
-                                        style = MaterialTheme.typography.titleSmall.copy(fontFamily = JetBrainsMonoFontFamily, fontWeight = FontWeight.Bold),
-                                        color = StudioTextPrimary
-                                    )
-                                    if (selectedFormat == ExportFormat.MP4_VIDEO) {
-                                        Text(
-                                            "${"%.1f".format(estBitrateMbps)} Mbps H.264",
-                                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp, fontFamily = JetBrainsMonoFontFamily),
-                                            color = EmeraldAccent
-                                        )
-                                    }
-                                }
+                                Icon(
+                                    Icons.Filled.GraphicEq,
+                                    contentDescription = "Audio mixer",
+                                    tint = EmeraldAccent,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = if (audioTrackCount > 0) {
+                                        "Mixes $audioTrackCount active audio/video track${if (audioTrackCount == 1) "" else "s"} respecting trim, mute, volume & fades."
+                                    } else {
+                                        "No audio layers detected yet — exports a clean stereo timeline track matching project duration."
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = StudioTextSecondary
+                                )
                             }
                         }
                     }
-                }
-            }
-        }
 
-        // Editable Project Package Card (XML / JSON Export & Share)
-        Surface(
-            color = StudioPanel,
-            shape = RoundedCornerShape(16.dp),
-            border = BorderStroke(1.dp, StudioOutlineSubtle),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable { packageExpanded = !packageExpanded },
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Icon(Icons.Outlined.Description, contentDescription = null, tint = EmeraldAccent, modifier = Modifier.size(18.dp))
-                        Column {
-                            Text("XML & Project Package", style = MaterialTheme.typography.titleSmall, color = StudioTextPrimary)
-                            Text("Save or share editable .xml / .json project file", style = MaterialTheme.typography.labelSmall, color = StudioTextMuted)
-                        }
-                    }
-                    Icon(
-                        imageVector = if (packageExpanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
-                        contentDescription = "Toggle project package options",
-                        tint = StudioTextSecondary
+                    // Dark Rounded Specs Summary Card
+                    ExportSpecsSummaryCard(
+                        isAudioMode = isAudioTab,
+                        resolution = "${resW}×${resH} (${resolution.label})",
+                        frameRate = if (videoFormat == ExportFormat.ANIMATED_GIF) "${fps.coerceAtMost(20)} fps" else "$effectiveFps fps",
+                        bitrate = if (isAudioTab) {
+                            if (audioFormat == ExportFormat.AUDIO_WAV) {
+                                "${(audioSampleRate * 2 * 16) / 1000} kbps"
+                            } else "$audioBitrateKbps kbps"
+                        } else {
+                            "%.1f Mbps".format(estBitrateMbps)
+                        },
+                        codec = when (activeFormat) {
+                            ExportFormat.MP4_VIDEO -> "H.264 AVC"
+                            ExportFormat.ANIMATED_GIF -> "GIF89a LZW"
+                            ExportFormat.PNG_SEQUENCE -> "RGBA PNG ZIP"
+                            ExportFormat.STILL_FRAME -> "RGBA PNG"
+                            ExportFormat.AUDIO_M4A -> "M4A (AAC-LC)"
+                            ExportFormat.AUDIO_WAV -> "WAV (16-bit PCM)"
+                        },
+                        sampleRate = if (audioSampleRate == 48_000) "48.0 kHz" else "44.1 kHz",
+                        channels = "Stereo (2.0)",
+                        duration = durationLabel
                     )
                 }
-                AnimatedVisibility(visible = packageExpanded) {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                            OutlinedButton(
-                                onClick = onExportXmlPackage,
-                                border = BorderStroke(1.dp, EmeraldAccent.copy(alpha = 0.7f)),
-                                modifier = Modifier.weight(1f).testTag("btn_export_xml")
-                            ) {
-                                Icon(Icons.Outlined.SaveAlt, contentDescription = null, tint = EmeraldAccent, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(5.dp))
-                                Text("Save .XML", color = EmeraldAccent, maxLines = 1)
-                            }
-                            OutlinedButton(
-                                onClick = onShareXmlPackage,
-                                border = BorderStroke(1.dp, EmeraldAccent.copy(alpha = 0.7f)),
-                                modifier = Modifier.weight(1f).testTag("btn_share_xml")
-                            ) {
-                                Icon(Icons.Filled.Share, contentDescription = null, tint = EmeraldAccent, modifier = Modifier.size(15.dp))
-                                Spacer(Modifier.width(5.dp))
-                                Text("Share .XML", color = EmeraldAccent, maxLines = 1)
-                            }
+            }
+
+            // XML / JSON Project Package Transfer Section
+            Surface(
+                color = ExportModalSurface,
+                shape = RoundedCornerShape(18.dp),
+                border = BorderStroke(1.dp, StudioOutlineSubtle),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Icon(Icons.Outlined.Code, contentDescription = null, tint = EmeraldAccent, modifier = Modifier.size(18.dp))
+                        Column {
+                            Text("Project Package (XML / JSON)", style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold), color = StudioTextPrimary)
+                            Text("Transfer editable timeline layers & keyframes", style = MaterialTheme.typography.labelSmall, color = StudioTextSecondary)
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        OutlinedButton(
+                            onClick = onExportXmlPackage,
+                            border = BorderStroke(1.dp, EmeraldAccent.copy(alpha = 0.55f)),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(46.dp)
+                                .testTag("export_xml_btn")
+                        ) {
+                            Icon(Icons.Outlined.Description, contentDescription = null, tint = EmeraldAccent, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text("XML", color = StudioTextPrimary, fontWeight = FontWeight.SemiBold)
+                        }
+                        OutlinedButton(
+                            onClick = onShareXmlPackage,
+                            border = BorderStroke(1.dp, StudioOutline),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(46.dp)
+                                .testTag("share_xml_btn")
+                        ) {
+                            Icon(Icons.Filled.Share, contentDescription = null, tint = EmeraldAccent, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text("Share", color = StudioTextPrimary, fontWeight = FontWeight.SemiBold)
                         }
                         OutlinedButton(
                             onClick = onExportJsonPackage,
                             border = BorderStroke(1.dp, StudioOutline),
-                            modifier = Modifier.fillMaxWidth().testTag("btn_export_json")
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(46.dp)
+                                .testTag("export_json_btn")
                         ) {
-                            Text("Export Editable JSON (.aeproj.json)", color = StudioTextPrimary)
+                            Icon(Icons.Outlined.DataObject, contentDescription = null, tint = StudioTextSecondary, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text("JSON", color = StudioTextPrimary, fontWeight = FontWeight.SemiBold)
                         }
                     }
                 }
             }
         }
-    }
 
-    // Anchored Bottom Emerald Export Button
-    Surface(
-        color = StudioPanel,
-        border = BorderStroke(0.5.dp, StudioOutlineSubtle),
-        modifier = Modifier.fillMaxWidth()
+        // Sticky Bottom Emerald Export Action Bar
+        Surface(
+            color = ExportModalSurface,
+            tonalElevation = 0.dp,
+            border = BorderStroke(1.dp, StudioOutlineSubtle),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
+                Button(
+                    onClick = onStartExport,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = EmeraldAccent,
+                        contentColor = Color(0xFF06140D)
+                    ),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(54.dp)
+                        .testTag("btn_start_export")
+                ) {
+                    Icon(
+                        imageVector = if (isAudioTab) Icons.Filled.Audiotrack else Icons.Filled.MovieCreation,
+                        contentDescription = null,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = "Export $fileName",
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.ExtraBold),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+    }
+}
+
+// =========================================================================
+// 2. PRO DARK STUDIO LIVE EXPORT PROGRESS MODAL (EMERALD ACCENT)
+// =========================================================================
+
+@Composable
+private fun ProDarkExportProgressModal(
+    running: ExportUiState.Running,
+    onCancel: () -> Unit
+) {
+    val animatedProgress by animateFloatAsState(
+        targetValue = running.progress.coerceIn(0f, 1f),
+        animationSpec = tween(durationMillis = 120),
+        label = "export_progress"
+    )
+    val pct = (animatedProgress * 100f).roundToInt().coerceIn(0, 100)
+    val previewImage = remember(running.previewBitmap) {
+        running.previewBitmap?.takeIf { !it.isRecycled }?.asImageBitmap()
+    }
+    var viewSpecsAudio by remember(running.isAudioMode) { mutableStateOf(running.isAudioMode) }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xFF0A0B0F))
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        contentAlignment = Alignment.Center
     ) {
-        Box(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
-            Button(
-                onClick = { onStartExport(selectedFormat, selectedResolution, selectedFps, quality) },
-                colors = ButtonDefaults.buttonColors(containerColor = EmeraldAccent, contentColor = StudioBackground),
-                shape = RoundedCornerShape(14.dp),
+        Surface(
+            color = ExportModalSurface,
+            shape = RoundedCornerShape(24.dp),
+            border = BorderStroke(1.dp, StudioOutlineSubtle),
+            modifier = Modifier
+                .fillMaxWidth()
+                .widthIn(max = 520.dp)
+                .testTag("export_progress_modal")
+        ) {
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(52.dp)
-                    .testTag("btn_start_export")
+                    .padding(horizontal = 18.dp, vertical = 18.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
-                Icon(Icons.Filled.IosShare, contentDescription = null, modifier = Modifier.size(20.dp))
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    text = "Export ${selectedFormat.label}",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold
+                // Header: Bold "Exporting Video" / "Exporting Audio" + output filename subtitle
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Text(
+                        text = running.modeTitle,
+                        style = MaterialTheme.typography.titleLarge.copy(
+                            fontWeight = FontWeight.ExtraBold,
+                            letterSpacing = (-0.2).sp
+                        ),
+                        color = StudioTextPrimary,
+                        modifier = Modifier.testTag("export_modal_title")
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = running.fileName,
+                        style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+                        color = StudioTextSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.testTag("export_modal_filename")
+                    )
+                }
+
+                // Rounded Black Live Preview Frame
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(186.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(Color.Black)
+                        .border(1.dp, StudioOutlineSubtle, RoundedCornerShape(16.dp))
+                        .testTag("export_live_preview_frame"),
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (running.isAudioMode) {
+                        LiveAudioExportWaveformPreview(progress = animatedProgress)
+                    } else if (previewImage != null) {
+                        Image(
+                            bitmap = previewImage,
+                            contentDescription = "Live frame being rendered",
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    } else {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            CircularProgressIndicator(
+                                color = EmeraldAccent,
+                                trackColor = StudioOutline,
+                                strokeWidth = 3.dp,
+                                modifier = Modifier.size(34.dp)
+                            )
+                            Text(
+                                text = running.message,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = StudioTextSecondary
+                            )
+                        }
+                    }
+
+                    // Live badge overlay
+                    Surface(
+                        color = Color(0xB30B0C10),
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, EmeraldAccent.copy(alpha = 0.45f)),
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(10.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(EmeraldAccent)
+                            )
+                            Text(
+                                text = if (running.isAudioMode) "MIXING" else "RENDERING",
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontSize = 9.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    letterSpacing = 0.8.sp
+                                ),
+                                color = EmeraldAccent
+                            )
+                        }
+                    }
+                }
+
+                // Emerald Green Rounded Progress Bar
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(10.dp)
+                        .clip(RoundedCornerShape(99.dp))
+                        .background(Color(0xFF232734))
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .fillMaxWidth(animatedProgress.coerceAtLeast(0.02f))
+                            .clip(RoundedCornerShape(99.dp))
+                            .background(
+                                Brush.horizontalGradient(
+                                    listOf(EmeraldAccentDark, EmeraldAccent)
+                                )
+                            )
+                    )
+                }
+
+                // Status Row: Left "Frame X / Y", Center Large Emerald "44%", Right Timecode "00 : 00 : 44"
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = if (running.isAudioMode) {
+                            "Chunk ${running.currentFrame} / ${running.totalFrames}"
+                        } else {
+                            "Frame ${running.currentFrame} / ${running.totalFrames}"
+                        },
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = StudioTextSecondary,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Text(
+                        text = "$pct%",
+                        style = MaterialTheme.typography.headlineSmall.copy(
+                            fontWeight = FontWeight.ExtraBold,
+                            fontSize = 26.sp
+                        ),
+                        color = EmeraldAccent,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.testTag("export_progress_percent")
+                    )
+                    Text(
+                        text = formatSpacedTimecode(running.timecodeMs),
+                        style = MaterialTheme.typography.labelMedium.copy(
+                            fontWeight = FontWeight.SemiBold,
+                            fontFeatureSettings = "tnum"
+                        ),
+                        color = StudioTextSecondary,
+                        textAlign = TextAlign.End,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+
+                // 3 Live Metric Tiles: Elapsed | Speed (Emerald Border) | Remaining
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    ExportMetricTile(
+                        label = "Elapsed",
+                        value = formatDurationMmSs(running.elapsedMs),
+                        highlighted = false,
+                        modifier = Modifier.weight(1f)
+                    )
+                    ExportMetricTile(
+                        label = "Speed",
+                        value = if (running.isAudioMode) {
+                            val xSpeed = if (running.elapsedMs > 200L) {
+                                (running.timecodeMs.toFloat() / running.elapsedMs.toFloat()).coerceIn(0.1f, 99.9f)
+                            } else 1.0f
+                            "%.1fx".format(xSpeed)
+                        } else {
+                            "%.1f fps".format(running.fpsSpeed.coerceAtLeast(0f))
+                        },
+                        highlighted = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                    ExportMetricTile(
+                        label = "Remaining",
+                        value = "~${formatDurationMmSs(running.remainingMs)}",
+                        highlighted = false,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+
+                // Video / Audio Segmented Pill Toggle + Specs Card
+                VideoAudioPillToggle(
+                    isAudioMode = viewSpecsAudio,
+                    onSelectAudio = { viewSpecsAudio = it },
+                    enabled = true
                 )
+
+                ExportSpecsSummaryCard(
+                    isAudioMode = viewSpecsAudio,
+                    resolution = running.specsResolution,
+                    frameRate = running.specsFps,
+                    bitrate = running.specsBitrate,
+                    codec = if (viewSpecsAudio) running.specsAudioFormat else running.specsCodec,
+                    sampleRate = running.specsSampleRate,
+                    channels = running.specsChannels,
+                    duration = running.specsDuration
+                )
+
+                // Yellow Warning Triangle Notice
+                Surface(
+                    color = ExportWarningYellow.copy(alpha = 0.08f),
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, ExportWarningYellow.copy(alpha = 0.25f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.WarningAmber,
+                            contentDescription = "Warning",
+                            tint = ExportWarningYellow,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = "Please do not leave the app or lock your screen while export is in progress.",
+                            style = MaterialTheme.typography.labelSmall.copy(lineHeight = 15.sp),
+                            color = ExportWarningYellow.copy(alpha = 0.92f)
+                        )
+                    }
+                }
+
+                // Full-width Dark Rounded Cancel Button
+                Surface(
+                    color = ExportCardSurface,
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, StudioOutline),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(50.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable(onClick = onCancel)
+                        .testTag("export_cancel_btn")
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Text(
+                            text = "Cancel",
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                            color = StudioTextPrimary
+                        )
+                    }
+                }
             }
         }
     }
 }
 
 @Composable
-private fun ExportProgressView(
-    project: Project,
-    running: ExportUiState.Running,
-    onCancel: () -> Unit
-) {
-    val pct = (running.progress.coerceIn(0f, 1f) * 100f).roundToInt()
-
+private fun LiveAudioExportWaveformPreview(progress: Float) {
+    val transition = rememberInfiniteTransition(label = "audio_export_wave")
+    val phase by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 6.283185f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(1600, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "wave_phase"
+    )
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(horizontal = 24.dp, vertical = 20.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.SpaceBetween
+            .padding(20.dp),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        // Header
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Text("EXPORTING", style = MaterialTheme.typography.labelMedium, color = EmeraldAccent, letterSpacing = 1.6.sp)
-            Spacer(Modifier.height(4.dp))
+        Canvas(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(92.dp)
+        ) {
+            val barCount = 36
+            val gap = 4.dp.toPx()
+            val barW = ((size.width - gap * (barCount - 1)) / barCount).coerceAtLeast(3f)
+            val centerY = size.height / 2f
+            for (i in 0 until barCount) {
+                val norm = i.toFloat() / barCount
+                val active = norm <= progress
+                val amp = (0.22f + 0.72f * abs(sin(phase + i * 0.48f) * 0.65f + sin(phase * 1.7f - i * 0.25f) * 0.35f))
+                val barH = (size.height * amp).coerceAtLeast(8f)
+                val x = i * (barW + gap)
+                drawRoundRect(
+                    color = if (active) EmeraldAccent else Color(0xFF2B3140),
+                    topLeft = Offset(x, centerY - barH / 2f),
+                    size = Size(barW, barH),
+                    cornerRadius = CornerRadius(barW / 2f, barW / 2f)
+                )
+            }
+        }
+        Spacer(Modifier.height(10.dp))
+        Text(
+            text = "Stereo PCM / AAC Studio Mixer",
+            style = MaterialTheme.typography.labelSmall,
+            color = StudioTextSecondary
+        )
+    }
+}
+
+@Composable
+private fun ExportMetricTile(
+    label: String,
+    value: String,
+    highlighted: Boolean,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        color = if (highlighted) EmeraldAccentContainer.copy(alpha = 0.35f) else ExportCardSurface,
+        shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(
+            width = if (highlighted) 1.5.dp else 1.dp,
+            color = if (highlighted) EmeraldAccent else StudioOutlineSubtle
+        ),
+        modifier = modifier
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 10.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(3.dp)
+        ) {
             Text(
-                project.name,
-                style = MaterialTheme.typography.titleLarge,
-                fontWeight = FontWeight.Bold,
-                color = StudioTextPrimary,
+                text = label,
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.5.sp),
+                color = StudioTextSecondary,
+                maxLines = 1
+            )
+            Text(
+                text = value,
+                style = MaterialTheme.typography.titleSmall.copy(
+                    fontWeight = FontWeight.Bold,
+                    fontFeatureSettings = "tnum"
+                ),
+                color = if (highlighted) EmeraldAccent else StudioTextPrimary,
+                maxLines = 1
+            )
+        }
+    }
+}
+
+@Composable
+private fun VideoAudioPillToggle(
+    isAudioMode: Boolean,
+    onSelectAudio: (Boolean) -> Unit,
+    enabled: Boolean
+) {
+    Surface(
+        color = ExportInnerSurface,
+        shape = RoundedCornerShape(99.dp),
+        border = BorderStroke(1.dp, StudioOutlineSubtle),
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(46.dp)
+            .testTag("export_mode_toggle")
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(4.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            PillSegment(
+                label = "Video",
+                icon = Icons.Filled.Videocam,
+                selected = !isAudioMode,
+                enabled = enabled,
+                onClick = { onSelectAudio(false) },
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("export_pill_video")
+            )
+            PillSegment(
+                label = "Audio",
+                icon = Icons.Filled.Audiotrack,
+                selected = isAudioMode,
+                enabled = enabled,
+                onClick = { onSelectAudio(true) },
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("export_pill_audio")
+            )
+        }
+    }
+}
+
+@Composable
+private fun PillSegment(
+    label: String,
+    icon: ImageVector,
+    selected: Boolean,
+    enabled: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Box(
+        modifier = modifier
+            .fillMaxHeight()
+            .clip(RoundedCornerShape(99.dp))
+            .background(if (selected) EmeraldAccent else Color.Transparent)
+            .clickable(enabled = enabled, onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                tint = if (selected) Color(0xFF06140D) else StudioTextSecondary,
+                modifier = Modifier.size(16.dp)
+            )
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelLarge.copy(
+                    fontWeight = if (selected) FontWeight.ExtraBold else FontWeight.SemiBold
+                ),
+                color = if (selected) Color(0xFF06140D) else StudioTextSecondary
+            )
+        }
+    }
+}
+
+@Composable
+private fun ExportSpecsSummaryCard(
+    isAudioMode: Boolean,
+    resolution: String,
+    frameRate: String,
+    bitrate: String,
+    codec: String,
+    sampleRate: String,
+    channels: String,
+    duration: String
+) {
+    Surface(
+        color = ExportCardSurface,
+        shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(1.dp, StudioOutlineSubtle),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("export_specs_card")
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(7.dp)
+        ) {
+            if (!isAudioMode) {
+                ExportSpecRow("Resolution", resolution)
+                ExportSpecRow("Frame Rate", frameRate)
+                ExportSpecRow("Bitrate", bitrate)
+                ExportSpecRow("Codec", codec)
+                ExportSpecRow("Duration", duration)
+            } else {
+                ExportSpecRow("Format", codec)
+                ExportSpecRow("Sample Rate", sampleRate)
+                ExportSpecRow("Bitrate", bitrate)
+                ExportSpecRow("Channels", channels)
+                ExportSpecRow("Duration", duration)
+            }
+        }
+    }
+}
+
+@Composable
+private fun ExportSpecRow(label: String, value: String) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = StudioTextSecondary
+        )
+        Text(
+            text = value,
+            style = MaterialTheme.typography.labelMedium.copy(
+                fontWeight = FontWeight.SemiBold,
+                fontFeatureSettings = "tnum"
+            ),
+            color = StudioTextPrimary
+        )
+    }
+}
+
+@Composable
+private fun ExportChoicePill(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        color = if (selected) EmeraldAccentContainer else ExportCardSurface,
+        shape = RoundedCornerShape(10.dp),
+        border = BorderStroke(1.dp, if (selected) EmeraldAccent else StudioOutlineSubtle),
+        modifier = modifier
+            .heightIn(min = 42.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(onClick = onClick)
+    ) {
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp)
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium.copy(
+                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                ),
+                color = if (selected) EmeraldAccent else StudioTextPrimary,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
         }
-
-        // Center Live Circular Progress Ring + Frame Counter
-        Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(20.dp)
-        ) {
-            Box(
-                modifier = Modifier.size(168.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Canvas(modifier = Modifier.fillMaxSize()) {
-                    val strokeW = 12.dp.toPx()
-                    val pad = strokeW / 2f
-                    val arcSize = Size(size.width - strokeW, size.height - strokeW)
-                    drawArc(
-                        color = StudioPanel,
-                        startAngle = 0f,
-                        sweepAngle = 360f,
-                        useCenter = false,
-                        topLeft = Offset(pad, pad),
-                        size = arcSize,
-                        style = Stroke(width = strokeW, cap = StrokeCap.Round)
-                    )
-                    drawArc(
-                        color = EmeraldAccent,
-                        startAngle = -90f,
-                        sweepAngle = 360f * running.progress.coerceIn(0f, 1f),
-                        useCenter = false,
-                        topLeft = Offset(pad, pad),
-                        size = arcSize,
-                        style = Stroke(width = strokeW, cap = StrokeCap.Round)
-                    )
-                }
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text(
-                        text = "$pct%",
-                        style = MaterialTheme.typography.displaySmall.copy(
-                            fontFamily = JetBrainsMonoFontFamily,
-                            fontWeight = FontWeight.Bold
-                        ),
-                        color = StudioTextPrimary,
-                        modifier = Modifier.testTag("export_progress_pct")
-                    )
-                    Text(
-                        text = "Frame ${running.currentFrame} / ${running.totalFrames.coerceAtLeast(1)}",
-                        style = MaterialTheme.typography.labelMedium.copy(fontFamily = JetBrainsMonoFontFamily),
-                        color = EmeraldAccent,
-                        modifier = Modifier.testTag("export_frame_counter")
-                    )
-                }
-            }
-
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Text(
-                    text = running.message,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = StudioTextSecondary
-                )
-                LinearProgressIndicator(
-                    progress = { running.progress.coerceIn(0f, 1f) },
-                    color = EmeraldAccent,
-                    trackColor = StudioPanel,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(8.dp)
-                        .clip(RoundedCornerShape(4.dp))
-                )
-                Text(
-                    text = "Keep app open while rendering for best frame accuracy",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = StudioTextMuted
-                )
-            }
-        }
-
-        // Bottom Cancel Button
-        OutlinedButton(
-            onClick = onCancel,
-            border = BorderStroke(1.dp, StudioDanger.copy(alpha = 0.7f)),
-            shape = RoundedCornerShape(14.dp),
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(48.dp)
-                .testTag("btn_cancel_export")
-        ) {
-            Icon(Icons.Filled.Close, contentDescription = null, tint = StudioDanger, modifier = Modifier.size(18.dp))
-            Spacer(Modifier.width(8.dp))
-            Text("Cancel Export", color = StudioDanger, fontWeight = FontWeight.SemiBold)
-        }
     }
 }
 
+// =========================================================================
+// 3. POST-EXPORT PREVIEW & SAVE / SHARE SCREEN (VIDEO, IMAGE, ZIP & AUDIO)
+// =========================================================================
+
 @Composable
-private fun ColumnScope.PostExportPreviewView(
+private fun ExportPreviewAndSaveView(
     result: ExportResult,
-    isSavingToGallery: Boolean,
+    isSaving: Boolean,
     onSaveToGallery: () -> Unit,
     onShare: () -> Unit,
-    onReturnToEditor: () -> Unit
+    onExportAgain: () -> Unit,
+    onDone: () -> Unit
 ) {
-    // Top Bar
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(54.dp)
-            .background(StudioPanel)
-            .border(0.5.dp, StudioOutlineSubtle)
-            .padding(horizontal = 6.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        IconButton(onClick = onReturnToEditor, modifier = Modifier.testTag("preview_return_back")) {
-            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Return to Editor", tint = StudioTextPrimary)
-        }
-        Row(
-            modifier = Modifier.weight(1f),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Icon(Icons.Filled.CheckCircle, contentDescription = null, tint = EmeraldAccent, modifier = Modifier.size(20.dp))
-            Column {
-                Text("Export Complete", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = StudioTextPrimary)
-                Text(
-                    "${result.format.label} · ${result.width}×${result.height} · ${ExportEngine.formatFileSize(result.fileSizeBytes)}",
-                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
-                    color = StudioTextSecondary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
+    var isVideoPlaying by remember(result.localPreviewPath) { mutableStateOf(true) }
+    var videoViewRef by remember { mutableStateOf<VideoView?>(null) }
+
+    // Audio playback state for M4A / WAV standalone exports
+    var audioPlaying by remember(result.localPreviewPath) { mutableStateOf(false) }
+    var audioPosMs by remember(result.localPreviewPath) { mutableIntStateOf(0) }
+    var audioDurMs by remember(result.localPreviewPath) { mutableIntStateOf(result.durationMs.toInt().coerceAtLeast(1000)) }
+    val mediaPlayer = remember(result.localPreviewPath, result.format) {
+        if (result.format.isAudio && !result.localPreviewPath.isNullOrBlank()) {
+            runCatching {
+                MediaPlayer().apply {
+                    setDataSource(result.localPreviewPath)
+                    prepare()
+                    audioDurMs = duration.coerceAtLeast(1000)
+                }
+            }.getOrNull()
+        } else null
+    }
+    DisposableEffect(mediaPlayer) {
+        onDispose {
+            runCatching {
+                if (mediaPlayer?.isPlaying == true) mediaPlayer.stop()
+                mediaPlayer?.release()
             }
         }
     }
+    LaunchedEffect(audioPlaying, mediaPlayer) {
+        while (audioPlaying && mediaPlayer != null) {
+            audioPosMs = runCatching { mediaPlayer.currentPosition }.getOrDefault(0)
+            if (runCatching { !mediaPlayer.isPlaying }.getOrDefault(true)) {
+                audioPlaying = false
+            }
+            delay(100L)
+        }
+    }
 
-    // Center Media Playback / Preview Stage
+    val posterBmp = remember(result.previewPosterPath) {
+        result.previewPosterPath?.let { p ->
+            val f = File(p)
+            if (f.exists()) runCatching { BitmapFactory.decodeFile(f.absolutePath) }.getOrNull() else null
+        }
+    }
+
     Column(
         modifier = Modifier
-            .weight(1f)
-            .fillMaxWidth()
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
             .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+        verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f)
-                .clip(RoundedCornerShape(16.dp))
-                .background(Color(0xFF0A0A0F))
-                .border(1.dp, StudioOutline, RoundedCornerShape(16.dp)),
-            contentAlignment = Alignment.Center
-        ) {
-            when (result.format) {
-                ExportFormat.MP4_VIDEO -> {
-                    ExportedMp4VideoPlayer(
-                        videoPath = result.localPreviewPath,
-                        posterPath = result.previewPosterPath
-                    )
-                }
-                ExportFormat.ANIMATED_GIF -> {
-                    ExportedGifPreview(gifPath = result.localPreviewPath)
-                }
-                ExportFormat.STILL_FRAME -> {
-                    ExportedImagePreview(
-                        imagePath = result.localPreviewPath,
-                        badgeLabel = "RGBA PNG · ${result.width}×${result.height}"
-                    )
-                }
-                ExportFormat.PNG_SEQUENCE -> {
-                    ExportedImagePreview(
-                        imagePath = result.previewPosterPath,
-                        badgeLabel = "${result.frameCount} RGBA PNG Frames (.zip)"
-                    )
-                }
-            }
-        }
-
-        // File Metadata & Storage Status Card
+        // Success Banner
         Surface(
-            color = StudioPanel,
+            color = EmeraldAccentContainer.copy(alpha = 0.45f),
             shape = RoundedCornerShape(14.dp),
-            border = BorderStroke(1.dp, if (result.savedToGallery) EmeraldAccent.copy(alpha = 0.5f) else StudioOutlineSubtle),
+            border = BorderStroke(1.dp, EmeraldAccent.copy(alpha = 0.5f)),
             modifier = Modifier.fillMaxWidth()
         ) {
             Row(
-                modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp),
+                modifier = Modifier.padding(12.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Icon(
-                    imageVector = if (result.savedToGallery) Icons.Filled.CloudDone else Icons.Outlined.SaveAlt,
-                    contentDescription = null,
-                    tint = if (result.savedToGallery) EmeraldAccent else StudioTextSecondary,
-                    modifier = Modifier.size(20.dp)
-                )
+                Icon(Icons.Filled.CheckCircle, contentDescription = "Export complete", tint = EmeraldAccent, modifier = Modifier.size(22.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = result.fileName,
-                        style = MaterialTheme.typography.titleSmall,
-                        color = StudioTextPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        text = if (result.savedToGallery) "Saved to Device!" else "${result.format.label} Ready",
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                        color = StudioTextPrimary
                     )
                     Text(
-                        text = if (result.savedToGallery) "Saved to ${result.displayPath}" else "Preview ready · Tap Save to Gallery to store on device",
+                        text = result.displayPath,
                         style = MaterialTheme.typography.labelSmall,
-                        color = if (result.savedToGallery) EmeraldAccent else StudioTextSecondary,
-                        maxLines = 1,
+                        color = StudioTextSecondary,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
             }
         }
-    }
 
-    // Bottom Prominent Actions: Save to Gallery, Share, Return to Editor
-    Surface(
-        color = StudioPanel,
-        border = BorderStroke(0.5.dp, StudioOutlineSubtle),
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Column(
+        // Media / Audio Preview Player Card
+        Surface(
+            color = Color.Black,
+            shape = RoundedCornerShape(18.dp),
+            border = BorderStroke(1.dp, StudioOutlineSubtle),
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+                .height(if (result.format.isAudio) 210.dp else 300.dp)
+                .testTag("export_preview_stage")
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Button(
-                    onClick = onSaveToGallery,
-                    enabled = !isSavingToGallery,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = if (result.savedToGallery) EmeraldAccentContainer else EmeraldAccent,
-                        contentColor = if (result.savedToGallery) EmeraldAccent else StudioBackground
-                    ),
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier
-                        .weight(1.25f)
-                        .height(50.dp)
-                        .testTag("btn_save_to_gallery")
-                ) {
-                    if (isSavingToGallery) {
-                        CircularProgressIndicator(
-                            strokeWidth = 2.dp,
-                            color = StudioBackground,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    } else {
-                        Icon(
-                            imageVector = if (result.savedToGallery) Icons.Filled.Check else Icons.Filled.Download,
-                            contentDescription = null,
-                            modifier = Modifier.size(19.dp)
-                        )
-                    }
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        text = if (result.savedToGallery) "Saved to Gallery" else "Save to Gallery",
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1
-                    )
-                }
-
-                OutlinedButton(
-                    onClick = onShare,
-                    enabled = !isSavingToGallery,
-                    border = BorderStroke(1.2.dp, EmeraldAccent),
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier
-                        .weight(0.95f)
-                        .height(50.dp)
-                        .testTag("btn_share_export")
-                ) {
-                    Icon(Icons.Filled.Share, contentDescription = null, tint = EmeraldAccent, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Share", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold, color = EmeraldAccent)
-                }
-            }
-
-            OutlinedButton(
-                onClick = onReturnToEditor,
-                border = BorderStroke(1.dp, StudioOutline),
-                shape = RoundedCornerShape(14.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(46.dp)
-                    .testTag("btn_return_to_editor")
-            ) {
-                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = null, tint = StudioTextPrimary, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(8.dp))
-                Text("Return to Editor", style = MaterialTheme.typography.labelLarge, color = StudioTextPrimary)
-            }
-        }
-    }
-}
-
-@Composable
-private fun ExportedMp4VideoPlayer(
-    videoPath: String?,
-    posterPath: String?
-) {
-    var videoViewRef by remember { mutableStateOf<VideoView?>(null) }
-    var mediaPlayerRef by remember { mutableStateOf<MediaPlayer?>(null) }
-    var isPlaying by remember { mutableStateOf(true) }
-    var isPrepared by remember { mutableStateOf(false) }
-    var durationMs by remember { mutableIntStateOf(1000) }
-    var currentPosMs by remember { mutableIntStateOf(0) }
-    var isScrubbing by remember { mutableStateOf(false) }
-
-    LaunchedEffect(isPlaying, isPrepared, isScrubbing) {
-        while (isPrepared && isPlaying && !isScrubbing) {
-            videoViewRef?.let { vv ->
-                runCatching {
-                    currentPosMs = vv.currentPosition.coerceIn(0, durationMs)
-                }
-            }
-            delay(60L)
-        }
-    }
-
-    DisposableEffect(videoPath) {
-        onDispose {
-            runCatching { videoViewRef?.stopPlayback() }
-            mediaPlayerRef = null
-        }
-    }
-
-    Column(modifier = Modifier.fillMaxSize()) {
-        Box(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth()
-                .background(Color.Black),
-            contentAlignment = Alignment.Center
-        ) {
-            if (videoPath != null && File(videoPath).exists()) {
-                AndroidView(
-                    factory = { ctx ->
-                        VideoView(ctx).apply {
-                            setVideoPath(videoPath)
-                            setOnPreparedListener { mp ->
-                                mediaPlayerRef = mp
-                                mp.isLooping = true
-                                durationMs = mp.duration.coerceAtLeast(100)
-                                isPrepared = true
-                                start()
-                                isPlaying = true
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                when {
+                    result.format.isAudio -> {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(ExportModalSurface)
+                                .padding(20.dp),
+                            verticalArrangement = Arrangement.SpaceBetween,
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(44.dp)
+                                        .clip(CircleShape)
+                                        .background(EmeraldAccentContainer),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(Icons.Filled.Audiotrack, contentDescription = null, tint = EmeraldAccent)
+                                }
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        result.fileName,
+                                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                        color = StudioTextPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        "${result.format.label} · ${result.sampleRate / 1000f} kHz · ${result.audioBitrateKbps} kbps · Stereo",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = EmeraldAccent
+                                    )
+                                }
                             }
-                            setOnCompletionListener {
-                                currentPosMs = 0
-                            }
-                            videoViewRef = this
-                        }
-                    },
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .testTag("exported_video_view")
-                )
-            } else if (posterPath != null) {
-                ExportedImagePreview(imagePath = posterPath, badgeLabel = "MP4 Preview")
-            }
 
-            // Center Play Overlay when paused
-            if (!isPlaying && isPrepared) {
-                Box(
-                    modifier = Modifier
-                        .size(56.dp)
-                        .clip(CircleShape)
-                        .background(Color(0xCC121218))
-                        .border(1.5.dp, EmeraldAccent, CircleShape)
-                        .clickable {
-                            videoViewRef?.start()
-                            isPlaying = true
-                        },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(Icons.Filled.PlayArrow, contentDescription = "Play video", tint = EmeraldAccent, modifier = Modifier.size(32.dp))
-                }
-            }
-        }
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                IconButton(
+                                    onClick = {
+                                        val mp = mediaPlayer ?: return@IconButton
+                                        runCatching {
+                                            if (mp.isPlaying) {
+                                                mp.pause()
+                                                audioPlaying = false
+                                            } else {
+                                                if (audioPosMs >= audioDurMs - 100) mp.seekTo(0)
+                                                mp.start()
+                                                audioPlaying = true
+                                            }
+                                        }
+                                    },
+                                    modifier = Modifier
+                                        .size(50.dp)
+                                        .clip(CircleShape)
+                                        .background(EmeraldAccent)
+                                        .testTag("btn_audio_preview_play")
+                                ) {
+                                    Icon(
+                                        imageVector = if (audioPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                                        contentDescription = if (audioPlaying) "Pause audio" else "Play audio",
+                                        tint = Color(0xFF06140D)
+                                    )
+                                }
 
-        // Sleek Custom Video Playback & Scrub Control Bar
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(StudioPanel)
-                .border(0.5.dp, StudioOutlineSubtle)
-                .padding(horizontal = 10.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(36.dp)
-                    .clip(CircleShape)
-                    .background(EmeraldAccent)
-                    .clickable {
-                        val vv = videoViewRef ?: return@clickable
-                        if (isPlaying) {
-                            vv.pause()
-                            isPlaying = false
-                        } else {
-                            vv.start()
-                            isPlaying = true
-                        }
-                    }
-                    .testTag("preview_video_play_pause"),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                    contentDescription = if (isPlaying) "Pause preview" else "Play preview",
-                    tint = StudioBackground,
-                    modifier = Modifier.size(20.dp)
-                )
-            }
-
-            Text(
-                text = formatPlaybackMs(currentPosMs),
-                style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
-                color = StudioTextPrimary
-            )
-
-            Slider(
-                value = currentPosMs.toFloat().coerceIn(0f, durationMs.toFloat().coerceAtLeast(1f)),
-                onValueChange = { pos ->
-                    isScrubbing = true
-                    currentPosMs = pos.roundToInt()
-                    videoViewRef?.seekTo(currentPosMs)
-                },
-                onValueChangeFinished = {
-                    isScrubbing = false
-                },
-                valueRange = 0f..durationMs.toFloat().coerceAtLeast(1f),
-                colors = studioSliderColors(),
-                modifier = Modifier
-                    .weight(1f)
-                    .testTag("preview_video_scrubber")
-            )
-
-            Text(
-                text = formatPlaybackMs(durationMs),
-                style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
-                color = StudioTextSecondary
-            )
-        }
-    }
-}
-
-@Composable
-private fun ExportedGifPreview(gifPath: String?) {
-    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-        TransparencyCheckerBackdrop()
-        if (gifPath != null && File(gifPath).exists()) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                AndroidView(
-                    factory = { ctx ->
-                        ImageView(ctx).apply {
-                            scaleType = ImageView.ScaleType.FIT_CENTER
-                            runCatching {
-                                val src = ImageDecoder.createSource(File(gifPath))
-                                val drawable = ImageDecoder.decodeDrawable(src)
-                                setImageDrawable(drawable)
-                                if (drawable is AnimatedImageDrawable) {
-                                    drawable.repeatCount = AnimatedImageDrawable.REPEAT_INFINITE
-                                    drawable.start()
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Slider(
+                                        value = (audioPosMs.toFloat() / audioDurMs.coerceAtLeast(1)).coerceIn(0f, 1f),
+                                        onValueChange = { frac ->
+                                            val target = (frac * audioDurMs).roundToInt()
+                                            audioPosMs = target
+                                            runCatching { mediaPlayer?.seekTo(target) }
+                                        },
+                                        colors = SliderDefaults.colors(
+                                            thumbColor = EmeraldAccent,
+                                            activeTrackColor = EmeraldAccent,
+                                            inactiveTrackColor = StudioOutline
+                                        )
+                                    )
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Text(formatDurationMmSs(audioPosMs.toLong()), style = MaterialTheme.typography.labelSmall, color = StudioTextSecondary)
+                                        Text(formatDurationMmSs(audioDurMs.toLong()), style = MaterialTheme.typography.labelSmall, color = StudioTextSecondary)
+                                    }
                                 }
                             }
                         }
-                    },
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(12.dp)
-                        .testTag("exported_gif_view")
-                )
-            } else {
-                val bmp = remember(gifPath) { runCatching { BitmapFactory.decodeFile(gifPath) }.getOrNull() }
-                bmp?.let {
-                    Image(
-                        bitmap = it.asImageBitmap(),
-                        contentDescription = "Exported GIF preview",
-                        contentScale = ContentScale.Fit,
-                        modifier = Modifier.fillMaxSize().padding(12.dp)
-                    )
+                    }
+
+                    result.format == ExportFormat.MP4_VIDEO && !result.localPreviewPath.isNullOrBlank() -> {
+                        AndroidView(
+                            factory = { ctx ->
+                                VideoView(ctx).apply {
+                                    setVideoPath(result.localPreviewPath)
+                                    setOnPreparedListener { mp ->
+                                        mp.isLooping = true
+                                        start()
+                                    }
+                                    videoViewRef = this
+                                }
+                            },
+                            modifier = Modifier.fillMaxSize()
+                        )
+                        FilledTonalIconButton(
+                            onClick = {
+                                val vv = videoViewRef
+                                if (vv != null) {
+                                    if (vv.isPlaying) {
+                                        vv.pause()
+                                        isVideoPlaying = false
+                                    } else {
+                                        vv.start()
+                                        isVideoPlaying = true
+                                    }
+                                }
+                            },
+                            colors = IconButtonDefaults.filledTonalIconButtonColors(
+                                containerColor = Color(0xAA101218),
+                                contentColor = EmeraldAccent
+                            ),
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(12.dp)
+                                .size(48.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (isVideoPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                                contentDescription = if (isVideoPlaying) "Pause preview" else "Play preview"
+                            )
+                        }
+                    }
+
+                    posterBmp != null -> {
+                        Image(
+                            bitmap = posterBmp.asImageBitmap(),
+                            contentDescription = "Exported frame preview",
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+
+                    else -> {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Icon(Icons.Filled.CheckCircle, contentDescription = null, tint = EmeraldAccent, modifier = Modifier.size(48.dp))
+                            Spacer(Modifier.height(8.dp))
+                            Text(result.fileName, color = StudioTextPrimary, fontWeight = FontWeight.Bold)
+                        }
+                    }
                 }
             }
         }
-        Surface(
-            color = Color(0xCC121218),
-            shape = RoundedCornerShape(8.dp),
-            border = BorderStroke(1.dp, EmeraldAccent.copy(alpha = 0.6f)),
-            modifier = Modifier
-                .align(Alignment.TopEnd)
-                .padding(10.dp)
-        ) {
-            Text(
-                text = "GIF · LOOPING",
-                style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily, fontWeight = FontWeight.Bold),
-                color = EmeraldAccent,
-                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-            )
-        }
-    }
-}
 
-@Composable
-private fun ExportedImagePreview(
-    imagePath: String?,
-    badgeLabel: String
-) {
-    val bmp = remember(imagePath) {
-        imagePath?.let { path ->
-            if (File(path).exists()) runCatching { BitmapFactory.decodeFile(path) }.getOrNull() else null
-        }
-    }
+        // Export Result Specs Card
+        ExportSpecsSummaryCard(
+            isAudioMode = result.format.isAudio,
+            resolution = "${result.width}×${result.height}",
+            frameRate = "${result.fps} fps",
+            bitrate = if (result.format.isAudio) "${result.audioBitrateKbps} kbps" else ExportEngine.formatFileSize(result.fileSizeBytes),
+            codec = "${result.format.label} · ${ExportEngine.formatFileSize(result.fileSizeBytes)}",
+            sampleRate = if (result.sampleRate == 48_000) "48.0 kHz" else "44.1 kHz",
+            channels = if (result.audioChannels >= 2) "Stereo (2.0)" else "Mono",
+            duration = formatDurationMmSs(result.durationMs)
+        )
 
-    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-        TransparencyCheckerBackdrop()
-        if (bmp != null) {
-            Image(
-                bitmap = bmp.asImageBitmap(),
-                contentDescription = "Exported image preview",
-                contentScale = ContentScale.Fit,
+        // Primary Action Buttons
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+            Button(
+                onClick = onSaveToGallery,
+                enabled = !isSaving,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = EmeraldAccent,
+                    contentColor = Color(0xFF06140D)
+                ),
+                shape = RoundedCornerShape(14.dp),
                 modifier = Modifier
-                    .fillMaxSize()
-                    .padding(12.dp)
-                    .testTag("exported_image_view")
-            )
-        } else {
-            Text("Preview unavailable", style = MaterialTheme.typography.bodyMedium, color = StudioTextMuted)
-        }
-        Surface(
-            color = Color(0xCC121218),
-            shape = RoundedCornerShape(8.dp),
-            border = BorderStroke(1.dp, EmeraldAccent.copy(alpha = 0.6f)),
-            modifier = Modifier
-                .align(Alignment.TopEnd)
-                .padding(10.dp)
-        ) {
-            Text(
-                text = badgeLabel,
-                style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
-                color = EmeraldAccent,
-                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-            )
-        }
-    }
-}
-
-@Composable
-private fun TransparencyCheckerBackdrop() {
-    Canvas(modifier = Modifier.fillMaxSize()) {
-        val tile = 16.dp.toPx()
-        val cols = (size.width / tile).toInt() + 1
-        val rows = (size.height / tile).toInt() + 1
-        val c1 = Color(0xFF15151D)
-        val c2 = Color(0xFF1E1E28)
-        for (r in 0 until rows) {
-            for (c in 0 until cols) {
-                drawRect(
-                    color = if ((r + c) % 2 == 0) c1 else c2,
-                    topLeft = Offset(c * tile, r * tile),
-                    size = Size(tile, tile)
+                    .weight(1.3f)
+                    .height(52.dp)
+                    .testTag("btn_save_to_gallery")
+            ) {
+                if (isSaving) {
+                    CircularProgressIndicator(strokeWidth = 2.dp, color = Color(0xFF06140D), modifier = Modifier.size(18.dp))
+                } else {
+                    Icon(
+                        imageVector = if (result.savedToGallery) Icons.Filled.Check else Icons.Filled.SaveAlt,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = if (result.savedToGallery) "Saved" else "Save to Device",
+                    fontWeight = FontWeight.ExtraBold
                 )
+            }
+
+            OutlinedButton(
+                onClick = onShare,
+                enabled = !isSaving,
+                border = BorderStroke(1.dp, EmeraldAccent.copy(alpha = 0.6f)),
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .height(52.dp)
+                    .testTag("btn_share_export")
+            ) {
+                Icon(Icons.Filled.Share, contentDescription = null, tint = EmeraldAccent, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("Share", color = StudioTextPrimary, fontWeight = FontWeight.Bold)
+            }
+        }
+
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+            OutlinedButton(
+                onClick = onExportAgain,
+                border = BorderStroke(1.dp, StudioOutline),
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .height(48.dp)
+            ) {
+                Text("Export Again", color = StudioTextSecondary, fontWeight = FontWeight.SemiBold)
+            }
+            Button(
+                onClick = onDone,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = ExportCardSurface,
+                    contentColor = StudioTextPrimary
+                ),
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .height(48.dp)
+                    .testTag("btn_export_done")
+            ) {
+                Text("Back to Editor", fontWeight = FontWeight.Bold)
             }
         }
     }
 }
 
-private fun formatPlaybackMs(ms: Int): String {
-    val totalSec = (ms / 1000).coerceAtLeast(0)
-    val mins = totalSec / 60
-    val secs = totalSec % 60
+private fun formatDurationMmSs(ms: Long): String {
+    val totalSecs = (ms / 1000L).coerceAtLeast(0L)
+    val mins = totalSecs / 60L
+    val secs = totalSecs % 60L
     return "%02d:%02d".format(mins, secs)
+}
+
+private fun formatSpacedTimecode(ms: Long): String {
+    val safeMs = ms.coerceAtLeast(0L)
+    val mins = (safeMs / 60_000L)
+    val secs = (safeMs / 1000L) % 60L
+    val centis = (safeMs % 1000L) / 10L
+    return "%02d : %02d : %02d".format(mins, secs, centis)
 }

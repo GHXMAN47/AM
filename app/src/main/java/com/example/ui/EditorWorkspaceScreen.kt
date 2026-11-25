@@ -506,14 +506,16 @@ fun EditorWorkspaceScreen(
             )
         }
 
-        // FULL-SCREEN PRO ALIGHT MOTION EXPORT & POST-EXPORT PREVIEW SCREEN
+        // FULL-SCREEN PRO DARK STUDIO EXPORT & POST-EXPORT PREVIEW SCREEN
         if (state.showExportDialog) {
             ProExportFullScreen(
                 project = project,
                 exportState = state.exportState,
                 isSavingToGallery = state.isSavingToGallery,
                 onClose = { viewModel.setShowExportDialog(false) },
-                onStartExport = { fmt, res, fps, quality -> viewModel.startExport(fmt, res, fps, quality) },
+                onStartExport = { fmt, res, fps, quality, sampleRate, audioBitrate ->
+                    viewModel.startExport(fmt, res, fps, quality, sampleRate, audioBitrate)
+                },
                 onCancelExport = { viewModel.cancelExport() },
                 onSaveToGallery = { viewModel.saveCurrentExportToGallery() },
                 onPrepareShare = { cb -> viewModel.prepareExportShareUri(cb) },
@@ -567,7 +569,8 @@ fun EditorWorkspaceScreen(
             onAddNull = { viewModel.addNullOrAdjustmentLayer(false) },
             onAddAdjustment = { viewModel.addNullOrAdjustmentLayer(true) },
             onAddCamera = { viewModel.addCameraLayer() },
-            onInsertElement = { viewModel.insertSavedElement(it) }
+            onInsertElement = { viewModel.insertSavedElement(it) },
+            onInsertTemplate = { idx -> viewModel.insertTemplateIntoActiveProject(idx) }
         )
     }
 

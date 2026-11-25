@@ -10,12 +10,14 @@ import android.media.Image
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaCodecList
+import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMuxer
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import android.os.SystemClock
 import java.nio.ByteBuffer
 import com.example.model.Project
 import com.example.model.ResolutionPreset
@@ -33,13 +35,34 @@ import kotlin.coroutines.coroutineContext
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 
-enum class ExportFormat(val label: String, val subtitle: String, val ext: String, val mimeType: String) {
-    MP4_VIDEO("Video MP4", "H.264 encoded video · Best for reels", "mp4", "video/mp4"),
-    ANIMATED_GIF("Animated GIF", "Looping GIF89a animation", "gif", "image/gif"),
-    PNG_SEQUENCE("PNG Sequence", "Alpha-preserved RGBA frames (.zip)", "zip", "application/zip"),
-    STILL_FRAME("Current Frame", "Full-resolution RGBA PNG snapshot", "png", "image/png")
+enum class ExportFormat(
+    val label: String,
+    val subtitle: String,
+    val ext: String,
+    val mimeType: String,
+    val isAudio: Boolean = false
+) {
+    MP4_VIDEO("Video MP4", "H.264 encoded video · Best for reels", "mp4", "video/mp4", false),
+    ANIMATED_GIF("Animated GIF", "Looping GIF89a animation", "gif", "image/gif", false),
+    PNG_SEQUENCE("PNG Sequence", "Alpha-preserved RGBA frames (.zip)", "zip", "application/zip", false),
+    STILL_FRAME("Current Frame", "Full-resolution RGBA PNG snapshot", "png", "image/png", false),
+    AUDIO_M4A("M4A (AAC)", "High-quality AAC stereo audio", "m4a", "audio/mp4", true),
+    AUDIO_WAV("WAV (PCM)", "Uncompressed 16-bit studio PCM audio", "wav", "audio/wav", true)
 }
+
+data class ExportProgressUpdate(
+    val progress: Float,
+    val currentFrame: Int,
+    val totalFrames: Int,
+    val message: String,
+    val previewBitmap: Bitmap? = null,
+    val timecodeMs: Long = 0L,
+    val elapsedMs: Long = 0L,
+    val fpsSpeed: Float = 0f,
+    val remainingMs: Long = 0L
+)
 
 data class ExportResult(
     val format: ExportFormat,
@@ -55,7 +78,10 @@ data class ExportResult(
     val durationMs: Long,
     val frameCount: Int,
     val fileSizeBytes: Long,
-    val savedToGallery: Boolean
+    val savedToGallery: Boolean,
+    val sampleRate: Int = TimelineAudioMixer.DEFAULT_SAMPLE_RATE,
+    val audioBitrateKbps: Int = 192,
+    val audioChannels: Int = TimelineAudioMixer.CHANNELS
 )
 
 class ExportEngine(
@@ -73,7 +99,10 @@ class ExportEngine(
         fps: Int,
         quality: Float = 0.8f,
         currentTimeMs: Long,
-        onProgress: (progress: Float, currentFrame: Int, totalFrames: Int, message: String) -> Unit
+        audioSampleRate: Int = TimelineAudioMixer.DEFAULT_SAMPLE_RATE,
+        audioBitrateKbps: Int = 192,
+        onProgressUpdate: ((ExportProgressUpdate) -> Unit)? = null,
+        onProgress: (progress: Float, currentFrame: Int, totalFrames: Int, message: String) -> Unit = { _, _, _, _ -> }
     ): ExportResult = withContext(Dispatchers.Default) {
         cleanupOldExports()
         val q = quality.coerceIn(0.1f, 1f)
@@ -85,25 +114,38 @@ class ExportEngine(
             ExportFormat.MP4_VIDEO -> min(max(rawW, rawH), 3840)
             ExportFormat.PNG_SEQUENCE -> min(max(rawW, rawH), 1280)
             ExportFormat.STILL_FRAME -> min(max(rawW, rawH), 3840)
+            ExportFormat.AUDIO_M4A, ExportFormat.AUDIO_WAV -> 0
         }
-        val scale = if (max(rawW, rawH) > capLongEdge) capLongEdge.toFloat() / max(rawW, rawH) else 1f
+        val scale = if (capLongEdge > 0 && max(rawW, rawH) > capLongEdge) capLongEdge.toFloat() / max(rawW, rawH) else 1f
         val width = (((rawW * scale).toInt() / 16) * 16).coerceAtLeast(64)
         val height = (((rawH * scale).toInt() / 16) * 16).coerceAtLeast(64)
-        val safeName = project.name.replace(Regex("[^A-Za-z0-9_-]"), "_").ifBlank { "AfterEffects_Export" }
         val stamp = System.currentTimeMillis() / 1000L
+        val displayFileName = defaultExportFileName(project.name, format)
+        val cacheBaseName = sanitizeCacheFileName(project.name)
+
+        val emit: (ExportProgressUpdate) -> Unit = { upd ->
+            onProgress(upd.progress, upd.currentFrame, upd.totalFrames, upd.message)
+            onProgressUpdate?.invoke(upd)
+        }
 
         when (format) {
             ExportFormat.STILL_FRAME -> exportStillPng(
-                project, currentTimeMs, width, height, "${safeName}_frame_$stamp.png", onProgress
+                project, currentTimeMs, width, height, displayFileName, "${cacheBaseName}_frame_$stamp.png", emit
             )
             ExportFormat.PNG_SEQUENCE -> exportPngSequenceZip(
-                project, fps, width, height, "${safeName}_seq_$stamp.zip", stamp, onProgress
+                project, fps, width, height, displayFileName, "${cacheBaseName}_seq_$stamp.zip", stamp, emit
             )
             ExportFormat.ANIMATED_GIF -> exportAnimatedGif(
-                project, fps.coerceAtMost(20), width, height, "${safeName}_$stamp.gif", onProgress
+                project, fps.coerceAtMost(20), width, height, displayFileName, "${cacheBaseName}_$stamp.gif", emit
             )
             ExportFormat.MP4_VIDEO -> exportMp4Video(
-                project, fps, width, height, q, "${safeName}_$stamp.mp4", stamp, onProgress
+                project, fps, width, height, q, displayFileName, "${cacheBaseName}_$stamp.mp4", stamp, emit
+            )
+            ExportFormat.AUDIO_M4A -> exportAudioM4a(
+                project, audioSampleRate, audioBitrateKbps, displayFileName, "${cacheBaseName}_$stamp.m4a", emit
+            )
+            ExportFormat.AUDIO_WAV -> exportAudioWav(
+                project, audioSampleRate, displayFileName, "${cacheBaseName}_$stamp.wav", emit
             )
         }
     }
@@ -122,6 +164,8 @@ class ExportEngine(
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) MediaStore.Downloads.EXTERNAL_CONTENT_URI
                 else MediaStore.Files.getContentUri("external")
             )
+            ExportFormat.AUDIO_M4A,
+            ExportFormat.AUDIO_WAV -> (Environment.DIRECTORY_MUSIC + "/AfterEffects") to MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
         }
 
         val uri = saveToMediaStore(
@@ -137,6 +181,7 @@ class ExportEngine(
             ExportFormat.MP4_VIDEO -> "Movies/AfterEffects/${result.fileName}"
             ExportFormat.ANIMATED_GIF, ExportFormat.STILL_FRAME -> "Pictures/AfterEffects/${result.fileName}"
             ExportFormat.PNG_SEQUENCE -> "Downloads/AfterEffects/${result.fileName}"
+            ExportFormat.AUDIO_M4A, ExportFormat.AUDIO_WAV -> "Music/AfterEffects/${result.fileName}"
         }
 
         result.copy(
@@ -151,30 +196,50 @@ class ExportEngine(
         timeMs: Long,
         w: Int,
         h: Int,
-        fileName: String,
-        onProgress: (Float, Int, Int, String) -> Unit
+        displayFileName: String,
+        cacheFileName: String,
+        emit: (ExportProgressUpdate) -> Unit
     ): ExportResult {
-        onProgress(0.25f, 0, 1, "Rendering RGBA frame (${w}×${h})...")
+        val startClock = SystemClock.elapsedRealtime()
+        emit(ExportProgressUpdate(0.25f, 0, 1, "Rendering RGBA frame (${w}×${h})...", timecodeMs = timeMs))
         renderEngine.beginExportSession()
-        val outFile = File(exportCacheDir, fileName)
+        val outFile = File(exportCacheDir, cacheFileName)
+        var completed = false
         try {
             val bmp = renderEngine.renderFrame(project, timeMs, w, h, drawTransparentChecker = false, isExport = true)
             try {
-                onProgress(0.75f, 1, 1, "Encoding PNG with alpha transparency...")
+                val previewCopy = createLivePreviewSnapshot(bmp)
+                val elapsed = (SystemClock.elapsedRealtime() - startClock).coerceAtLeast(1L)
+                emit(
+                    ExportProgressUpdate(
+                        progress = 0.75f,
+                        currentFrame = 1,
+                        totalFrames = 1,
+                        message = "Encoding PNG with alpha transparency...",
+                        previewBitmap = previewCopy,
+                        timecodeMs = timeMs,
+                        elapsedMs = elapsed,
+                        fpsSpeed = 1000f / elapsed,
+                        remainingMs = 0L
+                    )
+                )
                 FileOutputStream(outFile).use { os ->
                     bmp.compress(Bitmap.CompressFormat.PNG, 100, os)
                 }
+                completed = true
             } finally {
                 if (!bmp.isRecycled) bmp.recycle()
             }
         } finally {
             renderEngine.endExportSession()
+            if (!completed) runCatching { if (outFile.exists()) outFile.delete() }
         }
-        onProgress(1f, 1, 1, "Frame ready")
+        val elapsed = (SystemClock.elapsedRealtime() - startClock).coerceAtLeast(1L)
+        emit(ExportProgressUpdate(1f, 1, 1, "Frame ready", timecodeMs = timeMs, elapsedMs = elapsed, fpsSpeed = 1000f / elapsed))
         return ExportResult(
             format = ExportFormat.STILL_FRAME,
-            fileName = fileName,
-            displayPath = "Ready to save · $fileName",
+            fileName = displayFileName,
+            displayPath = "Ready to save · $displayFileName",
             uri = null,
             localPreviewPath = outFile.absolutePath,
             previewPosterPath = outFile.absolutePath,
@@ -194,16 +259,19 @@ class ExportEngine(
         fps: Int,
         w: Int,
         h: Int,
-        fileName: String,
+        displayFileName: String,
+        cacheFileName: String,
         stamp: Long,
-        onProgress: (Float, Int, Int, String) -> Unit
+        emit: (ExportProgressUpdate) -> Unit
     ): ExportResult {
         val totalFrames = ((project.durationMs / 1000.0) * fps).toInt().coerceIn(1, 300)
-        val frameStepMs = 1000.0 / fps.coerceAtLeast(1)
         val ctx = coroutineContext
-        val outFile = File(exportCacheDir, fileName)
+        val outFile = File(exportCacheDir, cacheFileName)
         val posterFile = File(exportCacheDir, "poster_seq_$stamp.png")
         val posterIndex = (totalFrames / 2).coerceIn(0, totalFrames - 1)
+        val startClock = SystemClock.elapsedRealtime()
+        var lastPreviewClock = 0L
+        var completed = false
 
         renderEngine.beginExportSession()
         try {
@@ -212,12 +280,30 @@ class ExportEngine(
                     for (i in 0 until totalFrames) {
                         ctx.ensureActive()
                         val tMs = (i.toLong() * 1000L) / fps.coerceAtLeast(1)
-                        onProgress((i + 1).toFloat() / totalFrames, i + 1, totalFrames, "Rendering RGBA PNG frames...")
                         val bmp = renderEngine.renderFrame(project, tMs, w, h, drawTransparentChecker = false, isExport = true)
                         try {
                             if (i == posterIndex) {
                                 FileOutputStream(posterFile).use { pf -> bmp.compress(Bitmap.CompressFormat.PNG, 100, pf) }
                             }
+                            val now = SystemClock.elapsedRealtime()
+                            val snap = if (i == 0 || now - lastPreviewClock >= 110L || i == totalFrames - 1) {
+                                lastPreviewClock = now
+                                createLivePreviewSnapshot(bmp)
+                            } else null
+                            val (elapsed, speed, rem) = computeExportMetrics(startClock, i + 1, totalFrames)
+                            emit(
+                                ExportProgressUpdate(
+                                    progress = (i + 1).toFloat() / totalFrames,
+                                    currentFrame = i + 1,
+                                    totalFrames = totalFrames,
+                                    message = "Rendering RGBA PNG frames...",
+                                    previewBitmap = snap,
+                                    timecodeMs = tMs,
+                                    elapsedMs = elapsed,
+                                    fpsSpeed = speed,
+                                    remainingMs = rem
+                                )
+                            )
                             val entryName = "frame_%04d.png".format(i + 1)
                             zip.putNextEntry(ZipEntry(entryName))
                             bmp.compress(Bitmap.CompressFormat.PNG, 100, zip)
@@ -228,14 +314,20 @@ class ExportEngine(
                     }
                 }
             }
+            completed = true
         } finally {
             renderEngine.endExportSession()
+            if (!completed) {
+                runCatching { if (outFile.exists()) outFile.delete() }
+                runCatching { if (posterFile.exists()) posterFile.delete() }
+            }
         }
-        onProgress(1f, totalFrames, totalFrames, "PNG Sequence ready")
+        val (elapsed, speed, _) = computeExportMetrics(startClock, totalFrames, totalFrames)
+        emit(ExportProgressUpdate(1f, totalFrames, totalFrames, "PNG Sequence ready", timecodeMs = project.durationMs, elapsedMs = elapsed, fpsSpeed = speed))
         return ExportResult(
             format = ExportFormat.PNG_SEQUENCE,
-            fileName = fileName,
-            displayPath = "Ready to save · $fileName",
+            fileName = displayFileName,
+            displayPath = "Ready to save · $displayFileName",
             uri = null,
             localPreviewPath = outFile.absolutePath,
             previewPosterPath = posterFile.absolutePath,
@@ -255,15 +347,18 @@ class ExportEngine(
         fps: Int,
         w: Int,
         h: Int,
-        fileName: String,
-        onProgress: (Float, Int, Int, String) -> Unit
+        displayFileName: String,
+        cacheFileName: String,
+        emit: (ExportProgressUpdate) -> Unit
     ): ExportResult {
         val gifFps = fps.coerceIn(8, 20)
         val totalFrames = ((project.durationMs / 1000.0) * gifFps).toInt().coerceIn(1, 150)
         val delayCs = (100 / gifFps).coerceAtLeast(4)
-        val frameStepMs = 1000.0 / gifFps
         val ctx = coroutineContext
-        val outFile = File(exportCacheDir, fileName)
+        val outFile = File(exportCacheDir, cacheFileName)
+        val startClock = SystemClock.elapsedRealtime()
+        var lastPreviewClock = 0L
+        var completed = false
 
         renderEngine.beginExportSession()
         try {
@@ -273,9 +368,27 @@ class ExportEngine(
                 for (i in 0 until totalFrames) {
                     ctx.ensureActive()
                     val tMs = (i.toLong() * 1000L) / gifFps
-                    onProgress((i + 1).toFloat() / totalFrames, i + 1, totalFrames, "Encoding Animated GIF...")
                     val bmp = renderEngine.renderFrame(project, tMs, w, h, drawTransparentChecker = false, isExport = true)
                     try {
+                        val now = SystemClock.elapsedRealtime()
+                        val snap = if (i == 0 || now - lastPreviewClock >= 110L || i == totalFrames - 1) {
+                            lastPreviewClock = now
+                            createLivePreviewSnapshot(bmp)
+                        } else null
+                        val (elapsed, speed, rem) = computeExportMetrics(startClock, i + 1, totalFrames)
+                        emit(
+                            ExportProgressUpdate(
+                                progress = (i + 1).toFloat() / totalFrames,
+                                currentFrame = i + 1,
+                                totalFrames = totalFrames,
+                                message = "Encoding Animated GIF...",
+                                previewBitmap = snap,
+                                timecodeMs = tMs,
+                                elapsedMs = elapsed,
+                                fpsSpeed = speed,
+                                remainingMs = rem
+                            )
+                        )
                         encoder.addFrame(bmp, delayCs)
                     } finally {
                         if (!bmp.isRecycled) bmp.recycle()
@@ -283,14 +396,17 @@ class ExportEngine(
                 }
                 encoder.finish()
             }
+            completed = true
         } finally {
             renderEngine.endExportSession()
+            if (!completed) runCatching { if (outFile.exists()) outFile.delete() }
         }
-        onProgress(1f, totalFrames, totalFrames, "Animated GIF ready")
+        val (elapsed, speed, _) = computeExportMetrics(startClock, totalFrames, totalFrames)
+        emit(ExportProgressUpdate(1f, totalFrames, totalFrames, "Animated GIF ready", timecodeMs = project.durationMs, elapsedMs = elapsed, fpsSpeed = speed))
         return ExportResult(
             format = ExportFormat.ANIMATED_GIF,
-            fileName = fileName,
-            displayPath = "Ready to save · $fileName",
+            fileName = displayFileName,
+            displayPath = "Ready to save · $displayFileName",
             uri = null,
             localPreviewPath = outFile.absolutePath,
             previewPosterPath = outFile.absolutePath,
@@ -305,15 +421,136 @@ class ExportEngine(
         )
     }
 
+    private suspend fun exportAudioM4a(
+        project: Project,
+        sampleRate: Int,
+        bitrateKbps: Int,
+        displayFileName: String,
+        cacheFileName: String,
+        emit: (ExportProgressUpdate) -> Unit
+    ): ExportResult {
+        val outFile = File(exportCacheDir, cacheFileName)
+        if (outFile.exists()) outFile.delete()
+        val startClock = SystemClock.elapsedRealtime()
+        var completed = false
+        val safeRate = sampleRate.coerceIn(22_050, 48_000)
+        val safeBitrateBps = (bitrateKbps.coerceIn(96, 320)) * 1000
+        try {
+            val mixed = TimelineAudioMixer.exportM4aFile(
+                context = context,
+                project = project,
+                outFile = outFile,
+                sampleRate = safeRate,
+                bitrateBps = safeBitrateBps
+            ) { prog, curStep, totalSteps, tcMs, msg ->
+                val (elapsed, speed, rem) = computeExportMetrics(startClock, curStep, totalSteps)
+                emit(
+                    ExportProgressUpdate(
+                        progress = prog,
+                        currentFrame = curStep,
+                        totalFrames = totalSteps,
+                        message = msg,
+                        timecodeMs = tcMs,
+                        elapsedMs = elapsed,
+                        fpsSpeed = speed,
+                        remainingMs = rem
+                    )
+                )
+            }
+            completed = true
+            return ExportResult(
+                format = ExportFormat.AUDIO_M4A,
+                fileName = displayFileName,
+                displayPath = "Ready to save · $displayFileName",
+                uri = null,
+                localPreviewPath = outFile.absolutePath,
+                previewPosterPath = null,
+                mimeType = ExportFormat.AUDIO_M4A.mimeType,
+                width = 0,
+                height = 0,
+                fps = 0,
+                durationMs = mixed.durationMs,
+                frameCount = (mixed.samples.size / mixed.channels),
+                fileSizeBytes = outFile.length(),
+                savedToGallery = false,
+                sampleRate = mixed.sampleRate,
+                audioBitrateKbps = bitrateKbps.coerceIn(96, 320),
+                audioChannels = mixed.channels
+            )
+        } finally {
+            if (!completed) runCatching { if (outFile.exists()) outFile.delete() }
+        }
+    }
+
+    private suspend fun exportAudioWav(
+        project: Project,
+        sampleRate: Int,
+        displayFileName: String,
+        cacheFileName: String,
+        emit: (ExportProgressUpdate) -> Unit
+    ): ExportResult {
+        val outFile = File(exportCacheDir, cacheFileName)
+        if (outFile.exists()) outFile.delete()
+        val startClock = SystemClock.elapsedRealtime()
+        var completed = false
+        val safeRate = sampleRate.coerceIn(22_050, 48_000)
+        val pcmBitrateKbps = (safeRate * TimelineAudioMixer.CHANNELS * TimelineAudioMixer.BITS_PER_SAMPLE) / 1000
+        try {
+            val mixed = TimelineAudioMixer.exportWavFile(
+                context = context,
+                project = project,
+                outFile = outFile,
+                sampleRate = safeRate
+            ) { prog, curStep, totalSteps, tcMs, msg ->
+                val (elapsed, speed, rem) = computeExportMetrics(startClock, curStep, totalSteps)
+                emit(
+                    ExportProgressUpdate(
+                        progress = prog,
+                        currentFrame = curStep,
+                        totalFrames = totalSteps,
+                        message = msg,
+                        timecodeMs = tcMs,
+                        elapsedMs = elapsed,
+                        fpsSpeed = speed,
+                        remainingMs = rem
+                    )
+                )
+            }
+            completed = true
+            return ExportResult(
+                format = ExportFormat.AUDIO_WAV,
+                fileName = displayFileName,
+                displayPath = "Ready to save · $displayFileName",
+                uri = null,
+                localPreviewPath = outFile.absolutePath,
+                previewPosterPath = null,
+                mimeType = ExportFormat.AUDIO_WAV.mimeType,
+                width = 0,
+                height = 0,
+                fps = 0,
+                durationMs = mixed.durationMs,
+                frameCount = (mixed.samples.size / mixed.channels),
+                fileSizeBytes = outFile.length(),
+                savedToGallery = false,
+                sampleRate = mixed.sampleRate,
+                audioBitrateKbps = pcmBitrateKbps,
+                audioChannels = mixed.channels
+            )
+        } finally {
+            if (!completed) runCatching { if (outFile.exists()) outFile.delete() }
+        }
+    }
+
     private suspend fun exportMp4Video(
         project: Project,
         fps: Int,
         w: Int,
         h: Int,
         quality: Float,
-        fileName: String,
+        displayFileName: String,
+        cacheFileName: String,
         stamp: Long,
-        onProgress: (Float, Int, Int, String) -> Unit
+        emit: (ExportProgressUpdate) -> Unit
     ): ExportResult {
         val hasTwixtorSmooth = TwixtorVideoEngine.hasActiveTwixtorSmoothClip(project)
         val safeFps = if (hasTwixtorSmooth) {
@@ -322,9 +559,51 @@ class ExportEngine(
             fps.coerceIn(12, 60)
         }
         val totalFrames = ((project.durationMs / 1000.0) * safeFps).toInt().coerceIn(1, 7200)
-        val outFile = File(exportCacheDir, fileName)
+        val outFile = File(exportCacheDir, cacheFileName)
         if (outFile.exists()) outFile.delete()
         val posterFile = File(exportCacheDir, "poster_mp4_$stamp.png")
+        val startClock = SystemClock.elapsedRealtime()
+        var lastPreviewClock = 0L
+
+        // Pre-mix & encode synced timeline audio to a temporary AAC track when audio is present
+        emit(
+            ExportProgressUpdate(
+                progress = 0.01f,
+                currentFrame = 0,
+                totalFrames = totalFrames,
+                message = "Preparing synced audio & video tracks..."
+            )
+        )
+        val tempAudioFile: File? = TimelineAudioMixer.prepareTempAacForVideoMux(
+            context = context,
+            project = project,
+            cacheDir = exportCacheDir,
+            stamp = stamp
+        )
+        var audioExtractor: MediaExtractor? = null
+        var audioSourceFormat: MediaFormat? = null
+        if (tempAudioFile != null && tempAudioFile.exists()) {
+            val ext = MediaExtractor()
+            val foundFormat = runCatching {
+                ext.setDataSource(tempAudioFile.absolutePath)
+                var fmt: MediaFormat? = null
+                for (i in 0 until ext.trackCount) {
+                    val f = ext.getTrackFormat(i)
+                    if (f.getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true) {
+                        ext.selectTrack(i)
+                        fmt = f
+                        break
+                    }
+                }
+                fmt
+            }.getOrNull()
+            if (foundFormat != null) {
+                audioExtractor = ext
+                audioSourceFormat = foundFormat
+            } else {
+                runCatching { ext.release() }
+            }
+        }
 
         val baseBitrate = (w.toLong() * h.toLong() * (safeFps / 30f)).toLong()
         val bitrate = (baseBitrate * (2.5f + quality * 9.5f)).toInt().coerceIn(1_500_000, 48_000_000)
@@ -345,7 +624,8 @@ class ExportEngine(
             MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
         }
         val muxer = MediaMuxer(outFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-        var trackIndex = -1
+        var videoTrackIndex = -1
+        var audioTrackIndex = -1
         var muxerStarted = false
         var lastMuxedPtsUs = -1L
         val bufferInfo = MediaCodec.BufferInfo()
@@ -357,6 +637,7 @@ class ExportEngine(
         val yRowScratch = ByteArray(encW)
         val yuvByteScratch = ByteArray(yuvFrameSize)
         val isSemiPlanarFallback = chosenColorFormat == MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar
+        var completed = false
 
         renderEngine.beginExportSession()
         try {
@@ -376,7 +657,10 @@ class ExportEngine(
                         }
                         outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                             if (!muxerStarted) {
-                                trackIndex = muxer.addTrack(codec.outputFormat)
+                                videoTrackIndex = muxer.addTrack(codec.outputFormat)
+                                if (audioSourceFormat != null) {
+                                    audioTrackIndex = runCatching { muxer.addTrack(audioSourceFormat) }.getOrDefault(-1)
+                                }
                                 muxer.start()
                                 muxerStarted = true
                             }
@@ -398,7 +682,7 @@ class ExportEngine(
                                     bufferInfo.presentationTimeUs = safePts
                                     encoded.position(bufferInfo.offset)
                                     encoded.limit(bufferInfo.offset + bufferInfo.size)
-                                    muxer.writeSampleData(trackIndex, encoded, bufferInfo)
+                                    muxer.writeSampleData(videoTrackIndex, encoded, bufferInfo)
                                 }
                             }
                             codec.releaseOutputBuffer(outIdx, false)
@@ -417,18 +701,13 @@ class ExportEngine(
                 return -1
             }
 
+            val encodeStartClock = SystemClock.elapsedRealtime()
             for (frameIndex in 0 until totalFrames) {
                 coroutineContext.ensureActive()
                 // Strictly linear presentation timestamp (frameIndex * 1_000_000L / 60L at 60fps)
                 // passed at exact microsecond precision into RenderEngine / TwixtorVideoEngine.
                 val presentationTimeUs = computeLinearPresentationTimeUs(frameIndex, safeFps)
                 val frameTimeMs = presentationTimeUs / 1000L
-                onProgress(
-                    (frameIndex + 1).toFloat() / totalFrames,
-                    frameIndex + 1,
-                    totalFrames,
-                    "Encoding H.264 MP4 (${encW}×${encH} · ${safeFps}fps)..."
-                )
 
                 val bmp = renderEngine.renderFrame(
                     project = project,
@@ -440,14 +719,36 @@ class ExportEngine(
                     timeUs = presentationTimeUs,
                     reusableTargetBitmap = reusableMasterBmp
                 )
+                val previewSnap: Bitmap?
                 try {
                     if (frameIndex == 0) {
                         FileOutputStream(posterFile).use { pf -> bmp.compress(Bitmap.CompressFormat.PNG, 92, pf) }
                     }
+                    val now = SystemClock.elapsedRealtime()
+                    previewSnap = if (frameIndex == 0 || now - lastPreviewClock >= 100L || frameIndex == totalFrames - 1) {
+                        lastPreviewClock = now
+                        createLivePreviewSnapshot(bmp)
+                    } else null
                     bmp.getPixels(argbPixels, 0, encW, 0, 0, encW, encH)
                 } finally {
                     if (bmp !== reusableMasterBmp && !bmp.isRecycled) bmp.recycle()
                 }
+
+                val (elapsed, speed, rem) = computeExportMetrics(encodeStartClock, frameIndex + 1, totalFrames)
+                val prog = ((frameIndex + 1).toFloat() / totalFrames) * (if (audioTrackIndex >= 0) 0.96f else 1f)
+                emit(
+                    ExportProgressUpdate(
+                        progress = prog.coerceIn(0f, 0.99f),
+                        currentFrame = frameIndex + 1,
+                        totalFrames = totalFrames,
+                        message = "Encoding H.264 MP4 (${encW}×${encH} · ${safeFps}fps)...",
+                        previewBitmap = previewSnap,
+                        timecodeMs = frameTimeMs,
+                        elapsedMs = elapsed,
+                        fpsSpeed = speed,
+                        remainingMs = rem
+                    )
+                )
 
                 val inIdx = dequeueInputWithDrain()
                 if (inIdx < 0) error("Video encoder timed out waiting for input buffer at frame $frameIndex")
@@ -482,19 +783,66 @@ class ExportEngine(
                 codec.queueInputBuffer(eosIdx, 0, 0, endPtsUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
             }
             drainOutput(waitForEos = true)
+
+            // Mux synced AAC audio track alongside the H.264 video track when audio is present
+            if (muxerStarted && audioTrackIndex >= 0 && audioExtractor != null) {
+                val maxAudioPtsUs = project.durationMs * 1000L + 50_000L
+                val audioBuf = ByteBuffer.allocate(64 * 1024)
+                val audioInfo = MediaCodec.BufferInfo()
+                var lastAudioPtsUs = -1L
+                while (true) {
+                    coroutineContext.ensureActive()
+                    audioBuf.clear()
+                    val sampleSize = audioExtractor.readSampleData(audioBuf, 0)
+                    if (sampleSize < 0) break
+                    val samplePtsUs = audioExtractor.sampleTime.coerceAtLeast(0L)
+                    if (samplePtsUs > maxAudioPtsUs) break
+                    val safeAudioPts = if (samplePtsUs <= lastAudioPtsUs) lastAudioPtsUs + 1L else samplePtsUs
+                    lastAudioPtsUs = safeAudioPts
+                    audioInfo.offset = 0
+                    audioInfo.size = sampleSize
+                    audioInfo.presentationTimeUs = safeAudioPts
+                    audioInfo.flags = if ((audioExtractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) {
+                        MediaCodec.BUFFER_FLAG_KEY_FRAME
+                    } else 0
+                    audioBuf.position(0)
+                    audioBuf.limit(sampleSize)
+                    muxer.writeSampleData(audioTrackIndex, audioBuf, audioInfo)
+                    audioExtractor.advance()
+                }
+            }
+            completed = muxerStarted
         } finally {
             renderEngine.endExportSession()
             if (!reusableMasterBmp.isRecycled) reusableMasterBmp.recycle()
             runCatching { codec.stop(); codec.release() }
             if (muxerStarted) runCatching { muxer.stop() }
             runCatching { muxer.release() }
+            runCatching { audioExtractor?.release() }
+            runCatching { if (tempAudioFile != null && tempAudioFile.exists()) tempAudioFile.delete() }
+            if (!completed) {
+                runCatching { if (outFile.exists()) outFile.delete() }
+                runCatching { if (posterFile.exists()) posterFile.delete() }
+            }
         }
 
-        onProgress(1f, totalFrames, totalFrames, "MP4 Video ready")
+        val (elapsed, speed, _) = computeExportMetrics(startClock, totalFrames, totalFrames)
+        emit(
+            ExportProgressUpdate(
+                progress = 1f,
+                currentFrame = totalFrames,
+                totalFrames = totalFrames,
+                message = "MP4 Video ready",
+                timecodeMs = project.durationMs,
+                elapsedMs = elapsed,
+                fpsSpeed = speed,
+                remainingMs = 0L
+            )
+        )
         return ExportResult(
             format = ExportFormat.MP4_VIDEO,
-            fileName = fileName,
-            displayPath = "Ready to save · $fileName",
+            fileName = displayFileName,
+            displayPath = "Ready to save · $displayFileName",
             uri = null,
             localPreviewPath = outFile.absolutePath,
             previewPosterPath = posterFile.absolutePath,
@@ -507,6 +855,27 @@ class ExportEngine(
             fileSizeBytes = outFile.length(),
             savedToGallery = false
         )
+    }
+
+    private fun createLivePreviewSnapshot(src: Bitmap): Bitmap? {
+        if (src.isRecycled || src.width < 1 || src.height < 1) return null
+        val maxEdge = 360
+        val scale = (maxEdge.toFloat() / max(src.width, src.height)).coerceAtMost(1f)
+        val dstW = (src.width * scale).roundToInt().coerceAtLeast(16)
+        val dstH = (src.height * scale).roundToInt().coerceAtLeast(16)
+        return runCatching {
+            Bitmap.createScaledBitmap(src, dstW, dstH, true)
+        }.getOrNull()
+    }
+
+    private fun computeExportMetrics(startClockMs: Long, doneUnits: Int, totalUnits: Int): Triple<Long, Float, Long> {
+        val elapsedMs = (SystemClock.elapsedRealtime() - startClockMs).coerceAtLeast(1L)
+        val fpsSpeed = (doneUnits.toFloat() / (elapsedMs / 1000f)).coerceAtLeast(0f)
+        val remainingUnits = (totalUnits - doneUnits).coerceAtLeast(0)
+        val remainingMs = if (doneUnits > 0 && fpsSpeed > 0.05f) {
+            ((remainingUnits / fpsSpeed) * 1000f).roundToLong().coerceAtLeast(0L)
+        } else 0L
+        return Triple(elapsedMs, fpsSpeed, remainingMs)
     }
 
     private data class SelectedAvcEncoder(
@@ -733,6 +1102,23 @@ class ExportEngine(
 
     companion object {
         /**
+         * Builds the user-facing default export filename from the project title
+         * (e.g., "Project 1" -> "Project 1.mp4", "Project 1.m4a", "Project 1.wav").
+         */
+        fun defaultExportFileName(projectName: String, format: ExportFormat): String {
+            val cleaned = projectName
+                .replace(Regex("[/\\\\:*?\"<>|]"), "")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+                .ifBlank { "Project 1" }
+            return "$cleaned.${format.ext}"
+        }
+
+        private fun sanitizeCacheFileName(projectName: String): String {
+            return projectName.replace(Regex("[^A-Za-z0-9_-]"), "_").ifBlank { "Project_1" }
+        }
+
+        /**
          * Strictly linear presentation timestamp in microseconds for MediaCodec / MediaMuxer.
          * At 60fps: frameIndex * 1_000_000L / 60L -> exact 16,666.67us cadence with zero jitter.
          */
@@ -757,7 +1143,9 @@ class ExportEngine(
             resolution: ResolutionPreset,
             fps: Int,
             durationMs: Long,
-            quality: Float
+            quality: Float,
+            audioSampleRate: Int = TimelineAudioMixer.DEFAULT_SAMPLE_RATE,
+            audioBitrateKbps: Int = 192
         ): Float {
             val secs = (durationMs / 1000f).coerceAtLeast(1f)
             return when (format) {
@@ -785,6 +1173,13 @@ class ExportEngine(
                         ResolutionPreset.RES_1080P -> 1.1f
                         ResolutionPreset.RES_4K -> 2.8f
                     }
+                }
+                ExportFormat.AUDIO_M4A -> {
+                    ((audioBitrateKbps * 1000f * secs) / (8f * 1024f * 1024f)).coerceAtLeast(0.05f)
+                }
+                ExportFormat.AUDIO_WAV -> {
+                    val bytesPerSec = audioSampleRate.toFloat() * TimelineAudioMixer.CHANNELS * 2f
+                    ((bytesPerSec * secs) / (1024f * 1024f)).coerceAtLeast(0.1f)
                 }
             }
         }

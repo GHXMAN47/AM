@@ -272,6 +272,7 @@ fun DashboardHostScreen(
 
     if (showNewProjectSheet) {
         NewProjectBottomSheet(
+            defaultProjectName = state.nextDefaultProjectName,
             defaultResolution = state.defaultNewProjectRes,
             defaultFps = state.defaultNewProjectFps,
             onDismiss = { showNewProjectSheet = false },
@@ -872,11 +873,12 @@ private fun DashboardTemplatesTab(
 
 @Composable
 fun CreateProjectScreen(
+    defaultProjectName: String = "Project 1",
     onBack: () -> Unit,
     onImportXmlClick: () -> Unit,
     onCreate: (String, AspectRatioPreset, ResolutionPreset, Int, BackgroundStyle, Long?) -> Unit
 ) {
-    var projectName by remember { mutableStateOf("") }
+    var projectName by remember(defaultProjectName) { mutableStateOf(defaultProjectName) }
     var aspectRatio by remember { mutableStateOf(AspectRatioPreset.RATIO_9_16) }
     var resolution by remember { mutableStateOf(ResolutionPreset.RES_1080P) }
     var fps by remember { mutableIntStateOf(60) }

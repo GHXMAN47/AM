@@ -34,6 +34,18 @@ import kotlin.math.roundToLong
 object TwixtorVideoEngine {
 
     const val PROXY_PREVIEW_MAX_DIM = 480
+    const val OUTPUT_STEP_FPS = 60.0
+    const val DT_60FPS_US = 1_000_000.0 / OUTPUT_STEP_FPS
+
+    private data class IntegratedCurveCache(
+        val keyHash: Int,
+        val startUs: Long,
+        val stepUs: Double,
+        val prefixAreaUs: DoubleArray
+    )
+
+    private val curveCacheLock = Any()
+    private val curveCache = LinkedHashMap<Int, IntegratedCurveCache>(8, 0.75f, true)
 
     data class SubFramePosition(
         val clampedSourceTimeUs: Double,
@@ -41,6 +53,30 @@ object TwixtorVideoEngine {
         val baseFrameIndex: Long,
         val alpha: Float
     )
+
+    /**
+     * Strictly clamps accumulated sourceTimeUs into [0, max(0, clipDurationUs - frameDurationUs)]
+     * so end-of-clip requests NEVER overshoot into empty/black frames.
+     */
+    fun clampSourceTimeUs(
+        sourceTimeUs: Double,
+        clipDurationUs: Double,
+        frameDurationUs: Double
+    ): Double {
+        val safeFrameDurUs = frameDurationUs.coerceIn(8_000.0, 100_000.0)
+        val maxValidUs = max(0.0, clipDurationUs - safeFrameDurUs)
+        return sourceTimeUs.coerceIn(0.0, maxValidUs)
+    }
+
+    fun clampSourceTimeUsLong(
+        sourceTimeUs: Long,
+        clipDurationUs: Long,
+        frameDurationUs: Long
+    ): Long {
+        val safeFrameDurUs = frameDurationUs.coerceIn(8_000L, 100_000L)
+        val maxValidUs = max(0L, clipDurationUs - safeFrameDurUs)
+        return sourceTimeUs.coerceIn(0L, maxValidUs)
+    }
 
     data class VideoTimeSample(
         val sourceTimeMs: Double,
@@ -78,11 +114,10 @@ object TwixtorVideoEngine {
         frameDurationUs: Double
     ): SubFramePosition {
         val safeFrameDurUs = frameDurationUs.coerceIn(8_000.0, 100_000.0)
-        val maxValidUs = (mediaDurationUs - safeFrameDurUs).coerceAtLeast(0.0)
-        val clampedUs = sourceTimeUs.coerceIn(0.0, maxValidUs)
+        val clampedUs = clampSourceTimeUs(sourceTimeUs, mediaDurationUs, safeFrameDurUs)
         val rawExactFrame = clampedUs / safeFrameDurUs
         val nearestInt = kotlin.math.round(rawExactFrame)
-        val exactFrame = if (abs(rawExactFrame - nearestInt) < 1e-4) nearestInt else rawExactFrame
+        val exactFrame = if (abs(rawExactFrame - nearestInt) < 1e-5) nearestInt else rawExactFrame
         val baseFrameIndex = floor(exactFrame).toLong().coerceAtLeast(0L)
         val alpha = (exactFrame - floor(exactFrame)).toFloat().coerceIn(0f, 1f)
         return SubFramePosition(
@@ -253,41 +288,103 @@ object TwixtorVideoEngine {
 
     private fun evaluatePropertyAtUs(prop: AnimatedProperty, timeUs: Long): Double {
         if (!prop.isAnimated) return prop.baseValue.toDouble()
-        val floorMs = (timeUs / 1000L).coerceAtLeast(0L)
-        val frac = ((timeUs - floorMs * 1000L) / 1000.0).coerceIn(0.0, 1.0)
-        val v0 = prop.evaluate(floorMs).toDouble()
-        if (frac <= 1e-4) return v0
-        val v1 = prop.evaluate(floorMs + 1L).toDouble()
-        return v0 + (v1 - v0) * frac
+        return prop.evaluateAtMs(timeUs.coerceAtLeast(0L) / 1000.0)
     }
 
     /**
-     * Trapezoidal numerical integral of a % speed curve (100f = 1.0x) from [startMs] to [endMs].
+     * Smooth 60fps (dt = 1/60s) numerical integral of a % speed curve (100f = 1.0x) from [startMs] to [endMs].
      */
     fun integrateSpeedProperty(speedPctProp: AnimatedProperty, startMs: Long, endMs: Long): Double {
         return integrateSpeedPropertyUs(speedPctProp, startMs * 1000L, endMs * 1000L) / 1000.0
     }
 
     /**
-     * High-precision microsecond trapezoidal integral of a % speed curve (100f = 1.0x).
+     * Smooth continuous 60fps-step (dt = 1/60s = 16,666.67us) Simpson numerical integral of a % speed
+     * curve (100f = 1.0x) from [startUs] to [endUs], with an exact fractional tail and prefix-sum
+     * caching so consecutive 60fps output frames advance monotonically with zero quadrature jitter.
      */
     fun integrateSpeedPropertyUs(speedPctProp: AnimatedProperty, startUs: Long, endUs: Long): Double {
         if (endUs <= startUs) return 0.0
         if (!speedPctProp.isAnimated) {
             return (endUs - startUs).toDouble() * (speedPctProp.baseValue.coerceIn(1f, 1000f) / 100.0)
         }
-        val spanUs = endUs - startUs
-        val steps = (spanUs / 20_000L).toInt().coerceIn(24, 240)
-        val dtUs = spanUs.toDouble() / steps
-        var area = 0.0
-        var prevV = evaluatePropertyAtUs(speedPctProp, startUs).coerceIn(1.0, 1000.0) / 100.0
-        for (i in 1..steps) {
-            val tUs = startUs + (i * dtUs).roundToLong()
-            val curV = evaluatePropertyAtUs(speedPctProp, tUs).coerceIn(1.0, 1000.0) / 100.0
-            area += (prevV + curV) * 0.5 * dtUs
-            prevV = curV
+        val spanUs = (endUs - startUs).toDouble()
+        val sorted = speedPctProp.keyframes.sortedBy { it.timeMs }
+        if (sorted.isEmpty()) {
+            return spanUs * (speedPctProp.baseValue.coerceIn(1f, 1000f) / 100.0)
         }
-        return area
+
+        val fullSteps = floor(spanUs / DT_60FPS_US).toInt().coerceAtLeast(0)
+        val cacheKey = buildCurveCacheKey(speedPctProp, startUs)
+        val cachedAreaPrefix = getOrBuildPrefixArea(cacheKey, sorted, startUs, fullSteps)
+
+        val baseTimeUs = startUs + fullSteps * DT_60FPS_US
+        val remUs = (endUs.toDouble() - baseTimeUs).coerceAtLeast(0.0)
+        if (remUs <= 1e-4) {
+            return cachedAreaPrefix[fullSteps]
+        }
+
+        // Simpson's rule over exact fractional remainder [baseTimeUs, endUs]
+        val v0 = AnimatedProperty.evaluateAtMsSorted(sorted, baseTimeUs / 1000.0).coerceIn(1.0, 1000.0) / 100.0
+        val vm = AnimatedProperty.evaluateAtMsSorted(sorted, (baseTimeUs + remUs * 0.5) / 1000.0).coerceIn(1.0, 1000.0) / 100.0
+        val v1 = AnimatedProperty.evaluateAtMsSorted(sorted, endUs / 1000.0).coerceIn(1.0, 1000.0) / 100.0
+        val tailArea = (v0 + 4.0 * vm + v1) * (remUs / 6.0)
+        return cachedAreaPrefix[fullSteps] + tailArea
+    }
+
+    private fun buildCurveCacheKey(prop: AnimatedProperty, startUs: Long): Int {
+        var h = 31 * startUs.hashCode() + prop.baseValue.toBits()
+        for (kf in prop.keyframes) {
+            h = 31 * h + kf.timeMs.hashCode()
+            h = 31 * h + kf.value.toBits()
+            h = 31 * h + kf.easingToNext.preset.ordinal
+            h = 31 * h + kf.easingToNext.x1.toBits()
+            h = 31 * h + kf.easingToNext.y1.toBits()
+            h = 31 * h + kf.easingToNext.x2.toBits()
+            h = 31 * h + kf.easingToNext.y2.toBits()
+        }
+        return h
+    }
+
+    private fun getOrBuildPrefixArea(
+        cacheKey: Int,
+        sorted: List<com.example.model.Keyframe>,
+        startUs: Long,
+        neededSteps: Int
+    ): DoubleArray {
+        val requiredSize = neededSteps + 1
+        synchronized(curveCacheLock) {
+            val existing = curveCache[cacheKey]
+            if (existing != null && existing.startUs == startUs && existing.prefixAreaUs.size >= requiredSize) {
+                return existing.prefixAreaUs
+            }
+            val startIdx: Int
+            val targetCap = max(requiredSize, (existing?.prefixAreaUs?.size ?: 0) + 180)
+            val prefix = DoubleArray(targetCap)
+            if (existing != null && existing.startUs == startUs) {
+                System.arraycopy(existing.prefixAreaUs, 0, prefix, 0, existing.prefixAreaUs.size)
+                startIdx = existing.prefixAreaUs.size - 1
+            } else {
+                prefix[0] = 0.0
+                startIdx = 0
+            }
+            var acc = prefix[startIdx]
+            for (i in startIdx until targetCap - 1) {
+                val t0Us = startUs + i * DT_60FPS_US
+                val tmUs = t0Us + DT_60FPS_US * 0.5
+                val t1Us = t0Us + DT_60FPS_US
+                val v0 = AnimatedProperty.evaluateAtMsSorted(sorted, t0Us / 1000.0).coerceIn(1.0, 1000.0) / 100.0
+                val vm = AnimatedProperty.evaluateAtMsSorted(sorted, tmUs / 1000.0).coerceIn(1.0, 1000.0) / 100.0
+                val v1 = AnimatedProperty.evaluateAtMsSorted(sorted, t1Us / 1000.0).coerceIn(1.0, 1000.0) / 100.0
+                acc += (v0 + 4.0 * vm + v1) * (DT_60FPS_US / 6.0)
+                prefix[i + 1] = acc
+            }
+            if (curveCache.size >= 8 && !curveCache.containsKey(cacheKey)) {
+                curveCache.keys.firstOrNull()?.let { curveCache.remove(it) }
+            }
+            curveCache[cacheKey] = IntegratedCurveCache(cacheKey, startUs, DT_60FPS_US, prefix)
+            return prefix
+        }
     }
 
     /**
@@ -313,7 +410,8 @@ object TwixtorVideoEngine {
         val uri = md.uriString
         if (uri.isBlank()) return null
 
-        val realDurMs = mediaCache.getCachedVideoDurationMs(uri, md.mediaDurationMs)
+        val realDurUs = mediaCache.getCachedVideoDurationUs(uri, md.mediaDurationMs)
+        val realDurMs = (realDurUs / 1000L).coerceAtLeast(200L)
         val srcFps = mediaCache.getVideoSourceFps(uri)
         val frameDurUs = (1_000_000.0 / srcFps.coerceIn(12f, 120f)).coerceIn(8_333.33, 66_666.67)
         val sample = resolveSourceTimestampUs(
@@ -324,7 +422,7 @@ object TwixtorVideoEngine {
         )
         val subFrame = computeSubFramePosition(
             sourceTimeUs = sample.sourceTimeUs,
-            mediaDurationUs = realDurMs * 1000.0,
+            mediaDurationUs = realDurUs.toDouble(),
             frameDurationUs = frameDurUs
         )
         val twixtor = sample.twixtorFx
@@ -333,8 +431,9 @@ object TwixtorVideoEngine {
 
         val hasAnimatedSpeedRamp = md.useVelocityCurve && md.velocityCurve.isAnimated
         val shouldInterpolate = sample.smooth && (
-            sample.effectiveSpeed < 0.96f ||
+            sample.effectiveSpeed < 0.99f ||
                 hasAnimatedSpeedRamp ||
+                md.timeRemapEnabled ||
                 twixtor != null
             )
 
@@ -343,10 +442,12 @@ object TwixtorVideoEngine {
             val workingDim = if (isExport) targetMaxDim.coerceIn(720, 3840) else targetMaxDim.coerceIn(240, 1280)
             if (isExport) {
                 return mediaCache.getExportVideoFrame(uri, clampedMsLong, workingDim)
+                    ?: mediaCache.obtainLastValidVideoFramePooled(uri, isExport = true)
                     ?: mediaCache.getExportVideoFrame(uri, 0L, workingDim)
             }
             val cached = mediaCache.getExactVideoFrame(uri, clampedMsLong, workingDim)
                 ?: mediaCache.getVideoFrame(uri, clampedMsLong, workingDim)
+                ?: mediaCache.obtainLastValidVideoFramePooled(uri, isExport = false)
                 ?: mediaCache.getVideoFrame(uri, 0L, workingDim)
                 ?: return null
             return copyAsOpaqueArgb8888(cached)
@@ -370,7 +471,7 @@ object TwixtorVideoEngine {
             motionBlurEnabled = sample.motionBlurEnabled,
             motionBlurAmount = sample.motionBlurAmount,
             speedRatio = sample.effectiveSpeed
-        )
+        ) ?: mediaCache.obtainLastValidVideoFramePooled(uri, isExport = isExport)
     }
 
     /**

@@ -81,6 +81,7 @@ class MediaCache(private val context: Context) {
 
     private val videoInfoCache = ConcurrentHashMap<String, MediaMetadataInfo>()
     private val videoFpsCache = ConcurrentHashMap<String, Float>()
+    private val videoTrackDurationUsCache = ConcurrentHashMap<String, Long>()
 
     fun getImageBitmap(uriString: String, maxDim: Int = 1080): Bitmap? {
         if (uriString.isBlank()) return null
@@ -247,7 +248,10 @@ class MediaCache(private val context: Context) {
 
         if (decoder != null) {
             videoFpsCache[uriString] = decoder.sourceFps
-            val targetUsLong = targetTimeUs.roundToLong().coerceAtLeast(0L)
+            videoTrackDurationUsCache[uriString] = decoder.durationUs
+            val safeMaxUs = max(0L, decoder.durationUs - decoder.frameDurationUs.toLong())
+            val clampedTargetUs = targetTimeUs.coerceIn(0.0, safeMaxUs.toDouble())
+            val targetUsLong = clampedTargetUs.roundToLong().coerceIn(0L, safeMaxUs)
             val synthesized = runCatching {
                 decoder.withBracketingSlots(targetUsLong) { slotA, slotB ->
                     if (!slotA.valid || slotA.width < 2 || slotA.height < 2) return@withBracketingSlots null
@@ -263,22 +267,22 @@ class MediaCache(private val context: Context) {
                         )
                     }
 
-                    // Exact floating-point sub-frame blend factor alpha in [0, 1]
+                    // Exact continuous floating-point sub-frame blend factor alpha in [0, 1]
                     val spanUs = (validB.ptsUs - slotA.ptsUs).toDouble()
                     val alpha = if (spanUs > 100.0) {
-                        ((targetTimeUs - slotA.ptsUs.toDouble()) / spanUs).toFloat().coerceIn(0f, 1f)
+                        ((clampedTargetUs - slotA.ptsUs.toDouble()) / spanUs).toFloat().coerceIn(0f, 1f)
                     } else {
                         val frameDurUs = decoder.frameDurationUs.coerceAtLeast(1_000.0)
-                        val exactFrame = targetTimeUs / frameDurUs
+                        val exactFrame = clampedTargetUs / frameDurUs
                         (exactFrame - floor(exactFrame)).toFloat().coerceIn(0f, 1f)
                     }
 
-                    if (alpha < 0.012f && !motionBlurEnabled) {
+                    if (alpha < 0.004f && !motionBlurEnabled) {
                         return@withBracketingSlots SequentialVideoDecoder.copyPixelsToPooledBitmap(
                             slotA.pixels, slotA.width, slotA.height
                         )
                     }
-                    if (alpha > 0.988f && !motionBlurEnabled) {
+                    if (alpha > 0.996f && !motionBlurEnabled) {
                         return@withBracketingSlots SequentialVideoDecoder.copyPixelsToPooledBitmap(
                             validB.pixels, validB.width, validB.height
                         )
@@ -302,12 +306,18 @@ class MediaCache(private val context: Context) {
                 }
             }.getOrNull()
 
-            if (synthesized != null) return synthesized
-
-            // Hold last valid frame cleanly if decoder hit EOS
-            decoder.getLastValidBitmap()?.let { lastBmp ->
-                return SequentialVideoDecoder.copyAsOpaqueArgb8888(lastBmp)
+            if (synthesized != null) {
+                rememberLastValidFrame(uriString, synthesized, isExport)
+                return synthesized
             }
+
+            // Hold last valid frame cleanly if decoder hit EOS (NEVER output black!)
+            decoder.getLastValidBitmap()?.let { lastBmp ->
+                val copy = SequentialVideoDecoder.copyAsOpaqueArgb8888(lastBmp)
+                rememberLastValidFrame(uriString, copy, isExport)
+                return copy
+            }
+            obtainLastValidVideoFramePooled(uriString, isExport)?.let { return it }
         }
 
         // Fallback path if MediaCodec could not decode this container/codec
@@ -559,13 +569,48 @@ class MediaCache(private val context: Context) {
     }
 
     /**
-     * Returns the cached real video duration in ms (or probes it cleanly once),
-     * preventing out-of-range microsecond timestamps in Twixtor / Velocity curves.
+     * Returns the cached real video duration in ms (preferring the tighter video-track duration
+     * over container duration when audio outlasts video), preventing end-of-clip black frames.
      */
     fun getCachedVideoDurationMs(uriString: String, fallbackMs: Long = 5000L): Long {
-        if (uriString.isBlank()) return fallbackMs.coerceAtLeast(500L)
-        val info = getOrProbeVideoInfo(uriString)
-        return (info?.durationMs ?: fallbackMs).coerceAtLeast(200L)
+        return (getCachedVideoDurationUs(uriString, fallbackMs) / 1000L).coerceAtLeast(200L)
+    }
+
+    fun getCachedVideoDurationUs(uriString: String, fallbackMs: Long = 5000L): Long {
+        if (uriString.isBlank()) return fallbackMs.coerceAtLeast(500L) * 1000L
+        val infoDurUs = (getOrProbeVideoInfo(uriString)?.durationMs ?: fallbackMs).coerceAtLeast(200L) * 1000L
+        val trackDurUs = videoTrackDurationUsCache[uriString]
+        return if (trackDurUs != null && trackDurUs >= 100_000L) {
+            minOf(infoDurUs, trackDurUs)
+        } else {
+            infoDurUs
+        }
+    }
+
+    fun obtainLastValidVideoFramePooled(uriString: String, isExport: Boolean): Bitmap? {
+        if (uriString.isBlank()) return null
+        if (isExport) {
+            synchronized(exportRetrieverLock) {
+                exportLastValidFrames[uriString]?.takeIf { !it.isRecycled }?.let {
+                    return SequentialVideoDecoder.copyAsOpaqueArgb8888(it)
+                }
+                exportDecoders.entries.firstOrNull { it.key.startsWith("$uriString@") }
+                    ?.value?.getLastValidBitmap()?.let {
+                        return SequentialVideoDecoder.copyAsOpaqueArgb8888(it)
+                    }
+            }
+        } else {
+            previewLastValidFrames[uriString]?.takeIf { !it.isRecycled }?.let {
+                return SequentialVideoDecoder.copyAsOpaqueArgb8888(it)
+            }
+            synchronized(previewDecoderLock) {
+                previewDecoders.entries.firstOrNull { it.key.startsWith("$uriString@") }
+                    ?.value?.getLastValidBitmap()?.let {
+                        return SequentialVideoDecoder.copyAsOpaqueArgb8888(it)
+                    }
+            }
+        }
+        return null
     }
 
     fun probeMediaDurationMs(uri: Uri, fallbackMs: Long = 5000L): Long {
@@ -679,6 +724,7 @@ class MediaCache(private val context: Context) {
         exactVideoFrameCache.evictAll()
         videoInfoCache.clear()
         videoFpsCache.clear()
+        videoTrackDurationUsCache.clear()
         previewLastValidFrames.clear()
         synchronized(previewDecoderLock) {
             previewDecoders.values.forEach { runCatching { it.release() } }
@@ -712,6 +758,7 @@ class MediaCache(private val context: Context) {
             )?.also { dec ->
                 exportDecoders[key] = dec
                 videoFpsCache[uriString] = dec.sourceFps
+                videoTrackDurationUsCache[uriString] = dec.durationUs
             } ?: run {
                 exportDecoderFailed.add(key)
                 null
@@ -753,6 +800,7 @@ class MediaCache(private val context: Context) {
             }
             previewDecoders[key] = opened
             videoFpsCache[uriString] = opened.sourceFps
+            videoTrackDurationUsCache[uriString] = opened.durationUs
             opened
         }
     }
@@ -769,13 +817,26 @@ class MediaCache(private val context: Context) {
         return SequentialVideoDecoder.copyAsOpaqueArgb8888(bmp)
     }
 
+    private fun rememberLastValidFrame(uriString: String, latestOwned: Bitmap, isExport: Boolean) {
+        if (latestOwned.isRecycled) return
+        if (isExport) {
+            updateExportLastValidFrame(uriString, latestOwned)
+        } else {
+            val copy = SequentialVideoDecoder.copyAsOpaqueArgb8888(latestOwned)
+            val prev = previewLastValidFrames.put(uriString, copy)
+            if (prev != null && prev !== copy && !prev.isRecycled) {
+                TwixtorOpticalFlow.recycleOrPoolBitmap(prev)
+            }
+        }
+    }
+
     private fun updateExportLastValidFrame(uriString: String, latestOwned: Bitmap) {
         if (latestOwned.isRecycled) return
         val copy = SequentialVideoDecoder.copyAsOpaqueArgb8888(latestOwned)
         synchronized(exportRetrieverLock) {
             val prev = exportLastValidFrames.put(uriString, copy)
             if (prev != null && prev !== copy && !prev.isRecycled) {
-                prev.recycle()
+                TwixtorOpticalFlow.recycleOrPoolBitmap(prev)
             }
         }
     }

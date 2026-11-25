@@ -56,14 +56,69 @@ enum class GroupMaskMode(val label: String) {
 }
 
 enum class ShapePreset(val label: String) {
-    RECTANGLE("Rectangle"),
-    ROUNDED_RECT("Rounded Rect"),
+    // Page 1 — Core 3x7 Alight Motion Vector Shape Grid (21 shapes)
     CIRCLE("Circle"),
+    ROUNDED_RECT("Rounded Square"),
+    PLUS_CROSS("Plus"),
+    CURVED_ARC("Curved Arc"),
     TRIANGLE("Triangle"),
-    STAR("Star"),
+    SPEECH_BUBBLE("Speech Bubble"),
+    U_TURN_ARROW("U-Turn Arrow"),
+    PIE_WEDGE("Pie Wedge"),
     POLYGON("Hexagon"),
+    FLOWER_STAR("Flower"),
+    THICK_ARROW("Thick Arrow"),
+    TRAPEZOID("Trapezoid"),
+    CURVED_ARROW("Curved Arrow"),
+    RECTANGLE("Square"),
+    STAR("5-Point Star"),
+    THIN_LINE("Thin Line"),
+    THICK_LINE("Thick Line"),
+    OCTAGON("Custom Polygon"),
+    RIGHT_ANGLE_ARROW("Right-Angle Arrow"),
+    TRIPLE_CHEVRON("Triple Chevron"),
+    HEART("Heart"),
+
+    // Page 2 — Extended Vector Shapes & Badges
     ARROW("Arrow"),
-    HEART("Heart")
+    DIAMOND("Diamond"),
+    RING("Ring"),
+    CRESCENT("Crescent"),
+    LIGHTNING("Lightning"),
+    SHIELD("Shield"),
+    CAPSULE("Capsule"),
+    DOUBLE_ARROW("Double Arrow"),
+    SPARKLE("Sparkle"),
+    SEMICIRCLE("Semicircle"),
+    PARALLELOGRAM("Parallelogram"),
+    PENTAGON("Pentagon"),
+    CHEVRON_RIGHT("Chevron"),
+    STARBURST_8("8-Point Star")
+}
+
+object ProjectNaming {
+    private val PROJECT_NUM_REGEX = Regex("^project\\s+(\\d+)$", RegexOption.IGNORE_CASE)
+
+    /**
+     * Scans existing saved project titles and returns the next non-colliding sequential default name
+     * ("Project 1", "Project 2", "Project 3", ...).
+     */
+    fun nextSequentialProjectName(existingNames: Collection<String>): String {
+        val normalized = existingNames.map { it.trim().lowercase() }.toSet()
+        var maxNum = 0
+        for (raw in existingNames) {
+            val match = PROJECT_NUM_REGEX.matchEntire(raw.trim())
+            val num = match?.groupValues?.getOrNull(1)?.toIntOrNull()
+            if (num != null && num > maxNum) {
+                maxNum = num
+            }
+        }
+        var candidateNum = (maxNum + 1).coerceAtLeast(1)
+        while ("project $candidateNum" in normalized) {
+            candidateNum++
+        }
+        return "Project $candidateNum"
+    }
 }
 
 enum class LayerBlendMode(val label: String) {

@@ -1569,19 +1569,121 @@ class RenderEngine(
         val path = Path()
         val cx = w / 2f; val cy = h / 2f
         val rx = w / 2f; val ry = h / 2f
+        val rMin = min(rx, ry)
         when (preset) {
             ShapePreset.RECTANGLE -> path.addRect(0f, 0f, w, h, Path.Direction.CW)
-            ShapePreset.ROUNDED_RECT -> path.addRoundRect(0f, 0f, w, h, cornerRadius, cornerRadius, Path.Direction.CW)
+            ShapePreset.ROUNDED_RECT -> {
+                val cr = cornerRadius.coerceAtLeast(min(w, h) * 0.16f)
+                path.addRoundRect(0f, 0f, w, h, cr, cr, Path.Direction.CW)
+            }
             ShapePreset.CIRCLE -> path.addOval(0f, 0f, w, h, Path.Direction.CW)
+            ShapePreset.PLUS_CROSS -> {
+                val t = 0.34f
+                val x1 = w * (0.5f - t / 2f); val x2 = w * (0.5f + t / 2f)
+                val y1 = h * (0.5f - t / 2f); val y2 = h * (0.5f + t / 2f)
+                path.moveTo(x1, 0f); path.lineTo(x2, 0f); path.lineTo(x2, y1)
+                path.lineTo(w, y1); path.lineTo(w, y2); path.lineTo(x2, y2)
+                path.lineTo(x2, h); path.lineTo(x1, h); path.lineTo(x1, y2)
+                path.lineTo(0f, y2); path.lineTo(0f, y1); path.lineTo(x1, y1)
+                path.close()
+            }
+            ShapePreset.CURVED_ARC -> {
+                val outer = android.graphics.RectF(w * 0.04f, h * 0.12f, w * 0.96f, h * 1.04f)
+                val inner = android.graphics.RectF(w * 0.24f, h * 0.32f, w * 0.76f, h * 0.84f)
+                path.arcTo(outer, 200f, 140f, true)
+                path.arcTo(inner, 340f, -140f, false)
+                path.close()
+            }
             ShapePreset.TRIANGLE -> {
                 path.moveTo(cx, 0f)
                 path.lineTo(w, h)
                 path.lineTo(0f, h)
                 path.close()
             }
+            ShapePreset.SPEECH_BUBBLE -> {
+                val cr = min(w, h) * 0.18f
+                path.addRoundRect(0f, 0f, w, h * 0.76f, cr, cr, Path.Direction.CW)
+                path.moveTo(w * 0.22f, h * 0.72f)
+                path.lineTo(w * 0.14f, h)
+                path.lineTo(w * 0.44f, h * 0.74f)
+                path.close()
+            }
+            ShapePreset.U_TURN_ARROW -> {
+                path.moveTo(w * 0.20f, h * 0.92f)
+                path.lineTo(w * 0.20f, h * 0.40f)
+                path.cubicTo(w * 0.20f, h * 0.08f, w * 0.76f, h * 0.08f, w * 0.76f, h * 0.40f)
+                path.lineTo(w * 0.76f, h * 0.56f)
+                path.lineTo(w * 0.94f, h * 0.56f)
+                path.lineTo(w * 0.67f, h * 0.90f)
+                path.lineTo(w * 0.40f, h * 0.56f)
+                path.lineTo(w * 0.58f, h * 0.56f)
+                path.lineTo(w * 0.58f, h * 0.42f)
+                path.cubicTo(w * 0.58f, h * 0.28f, w * 0.38f, h * 0.28f, w * 0.38f, h * 0.42f)
+                path.lineTo(w * 0.38f, h * 0.92f)
+                path.close()
+            }
+            ShapePreset.PIE_WEDGE -> {
+                path.moveTo(cx, cy)
+                val oval = android.graphics.RectF(0f, 0f, w, h)
+                path.arcTo(oval, -55f, 290f, false)
+                path.close()
+            }
+            ShapePreset.POLYGON -> {
+                val sides = 6
+                for (i in 0 until sides) {
+                    val ang = Math.toRadians((i * 360.0 / sides) - 90.0)
+                    val px = cx + (cos(ang) * rMin).toFloat()
+                    val py = cy + (sin(ang) * rMin).toFloat()
+                    if (i == 0) path.moveTo(px, py) else path.lineTo(px, py)
+                }
+                path.close()
+            }
+            ShapePreset.FLOWER_STAR -> {
+                val petals = 8
+                val outerR = rMin
+                val innerR = rMin * 0.56f
+                val steps = petals * 6
+                for (i in 0 until steps) {
+                    val t = i.toDouble() / steps
+                    val ang = t * Math.PI * 2.0 - Math.PI / 2.0
+                    val wave = 0.5 + 0.5 * cos(t * Math.PI * 2.0 * petals)
+                    val r = innerR + (outerR - innerR) * wave.toFloat()
+                    val px = cx + (cos(ang) * r).toFloat()
+                    val py = cy + (sin(ang) * r).toFloat()
+                    if (i == 0) path.moveTo(px, py) else path.lineTo(px, py)
+                }
+                path.close()
+            }
+            ShapePreset.THICK_ARROW -> {
+                path.moveTo(0f, h * 0.26f)
+                path.lineTo(w * 0.52f, h * 0.26f)
+                path.lineTo(w * 0.52f, h * 0.06f)
+                path.lineTo(w, cy)
+                path.lineTo(w * 0.52f, h * 0.94f)
+                path.lineTo(w * 0.52f, h * 0.74f)
+                path.lineTo(0f, h * 0.74f)
+                path.close()
+            }
+            ShapePreset.TRAPEZOID -> {
+                path.moveTo(w * 0.18f, h * 0.12f)
+                path.lineTo(w * 0.82f, h * 0.12f)
+                path.lineTo(w, h * 0.88f)
+                path.lineTo(0f, h * 0.88f)
+                path.close()
+            }
+            ShapePreset.CURVED_ARROW -> {
+                path.moveTo(w * 0.10f, h * 0.88f)
+                path.cubicTo(w * 0.10f, h * 0.34f, w * 0.38f, h * 0.24f, w * 0.62f, h * 0.24f)
+                path.lineTo(w * 0.62f, h * 0.06f)
+                path.lineTo(w * 0.96f, h * 0.34f)
+                path.lineTo(w * 0.62f, h * 0.62f)
+                path.lineTo(w * 0.62f, h * 0.44f)
+                path.cubicTo(w * 0.42f, h * 0.44f, w * 0.28f, h * 0.56f, w * 0.26f, h * 0.88f)
+                path.close()
+            }
             ShapePreset.STAR -> {
                 val spikes = 5
-                val outerR = min(rx, ry)
+                val outerR = rMin
                 val innerR = outerR * 0.44f
                 for (i in 0 until spikes * 2) {
                     val r = if (i % 2 == 0) outerR else innerR
@@ -1592,16 +1694,49 @@ class RenderEngine(
                 }
                 path.close()
             }
-            ShapePreset.POLYGON -> {
-                val sides = 6
-                val r = min(rx, ry)
+            ShapePreset.THIN_LINE -> {
+                val barH = (h * 0.10f).coerceAtLeast(4f)
+                path.addRoundRect(0f, cy - barH / 2f, w, cy + barH / 2f, barH / 2f, barH / 2f, Path.Direction.CW)
+            }
+            ShapePreset.THICK_LINE -> {
+                val barH = (h * 0.26f).coerceAtLeast(10f)
+                path.addRoundRect(0f, cy - barH / 2f, w, cy + barH / 2f, barH / 2f, barH / 2f, Path.Direction.CW)
+            }
+            ShapePreset.OCTAGON -> {
+                val sides = 8
                 for (i in 0 until sides) {
-                    val ang = Math.toRadians((i * 360.0 / sides) - 90.0)
-                    val px = cx + (cos(ang) * r).toFloat()
-                    val py = cy + (sin(ang) * r).toFloat()
+                    val ang = Math.toRadians((i * 360.0 / sides) - 67.5)
+                    val px = cx + (cos(ang) * rMin).toFloat()
+                    val py = cy + (sin(ang) * rMin).toFloat()
                     if (i == 0) path.moveTo(px, py) else path.lineTo(px, py)
                 }
                 path.close()
+            }
+            ShapePreset.RIGHT_ANGLE_ARROW -> {
+                path.moveTo(w * 0.14f, h * 0.92f)
+                path.lineTo(w * 0.14f, h * 0.28f)
+                path.lineTo(w * 0.58f, h * 0.28f)
+                path.lineTo(w * 0.58f, h * 0.08f)
+                path.lineTo(w * 0.94f, h * 0.38f)
+                path.lineTo(w * 0.58f, h * 0.68f)
+                path.lineTo(w * 0.58f, h * 0.48f)
+                path.lineTo(w * 0.34f, h * 0.48f)
+                path.lineTo(w * 0.34f, h * 0.92f)
+                path.close()
+            }
+            ShapePreset.TRIPLE_CHEVRON -> {
+                val step = w * 0.28f
+                val chevW = w * 0.16f
+                for (k in 0..2) {
+                    val x0 = w * 0.06f + k * step
+                    path.moveTo(x0, h * 0.14f)
+                    path.lineTo(x0 + chevW, h * 0.14f)
+                    path.lineTo(x0 + chevW + w * 0.18f, cy)
+                    path.lineTo(x0 + chevW, h * 0.86f)
+                    path.lineTo(x0, h * 0.86f)
+                    path.lineTo(x0 + w * 0.18f, cy)
+                    path.close()
+                }
             }
             ShapePreset.ARROW -> {
                 path.moveTo(0f, h * 0.32f)
@@ -1617,6 +1752,116 @@ class RenderEngine(
                 path.moveTo(cx, h * 0.9f)
                 path.cubicTo(0f, h * 0.58f, 0f, h * 0.15f, cx, h * 0.32f)
                 path.cubicTo(w, h * 0.15f, w, h * 0.58f, cx, h * 0.9f)
+                path.close()
+            }
+            ShapePreset.DIAMOND -> {
+                path.moveTo(cx, 0f)
+                path.lineTo(w, cy)
+                path.lineTo(cx, h)
+                path.lineTo(0f, cy)
+                path.close()
+            }
+            ShapePreset.RING -> {
+                path.fillType = Path.FillType.EVEN_ODD
+                path.addOval(0f, 0f, w, h, Path.Direction.CW)
+                path.addOval(w * 0.24f, h * 0.24f, w * 0.76f, h * 0.76f, Path.Direction.CCW)
+            }
+            ShapePreset.CRESCENT -> {
+                path.fillType = Path.FillType.EVEN_ODD
+                val outer = Path().apply { addOval(0f, 0f, w, h, Path.Direction.CW) }
+                val cut = Path().apply { addOval(w * 0.28f, -h * 0.04f, w * 1.12f, h * 0.88f, Path.Direction.CW) }
+                path.op(outer, cut, Path.Op.DIFFERENCE)
+            }
+            ShapePreset.LIGHTNING -> {
+                path.moveTo(w * 0.58f, 0f)
+                path.lineTo(w * 0.14f, h * 0.54f)
+                path.lineTo(w * 0.46f, h * 0.54f)
+                path.lineTo(w * 0.34f, h)
+                path.lineTo(w * 0.86f, h * 0.42f)
+                path.lineTo(w * 0.52f, h * 0.42f)
+                path.close()
+            }
+            ShapePreset.SHIELD -> {
+                path.moveTo(cx, 0f)
+                path.lineTo(w * 0.92f, h * 0.16f)
+                path.lineTo(w * 0.92f, h * 0.48f)
+                path.cubicTo(w * 0.92f, h * 0.78f, cx, h, cx, h)
+                path.cubicTo(cx, h, w * 0.08f, h * 0.78f, w * 0.08f, h * 0.48f)
+                path.lineTo(w * 0.08f, h * 0.16f)
+                path.close()
+            }
+            ShapePreset.CAPSULE -> {
+                val r = min(w, h) * 0.5f
+                path.addRoundRect(0f, h * 0.22f, w, h * 0.78f, r, r, Path.Direction.CW)
+            }
+            ShapePreset.DOUBLE_ARROW -> {
+                path.moveTo(0f, cy)
+                path.lineTo(w * 0.30f, h * 0.14f)
+                path.lineTo(w * 0.30f, h * 0.34f)
+                path.lineTo(w * 0.70f, h * 0.34f)
+                path.lineTo(w * 0.70f, h * 0.14f)
+                path.lineTo(w, cy)
+                path.lineTo(w * 0.70f, h * 0.86f)
+                path.lineTo(w * 0.70f, h * 0.66f)
+                path.lineTo(w * 0.30f, h * 0.66f)
+                path.lineTo(w * 0.30f, h * 0.86f)
+                path.close()
+            }
+            ShapePreset.SPARKLE -> {
+                val pts = 4
+                val outerR = rMin
+                val innerR = rMin * 0.24f
+                for (i in 0 until pts * 2) {
+                    val r = if (i % 2 == 0) outerR else innerR
+                    val ang = Math.toRadians((i * 180.0 / pts) - 90.0)
+                    val px = cx + (cos(ang) * r).toFloat()
+                    val py = cy + (sin(ang) * r).toFloat()
+                    if (i == 0) path.moveTo(px, py) else path.lineTo(px, py)
+                }
+                path.close()
+            }
+            ShapePreset.SEMICIRCLE -> {
+                val oval = android.graphics.RectF(0f, h * 0.22f, w, h * 1.22f)
+                path.arcTo(oval, 180f, 180f, true)
+                path.close()
+            }
+            ShapePreset.PARALLELOGRAM -> {
+                path.moveTo(w * 0.22f, h * 0.14f)
+                path.lineTo(w, h * 0.14f)
+                path.lineTo(w * 0.78f, h * 0.86f)
+                path.lineTo(0f, h * 0.86f)
+                path.close()
+            }
+            ShapePreset.PENTAGON -> {
+                val sides = 5
+                for (i in 0 until sides) {
+                    val ang = Math.toRadians((i * 360.0 / sides) - 90.0)
+                    val px = cx + (cos(ang) * rMin).toFloat()
+                    val py = cy + (sin(ang) * rMin).toFloat()
+                    if (i == 0) path.moveTo(px, py) else path.lineTo(px, py)
+                }
+                path.close()
+            }
+            ShapePreset.CHEVRON_RIGHT -> {
+                path.moveTo(w * 0.18f, h * 0.10f)
+                path.lineTo(w * 0.48f, h * 0.10f)
+                path.lineTo(w * 0.86f, cy)
+                path.lineTo(w * 0.48f, h * 0.90f)
+                path.lineTo(w * 0.18f, h * 0.90f)
+                path.lineTo(w * 0.56f, cy)
+                path.close()
+            }
+            ShapePreset.STARBURST_8 -> {
+                val spikes = 8
+                val outerR = rMin
+                val innerR = outerR * 0.52f
+                for (i in 0 until spikes * 2) {
+                    val r = if (i % 2 == 0) outerR else innerR
+                    val ang = Math.toRadians((i * 180.0 / spikes) - 90.0)
+                    val px = cx + (cos(ang) * r).toFloat()
+                    val py = cy + (sin(ang) * r).toFloat()
+                    if (i == 0) path.moveTo(px, py) else path.lineTo(px, py)
+                }
                 path.close()
             }
         }

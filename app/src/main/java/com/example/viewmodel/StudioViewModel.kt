@@ -66,7 +66,23 @@ sealed interface ExportUiState {
         val progress: Float,
         val currentFrame: Int,
         val totalFrames: Int,
-        val message: String
+        val message: String,
+        val modeTitle: String = "Exporting Video",
+        val fileName: String = "Project 1.mp4",
+        val isAudioMode: Boolean = false,
+        val previewBitmap: Bitmap? = null,
+        val timecodeMs: Long = 0L,
+        val elapsedMs: Long = 0L,
+        val fpsSpeed: Float = 0f,
+        val remainingMs: Long = 0L,
+        val specsResolution: String = "1080×1920",
+        val specsFps: String = "60 fps",
+        val specsBitrate: String = "12.0 Mbps",
+        val specsCodec: String = "H.264 AVC",
+        val specsDuration: String = "00:06",
+        val specsAudioFormat: String = "M4A (AAC)",
+        val specsSampleRate: String = "44.1 kHz",
+        val specsChannels: String = "Stereo"
     ) : ExportUiState
     data class Success(val result: ExportResult) : ExportUiState
     data class Error(val message: String) : ExportUiState
@@ -121,6 +137,9 @@ data class StudioUiState(
     val autoSaveEnabled: Boolean = true,
     val snackbarMessage: String? = null
 ) {
+    val nextDefaultProjectName: String
+        get() = ProjectNaming.nextSequentialProjectName(projects.map { it.name })
+
     val editingGroup: LayerNode?
         get() = editingGroupId?.let { gid ->
             activeProject?.layers?.firstOrNull { it.id == gid && it.type == LayerType.GROUP }
@@ -352,7 +371,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         background: BackgroundStyle,
         customBackgroundColor: Long? = null
     ) {
-        val cleanName = name.trim().ifEmpty { "Motion Comp ${_uiState.value.projects.size + 1}" }
+        val cleanName = name.trim().ifEmpty {
+            ProjectNaming.nextSequentialProjectName(_uiState.value.projects.map { it.name })
+        }
         val project = Project(
             name = cleanName,
             aspectRatio = aspectRatio,
@@ -423,13 +444,95 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun createFromTemplate(templateIndex: Int) {
+        val defaultName = ProjectNaming.nextSequentialProjectName(_uiState.value.projects.map { it.name })
         val proj = when (templateIndex) {
-            0 -> StarterLibrary.createKineticShowcaseTemplate("Emerald Kinetic ${System.currentTimeMillis() % 100}")
-            1 -> StarterLibrary.create3DCameraRigTemplate("3D Camera Scene ${System.currentTimeMillis() % 100}")
-            else -> StarterLibrary.create3DTextAnimatorTemplate("3D Text Reel ${System.currentTimeMillis() % 100}")
+            0 -> StarterLibrary.createKineticShowcaseTemplate(defaultName)
+            1 -> StarterLibrary.create3DCameraRigTemplate(defaultName)
+            else -> StarterLibrary.create3DTextAnimatorTemplate(defaultName)
         }
         viewModelScope.launch { repository.saveProject(proj) }
         openProject(proj)
+    }
+
+    fun insertTemplateIntoActiveProject(templateIndex: Int) {
+        val proj = _uiState.value.activeProject ?: return
+        val start = _uiState.value.playheadMs
+        val templateProj = when (templateIndex) {
+            0 -> StarterLibrary.createKineticShowcaseTemplate("Template")
+            1 -> StarterLibrary.create3DCameraRigTemplate("Template")
+            2 -> StarterLibrary.create3DTextAnimatorTemplate("Template")
+            3 -> Project(
+                name = "Lower Third",
+                layers = listOf(
+                    LayerNode(
+                        name = "Lower Third Bar",
+                        type = LayerType.SHAPE,
+                        startTimeMs = 0L,
+                        endTimeMs = 4000L,
+                        baseWidth = 680f,
+                        baseHeight = 120f,
+                        shapePreset = ShapePreset.ROUNDED_RECT,
+                        cornerRadius = 28f,
+                        fillStyle = FillStyle(primaryColor = AnimatedColorProperty(0xE614161D)),
+                        strokeShadowGlow = StrokeShadowGlow(strokeEnabled = true, strokeColor = 0xFF00E676, strokeWidth = AnimatedProperty(4f)),
+                        transform = TransformData(posY = AnimatedProperty(520f))
+                    ),
+                    LayerNode(
+                        name = "Lower Third Title",
+                        type = LayerType.TEXT,
+                        startTimeMs = 120L,
+                        endTimeMs = 4000L,
+                        baseWidth = 620f,
+                        baseHeight = 100f,
+                        fillStyle = FillStyle(primaryColor = AnimatedColorProperty(0xFFF3F4F8)),
+                        textData = TextLayerData(text = "AFTER EFFECTS STUDIO", fontSize = 44f, bold = true),
+                        transform = TransformData(posY = AnimatedProperty(520f))
+                    )
+                )
+            )
+            else -> Project(
+                name = "Emerald Glow Badge",
+                layers = listOf(
+                    LayerNode(
+                        name = "Glow Ring",
+                        type = LayerType.SHAPE,
+                        startTimeMs = 0L,
+                        endTimeMs = 4000L,
+                        baseWidth = 420f,
+                        baseHeight = 420f,
+                        shapePreset = ShapePreset.RING,
+                        fillStyle = FillStyle(primaryColor = AnimatedColorProperty(0xFF00E676))
+                    ),
+                    LayerNode(
+                        name = "Center Badge",
+                        type = LayerType.TEXT,
+                        startTimeMs = 0L,
+                        endTimeMs = 4000L,
+                        baseWidth = 380f,
+                        baseHeight = 120f,
+                        fillStyle = FillStyle(primaryColor = AnimatedColorProperty(0xFFFFFFFF)),
+                        textData = TextLayerData(text = "PRO EDIT", fontSize = 56f, bold = true)
+                    )
+                )
+            )
+        }
+        val shifted = templateProj.layers.map { layer ->
+            val dur = (layer.endTimeMs - layer.startTimeMs).coerceAtLeast(800L)
+            layer.copy(
+                id = UUID.randomUUID().toString(),
+                startTimeMs = (start + layer.startTimeMs).coerceAtMost(proj.durationMs - 400L).coerceAtLeast(0L),
+                endTimeMs = (start + layer.startTimeMs + dur).coerceAtMost(proj.durationMs).coerceAtLeast(start + 500L)
+            )
+        }
+        if (shifted.isEmpty()) return
+        mutateCurrentLayers { it + shifted }
+        _uiState.update {
+            it.copy(
+                selectedLayerIds = setOf(shifted.last().id),
+                showAddLayerSheet = false
+            )
+        }
+        showSnackbar("Inserted ${shifted.size} template layer${if (shifted.size == 1) "" else "s"}")
     }
 
     // ==================== MUTATION & UNDO/REDO ====================
@@ -2112,44 +2215,122 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         format: ExportFormat,
         resolution: ResolutionPreset,
         fps: Int,
-        quality: Float = 0.8f
+        quality: Float = 0.8f,
+        audioSampleRate: Int = TimelineAudioMixer.DEFAULT_SAMPLE_RATE,
+        audioBitrateKbps: Int = 192
     ) {
         val project = _uiState.value.activeProject ?: return
         exportJob?.cancel()
+        val isAudio = format.isAudio
+        val hasTwixtorSmooth = !isAudio && format == ExportFormat.MP4_VIDEO && TwixtorVideoEngine.hasActiveTwixtorSmoothClip(project)
+        val effectiveFps = if (hasTwixtorSmooth) maxOf(fps, 60).coerceIn(12, 60) else fps.coerceIn(12, 60)
         val estFrames = when (format) {
             ExportFormat.STILL_FRAME -> 1
             ExportFormat.ANIMATED_GIF -> ((project.durationMs / 1000.0) * fps.coerceIn(8, 20)).toInt().coerceIn(1, 150)
             ExportFormat.PNG_SEQUENCE -> ((project.durationMs / 1000.0) * fps).toInt().coerceIn(1, 300)
-            ExportFormat.MP4_VIDEO -> ((project.durationMs / 1000.0) * fps.coerceIn(12, 60)).toInt().coerceIn(1, 3600)
+            ExportFormat.MP4_VIDEO -> ((project.durationMs / 1000.0) * effectiveFps).toInt().coerceIn(1, 7200)
+            ExportFormat.AUDIO_M4A,
+            ExportFormat.AUDIO_WAV -> ((project.durationMs / 100L).toInt()).coerceIn(10, 1200)
         }
+        val (rawW, rawH) = project.aspectRatio.resolveDimensions(resolution)
+        val fileName = ExportEngine.defaultExportFileName(project.name, format)
+        val modeTitle = if (isAudio) "Exporting Audio" else "Exporting Video"
+        val specsRes = "${rawW}×${rawH} (${resolution.label})"
+        val specsFps = if (format == ExportFormat.ANIMATED_GIF) "${fps.coerceIn(8, 20)} fps" else "$effectiveFps fps"
+        val specsBitrate = if (isAudio) {
+            if (format == ExportFormat.AUDIO_WAV) {
+                "${(audioSampleRate * 2 * 16) / 1000} kbps PCM"
+            } else {
+                "$audioBitrateKbps kbps"
+            }
+        } else {
+            "%.1f Mbps".format(ExportEngine.estimateBitrateMbps(resolution, effectiveFps, quality))
+        }
+        val specsCodec = when (format) {
+            ExportFormat.MP4_VIDEO -> "H.264 AVC"
+            ExportFormat.ANIMATED_GIF -> "GIF89a LZW"
+            ExportFormat.PNG_SEQUENCE -> "RGBA PNG ZIP"
+            ExportFormat.STILL_FRAME -> "RGBA PNG"
+            ExportFormat.AUDIO_M4A -> "AAC-LC (M4A)"
+            ExportFormat.AUDIO_WAV -> "16-bit PCM (WAV)"
+        }
+        val durSecs = (project.durationMs / 1000L).coerceAtLeast(0L)
+        val specsDuration = "%02d:%02d".format(durSecs / 60L, durSecs % 60L)
+        val specsSampleRate = if (audioSampleRate == 48_000) "48.0 kHz" else "44.1 kHz"
+
+        val baseRunning = ExportUiState.Running(
+            progress = 0f,
+            currentFrame = 0,
+            totalFrames = estFrames,
+            message = if (isAudio) "Preparing audio mixer..." else "Preparing renderer...",
+            modeTitle = modeTitle,
+            fileName = fileName,
+            isAudioMode = isAudio,
+            previewBitmap = null,
+            timecodeMs = 0L,
+            elapsedMs = 0L,
+            fpsSpeed = 0f,
+            remainingMs = 0L,
+            specsResolution = specsRes,
+            specsFps = specsFps,
+            specsBitrate = specsBitrate,
+            specsCodec = specsCodec,
+            specsDuration = specsDuration,
+            specsAudioFormat = format.label,
+            specsSampleRate = specsSampleRate,
+            specsChannels = "Stereo (2.0)"
+        )
+
         _uiState.update {
             it.copy(
                 isPlaying = false,
-                exportState = ExportUiState.Running(0f, 0, estFrames, "Preparing renderer...")
+                exportState = baseRunning
             )
         }
         exportJob = viewModelScope.launch {
-            runCatching {
-                exportEngine.export(
+            var lastLiveBmp: Bitmap? = null
+            try {
+                val result = exportEngine.export(
                     project = project,
                     format = format,
                     resolution = resolution,
                     fps = fps,
                     quality = quality,
-                    currentTimeMs = _uiState.value.playheadMs
-                ) { prog, curFrame, totalFrames, msg ->
-                    _uiState.update {
-                        it.copy(
-                            exportState = ExportUiState.Running(prog, curFrame, totalFrames, msg)
-                        )
+                    currentTimeMs = _uiState.value.playheadMs,
+                    audioSampleRate = audioSampleRate,
+                    audioBitrateKbps = audioBitrateKbps,
+                    onProgressUpdate = { upd ->
+                        val nextBmp = upd.previewBitmap ?: lastLiveBmp
+                        if (upd.previewBitmap != null) {
+                            lastLiveBmp = upd.previewBitmap
+                        }
+                        _uiState.update { state ->
+                            val cur = (state.exportState as? ExportUiState.Running) ?: baseRunning
+                            state.copy(
+                                exportState = cur.copy(
+                                    progress = upd.progress.coerceIn(0f, 1f),
+                                    currentFrame = upd.currentFrame,
+                                    totalFrames = upd.totalFrames,
+                                    message = upd.message,
+                                    previewBitmap = nextBmp,
+                                    timecodeMs = upd.timecodeMs,
+                                    elapsedMs = upd.elapsedMs,
+                                    fpsSpeed = upd.fpsSpeed,
+                                    remainingMs = upd.remainingMs
+                                )
+                            )
+                        }
                     }
-                }
-            }.onSuccess { result ->
+                )
                 _uiState.update { it.copy(exportState = ExportUiState.Success(result)) }
-                captureCurrentFrameAsThumbnail(showToast = false)
-            }.onFailure { err ->
+                if (!isAudio) {
+                    captureCurrentFrameAsThumbnail(showToast = false)
+                }
+            } catch (_: kotlinx.coroutines.CancellationException) {
+                _uiState.update { it.copy(exportState = ExportUiState.Idle, isSavingToGallery = false) }
+            } catch (err: Throwable) {
                 _uiState.update {
-                    it.copy(exportState = ExportUiState.Error(err.message ?: "Export cancelled or failed"))
+                    it.copy(exportState = ExportUiState.Error(err.message ?: "Export failed"))
                 }
             }
         }
@@ -2157,7 +2338,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun cancelExport() {
         exportJob?.cancel()
+        exportJob = null
         _uiState.update { it.copy(exportState = ExportUiState.Idle, isSavingToGallery = false) }
+        showSnackbar("Export cancelled")
     }
 
     fun saveCurrentExportToGallery() {

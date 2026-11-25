@@ -249,6 +249,7 @@ fun AfterEffectsAppRoot(
                 )
 
                 StudioDestination.CREATE_PROJECT -> CreateProjectScreen(
+                    defaultProjectName = state.nextDefaultProjectName,
                     onBack = { viewModel.backToDashboard() },
                     onImportXmlClick = launchImportXml,
                     onCreate = { name, ratio, res, fps, bg, customBg ->
