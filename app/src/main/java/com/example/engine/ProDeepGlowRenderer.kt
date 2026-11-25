@@ -5,35 +5,42 @@ import com.example.model.EffectInstance
 import kotlin.math.*
 
 /**
- * Cinema-Grade Pro Deep Glow Renderer:
+ * Cinema-Grade Silhouette-Tracking Pro Deep Glow Renderer:
  * - Linear-light bright-pass extraction with soft-knee Threshold and clean hue-preserving Unmult
- * - True Dual-Stage Multi-Scale 7-Level Mipmap Pyramid (1/1, 1/2, 1/4, 1/8, 1/16, 1/32, 1/64)
- *   using zero-padded 3-pass separable Gaussian / Dual-Kawase smooth blurs and progressive 3x3 tent upsampling
- * - Inverse-square multi-scale bloom weights controlled by Radius (0..1500+): tight core hugging letters
- *   + seamless, banding-free wide atmospheric outer haze
- * - Vibrant color-preserving chroma boost + hue-preserving filmic soft-clip Exposure (0.00..5.00)
- *   so colored text (purple, violet, cyan, gold, etc.) radiates a rich neon aura instead of muddy gray or flat white
+ * - Strictly 5-to-6 Level Mipmap Pyramid (1/1, 1/2, 1/4, 1/8, 1/16, 1/32 — NEVER 1/64 or 1/128,
+ *   and ZERO RadialGradient blobs) so glow tightly tracks every letter and object silhouette
+ * - Separable 3-pass Gaussian blurs + smooth Dual-Kawase / 3x3 tent upsampling with exponential
+ *   multi-scale falloff decaying all the way down to 0% pure black
+ * - Exact IEC 61966-2-1 piecewise linear-to-sRGB transfer curve + 4x4 ordered dithering during
+ *   8-bit ARGB quantization for ZERO hard outer boundary cutoff and ZERO 8-bit banding
+ * - Natural color preservation: pure white glows crisp neutral white; colored layers glow their
+ *   own rich hue unless Tint Mode is explicitly enabled
  * - Dual-pass BEHIND + OVER compositing (Screen, Add, Normal, Lighten, scaled by Source Opacity)
- *   keeping the interior text/layer razor-sharp while edges gleam
- * - Optional Aspect Ratio, Enable Angle + Angle rotation, and Color Tint via the universal Pro Color Picker
  *
  * Runs efficiently on Dispatchers.Default with ThreadLocal float scratch reuse and zero bitmap leaks.
  */
 object ProDeepGlowRenderer {
 
-    private const val MAX_MIP_LEVELS = 7
-    private const val OPTICAL_EXPOSURE_GAIN = 10.5f
+    private const val MAX_MIP_LEVELS = 6
+    private const val MIN_MIP_DIMENSION = 16
+    private const val OPTICAL_EXPOSURE_GAIN = 4.6f
+    const val DEFAULT_RADIUS = 380f
+    const val DEFAULT_EXPOSURE = 0.45f
 
-    // Exact 256-entry sRGB -> Linear (gamma 2.2) lookup table
+    // Exact 256-entry IEC 61966-2-1 sRGB -> Linear lookup table
     private val SRGB_TO_LINEAR_LUT = FloatArray(256) { i ->
-        (i / 255.0).pow(2.2).toFloat()
+        val c = i / 255.0
+        if (c <= 0.04045) (c / 12.92).toFloat()
+        else ((c + 0.055) / 1.055).pow(2.4).toFloat()
     }
 
-    // Exact 2048-entry Linear -> sRGB (gamma 1/2.2) lookup table
-    private const val LIN_LUT_MAX = 2047
-    private val LINEAR_TO_SRGB_LUT = FloatArray(LIN_LUT_MAX + 1) { i ->
-        (i.toDouble() / LIN_LUT_MAX.toDouble()).pow(1.0 / 2.2).toFloat()
-    }
+    // 4x4 normalized Bayer ordered dithering matrix in [-0.5, +0.5) to eliminate 8-bit banding in dark tails
+    private val BAYER_4X4 = floatArrayOf(
+        0f / 16f - 0.5f,  8f / 16f - 0.5f,  2f / 16f - 0.5f, 10f / 16f - 0.5f,
+        12f / 16f - 0.5f, 4f / 16f - 0.5f, 14f / 16f - 0.5f,  6f / 16f - 0.5f,
+        3f / 16f - 0.5f, 11f / 16f - 0.5f,  1f / 16f - 0.5f,  9f / 16f - 0.5f,
+        15f / 16f - 0.5f, 7f / 16f - 0.5f, 13f / 16f - 0.5f,  5f / 16f - 0.5f
+    )
 
     // Thread-local scratch buffer to eliminate repeated large FloatArray allocations during scrubbing
     private val scratchTmpThreadLocal = ThreadLocal<FloatArray>()
@@ -57,8 +64,8 @@ object ProDeepGlowRenderer {
         if (w <= 0 || h <= 0) return src
 
         val blendMode = fx.evalInt("blendMode", timeMs, 0).coerceIn(0, 3) // 0=Screen, 1=Add, 2=Normal, 3=Lighten
-        val radiusParam = fx.eval("radius", timeMs, 1000f).coerceAtLeast(0f)
-        val exposure = fx.eval("exposure", timeMs, 0.11f).coerceIn(0f, 5f)
+        val radiusParam = fx.eval("radius", timeMs, DEFAULT_RADIUS).coerceAtLeast(0f)
+        val exposure = fx.eval("exposure", timeMs, DEFAULT_EXPOSURE).coerceIn(0f, 5f)
         val thresholdPct = fx.eval("threshold", timeMs, 0f).coerceIn(0f, 100f)
         val aspectRatio = fx.eval("aspectRatio", timeMs, 1.0f).coerceIn(0.10f, 4.0f)
         val enableAngle = fx.evalBool("enableAngle", timeMs, false)
@@ -156,8 +163,8 @@ object ProDeepGlowRenderer {
             }
         }
 
-        // Step 1: Bounded High-Precision Working Grid (preserves fine text stroke detail for tight core)
-        val maxWorkDim = if (max(w, h) >= 1200) 448 else 360
+        // Step 1: High-Precision Working Grid preserving fine letter stroke silhouette
+        val maxWorkDim = if (max(w, h) >= 1200) 512 else 400
         val workScale = if (max(w, h) > maxWorkDim) maxWorkDim.toFloat() / max(w, h) else 1f
         val bw = (w * workScale).roundToInt().coerceAtLeast(16)
         val bh = (h * workScale).roundToInt().coerceAtLeast(16)
@@ -173,7 +180,7 @@ object ProDeepGlowRenderer {
         if (useAngleRotation) {
             val rawGw = ceil(bw * abs(cosA) + bh * abs(sinA)).toInt().coerceAtLeast(16)
             val rawGh = ceil(bw * abs(sinA) + bh * abs(cosA)).toInt().coerceAtLeast(16)
-            val rotCap = if (max(rawGw, rawGh) > 460) 460f / max(rawGw, rawGh) else 1f
+            val rotCap = if (max(rawGw, rawGh) > 512) 512f / max(rawGw, rawGh) else 1f
             gw = (rawGw * rotCap).roundToInt().coerceAtLeast(16)
             gh = (rawGh * rotCap).roundToInt().coerceAtLeast(16)
         } else {
@@ -203,8 +210,7 @@ object ProDeepGlowRenderer {
         val halfGh = gh * 0.5f
         val invTotalScale = 1f / (workScale * rotGridScale)
 
-        // Step 1B: Linear-Light Bright-Pass Extraction (area-aware 2x2 super-sampling when downscaling
-        // so thin text strokes never flicker or drop out during bright extraction!)
+        // Step 1B: Area-aware Linear-Light Bright-Pass Extraction (preserves thin letter strokes cleanly)
         val stepPx = (invTotalScale * 0.45f).coerceIn(0f, 1.5f)
         val useSupersample = invTotalScale > 1.35f
 
@@ -269,26 +275,21 @@ object ProDeepGlowRenderer {
                 val peakC = max(accLinR, max(accLinG, accLinB))
                 if (peakC <= 0.0005f) continue
 
-                // Use perceptual energy blended with max-channel so vibrant purple/violet/blue/red
-                // text radiates full neon energy instead of dimming from low Rec.709 Y-luma!
                 val lum = 0.2126f * accLinR + 0.7152f * accLinG + 0.0722f * accLinB
                 val brightEnergy = max(lum, peakC * 0.88f)
 
                 val knee = if (applyThresh) smoothstep(loEdge, hiEdge, brightEnergy) else 1f
                 if (knee > 0.0005f) {
-                    val boost = knee * (0.88f + 0.35f * brightEnergy)
-                    l0R[dstRow + x] = accLinR * boost
-                    l0G[dstRow + x] = accLinG * boost
-                    l0B[dstRow + x] = accLinB * boost
+                    l0R[dstRow + x] = accLinR * knee
+                    l0G[dstRow + x] = accLinG * knee
+                    l0B[dstRow + x] = accLinB * knee
                 }
             }
         }
 
-        // Step 2: 7-Level Mipmap Pyramid (1/1, 1/2, 1/4, 1/8, 1/16, 1/32, 1/64)
-        // with smooth separable 3-pass Gaussian + Kawase-style multi-scale diffusion
-        val (coreWeights, haloWeights) = evaluateDualStageInverseSquareWeights(radiusParam, MAX_MIP_LEVELS)
-        val rNorm = (radiusParam / 1000f).coerceIn(0f, 2.5f)
-        val kernelBase = (1.15f + 0.85f * rNorm).coerceIn(1.0f, 3.4f)
+        // Step 2: Balanced 5-to-6 Level Silhouette-Tracking Mipmap Pyramid
+        // Levels: 1/1, 1/2, 1/4, 1/8, 1/16, 1/32 (strictly stops before 1/64 or <16px so letters NEVER collapse into an oval!)
+        val rNorm = (radiusParam / 1000f).coerceIn(0f, 2.0f)
         val rxMul = sqrt(aspectRatio)
         val ryMul = 1f / rxMul
 
@@ -300,34 +301,39 @@ object ProDeepGlowRenderer {
 
         var curW = gw
         var curH = gh
-        var curR = l0R
-        var curG = l0G
-        var curB = l0B
+        var downR = l0R
+        var downG = l0G
+        var downB = l0B
         var actualLevels = 0
 
         for (k in 0 until MAX_MIP_LEVELS) {
             if (k > 0) {
-                val nextW = ((curW + 1) / 2).coerceAtLeast(4)
-                val nextH = ((curH + 1) / 2).coerceAtLeast(4)
-                curR = downsampleKawaseTent2x(curR, curW, curH, nextW, nextH)
-                curG = downsampleKawaseTent2x(curG, curW, curH, nextW, nextH)
-                curB = downsampleKawaseTent2x(curB, curW, curH, nextW, nextH)
+                val nextW = (curW + 1) / 2
+                val nextH = (curH + 1) / 2
+                // Stop if downsampling would collapse the silhouette below MIN_MIP_DIMENSION (no 4x4/6x6 oval blobs!)
+                if (min(nextW, nextH) < MIN_MIP_DIMENSION) break
+                downR = downsampleKawaseTent2x(downR, curW, curH, nextW, nextH)
+                downG = downsampleKawaseTent2x(downG, curW, curH, nextW, nextH)
+                downB = downsampleKawaseTent2x(downB, curW, curH, nextW, nextH)
                 curW = nextW
                 curH = nextH
             }
 
-            // Tighter kernel on L0-L1 for crisp neon edge bloom; wider smooth Gaussian on L2-L6 for seamless outer haze
-            val octaveKernel = if (k == 0) {
-                (1.05f + 0.25f * rNorm).coerceIn(1.0f, 1.8f)
-            } else {
-                kernelBase * (1f + k * 0.16f)
+            // Modest separable 3-pass Gaussian kernel per mip octave preserves exact letter/object contours
+            val baseK = when (k) {
+                0 -> 1.0f + 0.25f * min(rNorm, 1.2f)
+                1 -> 1.15f + 0.45f * min(rNorm, 1.5f)
+                2 -> 1.30f + 0.55f * min(rNorm, 1.6f)
+                else -> 1.45f + 0.65f * min(rNorm, 1.8f)
             }
-            val rx = (octaveKernel * rxMul).roundToInt().coerceIn(1, (curW / 2).coerceAtLeast(1))
-            val ry = (octaveKernel * ryMul).roundToInt().coerceIn(1, (curH / 2).coerceAtLeast(1))
+            val maxSafeRx = (curW / 6).coerceIn(1, 3)
+            val maxSafeRy = (curH / 6).coerceIn(1, 3)
+            val rx = (baseK * rxMul).roundToInt().coerceIn(1, maxSafeRx)
+            val ry = (baseK * ryMul).roundToInt().coerceIn(1, maxSafeRy)
 
-            val bR = curR.copyOf()
-            val bG = curG.copyOf()
-            val bB = curB.copyOf()
+            val bR = downR.copyOf()
+            val bG = downG.copyOf()
+            val bB = downB.copyOf()
             val tmp = obtainScratchTmp(curW * curH)
             repeat(3) {
                 boxBlurFloatZeroPad(bR, tmp, curW, curH, rx, ry)
@@ -341,20 +347,20 @@ object ProDeepGlowRenderer {
             pyrG[k] = bG
             pyrB[k] = bB
 
-            curR = bR
-            curG = bG
-            curB = bB
+            // Feed gently-smoothed pyramid level to next downsample stage (prevents aliasing without ballooning)
+            downR = bR
+            downG = bG
+            downB = bB
             actualLevels = k + 1
-
-            if (curW <= 4 && curH <= 4) break
         }
 
-        // Step 3: Dual-Stage Bottom-Up Progressive 3x3 Tent Reconstruction
-        // Reconstruct Stage B (Wide Smooth Halo: L2..L6) and Stage A (Crisp Core: L0..L1) cleanly so we
-        // can boost saturation on the mid-to-outer atmospheric aura while keeping the tight edge core razor-bright!
-        var haloW = levelWidths[actualLevels - 1]
-        var haloH = levelHeights[actualLevels - 1]
+        // Compute exponential silhouette-tracking weights matching the exact number of constructed pyramid levels
+        val (coreWeights, haloWeights) = evaluateDualStageInverseSquareWeights(radiusParam, actualLevels)
+
+        // Step 3: Progressive Bottom-Up 3x3 Tent Reconstruction
         val lastIdx = actualLevels - 1
+        var haloW = levelWidths[lastIdx]
+        var haloH = levelHeights[lastIdx]
         var haloR = FloatArray(haloW * haloH) { i -> pyrR[lastIdx]!![i] * haloWeights[lastIdx] }
         var haloG = FloatArray(haloW * haloH) { i -> pyrG[lastIdx]!![i] * haloWeights[lastIdx] }
         var haloB = FloatArray(haloW * haloH) { i -> pyrB[lastIdx]!![i] * haloWeights[lastIdx] }
@@ -411,96 +417,113 @@ object ProDeepGlowRenderer {
             haloH = dstH
         }
 
-        // Step 4: Vibrant Color-Preserving Chroma Boost + Hue-Preserving Filmic Soft-Clip + Color Tint
+        // Step 4: Natural Color Preservation + Hue-Preserving Filmic Soft-Clip + Optional Color Tint
         val exposureScale = exposure * OPTICAL_EXPOSURE_GAIN
         val tintRLin = SRGB_TO_LINEAR_LUT[(tintColorArgb ushr 16) and 0xFF]
         val tintGLin = SRGB_TO_LINEAR_LUT[(tintColorArgb ushr 8) and 0xFF]
         val tintBLin = SRGB_TO_LINEAR_LUT[tintColorArgb and 0xFF]
         val applyColorTint = tintMode == 1
 
-        // Final display-space (sRGB) premultiplied glow channels stored back in haloR/G/B
-        for (i in haloR.indices) {
-            // Boost chroma slightly in mid-to-outer atmospheric halo so colored text radiates rich neon hue
-            // instead of turning muddy gray, while keeping the tight core punchy & luminous!
-            var hR = haloR[i]
-            var hG = haloG[i]
-            var hB = haloB[i]
-            if (!applyColorTint) {
-                val hPeak = max(hR, max(hG, hB))
-                if (hPeak > 1e-5f) {
-                    val hLum = 0.2126f * hR + 0.7152f * hG + 0.0722f * hB
-                    // Chroma preservation + vibrant mid-to-outer saturation lift (1.32x)
-                    val satBoost = 1.32f
-                    val bR = (hLum + (hR - hLum) * satBoost).coerceAtLeast(0f)
-                    val bG = (hLum + (hG - hLum) * satBoost).coerceAtLeast(0f)
-                    val bB = (hLum + (hB - hLum) * satBoost).coerceAtLeast(0f)
-                    val bPeak = max(bR, max(bG, bB)).coerceAtLeast(1e-5f)
-                    val energyPreserve = (hPeak / bPeak).coerceIn(0.75f, 1.15f)
-                    hR = bR * energyPreserve
-                    hG = bG * energyPreserve
-                    hB = bB * energyPreserve
+        // Very subtle safety feather only in the outermost 4% of the padded buffer (off-viewport headroom)
+        // so extreme Radius=2000px + Exposure=5.0 never clips harshly at the bitmap border
+        val edgeMarginX = max(2f, gw * 0.04f)
+        val edgeMarginY = max(2f, gh * 0.04f)
+
+        for (gyIdx in 0 until gh) {
+            val rowOff = gyIdx * gw
+            val fyEdge = smoothstep(0f, edgeMarginY, min(gyIdx.toFloat(), (gh - 1 - gyIdx).toFloat()))
+            for (gxIdx in 0 until gw) {
+                val i = rowOff + gxIdx
+                val fxEdge = smoothstep(0f, edgeMarginX, min(gxIdx.toFloat(), (gw - 1 - gxIdx).toFloat()))
+                val edgeFeather = fxEdge * fyEdge
+
+                var hR = haloR[i] * edgeFeather
+                var hG = haloG[i] * edgeFeather
+                var hB = haloB[i] * edgeFeather
+                if (!applyColorTint) {
+                    val hPeak = max(hR, max(hG, hB))
+                    if (hPeak > 1e-6f) {
+                        val hMin = min(hR, min(hG, hB))
+                        val chromaFrac = (hPeak - hMin) / hPeak
+                        // Neutral/white layers stay 100% pure crisp white; colored layers preserve rich natural saturation
+                        if (chromaFrac > 0.02f) {
+                            val hLum = 0.2126f * hR + 0.7152f * hG + 0.0722f * hB
+                            val satBoost = 1f + 0.24f * smoothstep(0.02f, 0.25f, chromaFrac)
+                            val bR = (hLum + (hR - hLum) * satBoost).coerceAtLeast(0f)
+                            val bG = (hLum + (hG - hLum) * satBoost).coerceAtLeast(0f)
+                            val bB = (hLum + (hB - hLum) * satBoost).coerceAtLeast(0f)
+                            val bPeak = max(bR, max(bG, bB)).coerceAtLeast(1e-6f)
+                            val energyPreserve = (hPeak / bPeak).coerceIn(0.80f, 1.12f)
+                            hR = bR * energyPreserve
+                            hG = bG * energyPreserve
+                            hB = bB * energyPreserve
+                        }
+                    }
                 }
-            }
 
-            var cR = coreR[i]
-            var cG = coreG[i]
-            var cB = coreB[i]
-            if (!applyColorTint) {
-                val cPeak = max(cR, max(cG, cB))
-                if (cPeak > 1e-5f) {
-                    val cLum = 0.2126f * cR + 0.7152f * cG + 0.0722f * cB
-                    val satCore = 1.15f
-                    cR = (cLum + (cR - cLum) * satCore).coerceAtLeast(0f)
-                    cG = (cLum + (cG - cLum) * satCore).coerceAtLeast(0f)
-                    cB = (cLum + (cB - cLum) * satCore).coerceAtLeast(0f)
+                var cR = coreR[i] * edgeFeather
+                var cG = coreG[i] * edgeFeather
+                var cB = coreB[i] * edgeFeather
+                if (!applyColorTint) {
+                    val cPeak = max(cR, max(cG, cB))
+                    if (cPeak > 1e-6f) {
+                        val cMin = min(cR, min(cG, cB))
+                        val chromaFrac = (cPeak - cMin) / cPeak
+                        if (chromaFrac > 0.02f) {
+                            val cLum = 0.2126f * cR + 0.7152f * cG + 0.0722f * cB
+                            val satCore = 1f + 0.14f * smoothstep(0.02f, 0.25f, chromaFrac)
+                            cR = (cLum + (cR - cLum) * satCore).coerceAtLeast(0f)
+                            cG = (cLum + (cG - cLum) * satCore).coerceAtLeast(0f)
+                            cB = (cLum + (cB - cLum) * satCore).coerceAtLeast(0f)
+                        }
+                    }
                 }
-            }
 
-            var linR = (cR + hR) * exposureScale
-            var linG = (cG + hG) * exposureScale
-            var linB = (cB + hB) * exposureScale
+                var linR = (cR + hR) * exposureScale
+                var linG = (cG + hG) * exposureScale
+                var linB = (cB + hB) * exposureScale
 
-            if (applyColorTint) {
-                val energy = max(
-                    0.2126f * linR + 0.7152f * linG + 0.0722f * linB,
-                    max(linR, max(linG, linB)) * 0.88f
-                )
-                // Keep full vibrant tint across halo; only whisper warm white at ultra-hot core
-                val coreDesat = ((energy - 3.0f) * 0.08f).coerceIn(0f, 0.22f)
-                linR = lerp(tintRLin, 1f, coreDesat) * energy * 1.30f
-                linG = lerp(tintGLin, 1f, coreDesat) * energy * 1.30f
-                linB = lerp(tintBLin, 1f, coreDesat) * energy * 1.30f
-            }
-
-            // Hue-preserving filmic soft-clip in linear light (NO chalky white blowout!)
-            val peak = max(linR, max(linG, linB))
-            if (peak <= 1e-5f) {
-                haloR[i] = 0f
-                haloG[i] = 0f
-                haloB[i] = 0f
-            } else {
-                // Only add subtle incandescent white sheen at truly extreme energy (> 3.5)
-                if (!applyColorTint && peak > 3.5f) {
-                    val hotBlend = ((peak - 3.5f) * 0.05f).coerceIn(0f, 0.18f)
-                    linR = lerp(linR, peak, hotBlend)
-                    linG = lerp(linG, peak, hotBlend)
-                    linB = lerp(linB, peak, hotBlend)
+                if (applyColorTint) {
+                    val energy = max(
+                        0.2126f * linR + 0.7152f * linG + 0.0722f * linB,
+                        max(linR, max(linG, linB)) * 0.88f
+                    )
+                    val coreDesat = ((energy - 3.0f) * 0.07f).coerceIn(0f, 0.20f)
+                    linR = lerp(tintRLin, 1f, coreDesat) * energy * 1.25f
+                    linG = lerp(tintGLin, 1f, coreDesat) * energy * 1.25f
+                    linB = lerp(tintBLin, 1f, coreDesat) * energy * 1.25f
                 }
-                val mappedPeak = filmicSoftClip(peak)
-                val scaleToFilmic = mappedPeak / peak
-                haloR[i] = linearToSrgb((linR * scaleToFilmic).coerceIn(0f, 1f))
-                haloG[i] = linearToSrgb((linG * scaleToFilmic).coerceIn(0f, 1f))
-                haloB[i] = linearToSrgb((linB * scaleToFilmic).coerceIn(0f, 1f))
+
+                // Hue-preserving filmic soft-clip in linear light + exact continuous IEC sRGB curve (ZERO cliff!)
+                val peak = max(linR, max(linG, linB))
+                if (peak <= 1e-7f) {
+                    haloR[i] = 0f
+                    haloG[i] = 0f
+                    haloB[i] = 0f
+                } else {
+                    if (!applyColorTint && peak > 3.8f) {
+                        val hotBlend = ((peak - 3.8f) * 0.04f).coerceIn(0f, 0.15f)
+                        linR = lerp(linR, peak, hotBlend)
+                        linG = lerp(linG, peak, hotBlend)
+                        linB = lerp(linB, peak, hotBlend)
+                    }
+                    val mappedPeak = filmicSoftClip(peak)
+                    val scaleToFilmic = mappedPeak / peak
+                    haloR[i] = linearToSrgbExact((linR * scaleToFilmic).coerceIn(0f, 1f))
+                    haloG[i] = linearToSrgbExact((linG * scaleToFilmic).coerceIn(0f, 1f))
+                    haloB[i] = linearToSrgbExact((linB * scaleToFilmic).coerceIn(0f, 1f))
+                }
             }
         }
 
-        // Step 5: Full-Res Bilinear Upsample + Dual-Pass BEHIND & OVER Compositing
+        // Step 5: Full-Res Bilinear Upsample + Dual-Pass BEHIND & OVER Compositing + 4x4 Ordered Dithering
         val outPx = IntArray(totalPx)
         val totalScale = workScale * rotGridScale
 
         for (y in 0 until h) {
             val dy = (y + 0.5f - halfH) * totalScale
             val rowOff = y * w
+            val bayerRow = (y and 3) shl 2
             for (x in 0 until w) {
                 val dx = (x + 0.5f - halfW) * totalScale
                 val gx: Float
@@ -530,23 +553,19 @@ object ProDeepGlowRenderer {
                 val outB: Float
                 val outA: Float
 
-                // Dual-Pass Glow Compositing:
-                // 1) Full luminous glow aura BEHIND the crisp source layer (so exterior radiates at 100%)
-                // 2) Controlled edge/highlight bloom OVER the crisp source layer (so interior text texture stays sharp & vibrant!)
                 val invSA = 1f - sA
                 val behindR = sR + gR * invSA
                 val behindG = sG + gG * invSA
                 val behindB = sB + gB * invSA
 
                 when (blendMode) {
-                    1 -> { // Add (Full aura behind + controlled additive luminous gleam over crisp source)
-                        val overAmt = 0.52f * sA
+                    1 -> { // Add
+                        val overAmt = 0.48f * sA
                         val addR = behindR + gR * overAmt
                         val addG = behindG + gG * overAmt
                         val addB = behindB + gB * overAmt
                         val peakAdd = max(addR, max(addG, addB))
                         if (peakAdd > 1f) {
-                            // Soft highlight shoulder prevents interior text color from clipping to flat white
                             val soft = 1f - exp(-peakAdd * 1.65f)
                             val scF = (soft / peakAdd).coerceIn(0f, 1f)
                             outR = (addR * scF).coerceIn(0f, 1f)
@@ -571,10 +590,10 @@ object ProDeepGlowRenderer {
                         outB = max(sB, gB).coerceIn(0f, 1f)
                         outA = max(sA, gA).coerceIn(0f, 1f)
                     }
-                    else -> { // 0 = Screen (Pro Deep Glow default: full aura behind + subtle Screen sheen over crisp text)
-                        val overR = gR * 0.42f * sA
-                        val overG = gG * 0.42f * sA
-                        val overB = gB * 0.42f * sA
+                    else -> { // 0 = Screen (default)
+                        val overR = gR * 0.36f * sA
+                        val overG = gG * 0.36f * sA
+                        val overB = gB * 0.36f * sA
                         outR = (1f - (1f - behindR.coerceIn(0f, 1f)) * (1f - overR)).coerceIn(0f, 1f)
                         outG = (1f - (1f - behindG.coerceIn(0f, 1f)) * (1f - overG)).coerceIn(0f, 1f)
                         outB = (1f - (1f - behindB.coerceIn(0f, 1f)) * (1f - overB)).coerceIn(0f, 1f)
@@ -582,15 +601,22 @@ object ProDeepGlowRenderer {
                     }
                 }
 
-                if (outA <= 0.002f) {
+                if (outA <= 0.0004f) {
                     outPx[rowOff + x] = 0
                 } else {
-                    val aInt = (outA * 255f).roundToInt().coerceIn(0, 255)
-                    val invA = 1f / outA
-                    val rInt = ((outR * invA).coerceIn(0f, 1f) * 255f).roundToInt()
-                    val gInt = ((outG * invA).coerceIn(0f, 1f) * 255f).roundToInt()
-                    val bInt = ((outB * invA).coerceIn(0f, 1f) * 255f).roundToInt()
-                    outPx[rowOff + x] = (aInt shl 24) or (rInt shl 16) or (gInt shl 8) or bInt
+                    // Subtle 4x4 ordered dither eliminates 8-bit contour rings in dark exponential tails
+                    // while never injecting noise into pure transparent background (outA == 0)
+                    val dither = BAYER_4X4[bayerRow + (x and 3)]
+                    val aInt = (outA * 255f + dither * 0.85f).roundToInt().coerceIn(0, 255)
+                    if (aInt == 0) {
+                        outPx[rowOff + x] = 0
+                    } else {
+                        val invA = 1f / outA
+                        val rInt = ((outR * invA).coerceIn(0f, 1f) * 255f + dither * 0.5f).roundToInt().coerceIn(0, 255)
+                        val gInt = ((outG * invA).coerceIn(0f, 1f) * 255f + dither * 0.5f).roundToInt().coerceIn(0, 255)
+                        val bInt = ((outB * invA).coerceIn(0f, 1f) * 255f + dither * 0.5f).roundToInt().coerceIn(0, 255)
+                        outPx[rowOff + x] = (aInt shl 24) or (rInt shl 16) or (gInt shl 8) or bInt
+                    }
                 }
             }
         }
@@ -599,9 +625,10 @@ object ProDeepGlowRenderer {
     }
 
     /**
-     * Dual-stage inverse-square mip weights controlled by [radiusParam] (0..2000+):
-     *  - coreWeights (L0..L1): crisp tight inner bloom hugging text edges
-     *  - haloWeights (L2..L6): wide inverse-square 1 / (1 + (k / rScale)^2) atmospheric haze
+     * Silhouette-tracking exponential mip weights controlled by [radiusParam] (0..2000+):
+     *  - coreWeights (L0..L1): bright crisp inner bloom hugging exact letter/object contours
+     *  - haloWeights (L2..L5): steeply decaying exponential falloff that melts smoothly down to 0%
+     *    pure black with zero detached oval/circle cloud
      */
     internal fun evaluateDualStageInverseSquareWeights(
         radiusParam: Float,
@@ -609,37 +636,48 @@ object ProDeepGlowRenderer {
     ): Pair<FloatArray, FloatArray> {
         val core = FloatArray(numLevels)
         val halo = FloatArray(numLevels)
-        if (radiusParam <= 0.01f) return core to halo
+        if (radiusParam <= 0.01f || numLevels <= 0) return core to halo
 
-        val rNorm = (radiusParam / 1000f).coerceIn(0f, 2.5f)
-        // Spread parameter for inverse-square falloff 1 / (1 + (d / spread)^2)
-        val spread = lerp(1.05f, 3.65f, (rNorm / 1.5f).coerceIn(0f, 1f))
+        val rFrac = (radiusParam / 1800f).coerceIn(0f, 1f)
+        // Steep exponential decay at low/medium radii hugs letter silhouettes tightly;
+        // smoothly opens up at large radii without ever overweighting deep mip levels into a giant gray blob
+        val decayRate = lerp(1.15f, 0.50f, rFrac)
 
         var sumAll = 0f
         for (k in 0 until numLevels) {
-            val reach = if (k == 0) 6f else 14f * (1 shl (k - 1)).toFloat()
+            val reach = if (k == 0) 4f else 22f * (1 shl (k - 1)).toFloat()
             val gate = if (k == 0) {
-                smoothstep(0f, 14f, radiusParam)
+                smoothstep(0f, 12f, radiusParam)
             } else {
-                smoothstep(reach * 0.22f, reach * 1.45f, radiusParam)
+                smoothstep(reach * 0.25f, reach * 1.65f, radiusParam)
             }
-            // Inverse-square physical optical falloff across octave index k
-            val d = k.toFloat() / spread
-            val invSq = 1f / (1f + d * d)
-            val wt = gate * invSq
-            if (k <= 1) {
-                // Crisp tight inner bloom hugging letters
-                core[k] = wt * 1.18f
-                sumAll += core[k]
-            } else {
-                // Wide seamless atmospheric outer haze
-                halo[k] = wt * 1.05f
-                sumAll += halo[k]
+            val expFalloff = exp(-k * decayRate)
+            val wt = gate * expFalloff
+            when (k) {
+                0 -> {
+                    core[k] = wt * 0.92f
+                    sumAll += core[k]
+                }
+                1 -> {
+                    // Rich luminous near-silhouette bloom (4..12px around letter strokes)
+                    core[k] = wt * 1.18f
+                    sumAll += core[k]
+                }
+                2 -> {
+                    // Smooth silhouette-tracking mid bloom (10..28px)
+                    halo[k] = wt * 1.05f
+                    sumAll += halo[k]
+                }
+                else -> {
+                    // Gently subordinate outer feather decaying exponentially to 0% pure black
+                    halo[k] = wt * 0.78f
+                    sumAll += halo[k]
+                }
             }
         }
 
         if (sumAll > 1e-4f) {
-            val targetEnergy = lerp(0.95f, 1.55f, (rNorm / 1.5f).coerceIn(0f, 1f))
+            val targetEnergy = lerp(0.95f, 1.32f, rFrac)
             val normScale = targetEnergy / sumAll
             for (k in 0 until numLevels) {
                 core[k] *= normScale
@@ -656,7 +694,6 @@ object ProDeepGlowRenderer {
      */
     internal fun filmicSoftClip(energy: Float): Float {
         val e = energy.coerceAtLeast(0f)
-        // Smooth shoulder: (e * (2.2f * e + 0.55f)) / (e * (2.2f * e + 1.55f) + 0.45f) — monotonic & C^inf
         val num = e * (1.85f * e + 0.65f)
         val den = e * (1.85f * e + 1.45f) + 0.58f
         return (num / den).coerceIn(0f, 1f)
@@ -664,12 +701,22 @@ object ProDeepGlowRenderer {
 
     private fun srgbFloatToLinear(v: Float): Float {
         val c = v.coerceIn(0f, 1f)
-        return c.toDouble().pow(2.2).toFloat()
+        return if (c <= 0.04045f) c / 12.92f
+        else ((c + 0.055f) / 1.055f).toDouble().pow(2.4).toFloat()
     }
 
-    private fun linearToSrgb(v: Float): Float {
-        val idx = (v.coerceIn(0f, 1f) * LIN_LUT_MAX).roundToInt().coerceIn(0, LIN_LUT_MAX)
-        return LINEAR_TO_SRGB_LUT[idx]
+    /**
+     * Exact continuous IEC 61966-2-1 Linear -> sRGB transfer function.
+     * Uses the true linear toe (12.92 * v) for dark values <= 0.0031308 so the outer glow tail
+     * steps smoothly through 1/255, 2/255, 3/255... down to exact 0/255 with ZERO outer boundary cliff!
+     */
+    internal fun linearToSrgbExact(v: Float): Float {
+        val c = v.coerceIn(0f, 1f)
+        return if (c <= 0.0031308f) {
+            c * 12.92f
+        } else {
+            (1.055 * c.toDouble().pow(1.0 / 2.4) - 0.055).toFloat().coerceIn(0f, 1f)
+        }
     }
 
     /**
@@ -728,8 +775,8 @@ object ProDeepGlowRenderer {
     }
 
     /**
-     * Smooth 13-tap Dual-Kawase / Tent 2x downsample with zero-padded edges to eliminate aliasing
-     * and preserve energy seamlessly across all 7 mip levels.
+     * Smooth Dual-Kawase / 3x3 tent 2x downsample with zero-padded edges to eliminate aliasing
+     * and preserve silhouette fidelity across all 5-to-6 mip levels.
      */
     private fun downsampleKawaseTent2x(
         src: FloatArray,
@@ -769,7 +816,7 @@ object ProDeepGlowRenderer {
 
     /**
      * Smooth 9-tap tent-filtered bilinear upsample (2x) used in the progressive bottom-up mipmap
-     * reconstruction. Guarantees silky banding-free gradients from 1/64 all the way back to 1/1.
+     * reconstruction. Guarantees silky banding-free gradients from 1/32 all the way back to 1/1.
      */
     private fun upsampleTent2x(
         src: FloatArray,
@@ -787,14 +834,14 @@ object ProDeepGlowRenderer {
             for (x in 0 until dw) {
                 val fx = (x + 0.5f) * sxScale - 0.5f
                 val c = sampleFloatBilinearZeroPad(src, sw, sh, fx, fy) * 0.44f
-                val l = sampleFloatBilinearZeroPad(src, sw, sh, fx - 0.70f, fy) * 0.10f
-                val r = sampleFloatBilinearZeroPad(src, sw, sh, fx + 0.70f, fy) * 0.10f
-                val u = sampleFloatBilinearZeroPad(src, sw, sh, fx, fy - 0.70f) * 0.10f
-                val d = sampleFloatBilinearZeroPad(src, sw, sh, fx, fy + 0.70f) * 0.10f
-                val tl = sampleFloatBilinearZeroPad(src, sw, sh, fx - 0.70f, fy - 0.70f) * 0.04f
-                val tr = sampleFloatBilinearZeroPad(src, sw, sh, fx + 0.70f, fy - 0.70f) * 0.04f
-                val bl = sampleFloatBilinearZeroPad(src, sw, sh, fx - 0.70f, fy + 0.70f) * 0.04f
-                val br = sampleFloatBilinearZeroPad(src, sw, sh, fx + 0.70f, fy + 0.70f) * 0.04f
+                val l = sampleFloatBilinearZeroPad(src, sw, sh, fx - 0.65f, fy) * 0.10f
+                val r = sampleFloatBilinearZeroPad(src, sw, sh, fx + 0.65f, fy) * 0.10f
+                val u = sampleFloatBilinearZeroPad(src, sw, sh, fx, fy - 0.65f) * 0.10f
+                val d = sampleFloatBilinearZeroPad(src, sw, sh, fx, fy + 0.65f) * 0.10f
+                val tl = sampleFloatBilinearZeroPad(src, sw, sh, fx - 0.65f, fy - 0.65f) * 0.04f
+                val tr = sampleFloatBilinearZeroPad(src, sw, sh, fx + 0.65f, fy - 0.65f) * 0.04f
+                val bl = sampleFloatBilinearZeroPad(src, sw, sh, fx - 0.65f, fy + 0.65f) * 0.04f
+                val br = sampleFloatBilinearZeroPad(src, sw, sh, fx + 0.65f, fy + 0.65f) * 0.04f
                 dst[dstRow + x] = c + l + r + u + d + tl + tr + bl + br
             }
         }

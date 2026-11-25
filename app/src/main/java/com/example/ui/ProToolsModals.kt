@@ -82,7 +82,14 @@ fun ProToolsModalHost(
     onApplyShiftKf: (deltaMs: Long, scope: KeyframeScope, rangeOnly: Boolean, rangeStartMs: Long, rangeEndMs: Long) -> Unit,
     onApplySplitText: (mode: SplitTextMode, staggerMs: Long, hideOriginal: Boolean) -> Unit,
     onApplyReverseKf: (scope: KeyframeScope, rangeOnly: Boolean, rangeStartMs: Long, rangeEndMs: Long) -> Unit,
-    onApplyTwixtor: (speed: Float, smooth: Boolean, useRamp: Boolean, velocityCurve: AnimatedProperty) -> Unit
+    onApplyTwixtor: (
+        speed: Float,
+        smooth: Boolean,
+        motionBlur: Boolean,
+        motionBlurAmount: Float,
+        useRamp: Boolean,
+        velocityCurve: AnimatedProperty
+    ) -> Unit
 ) {
     val audioSources = remember(project.layers) {
         project.layers.filter { it.type == LayerType.AUDIO || it.type == LayerType.VIDEO }
@@ -792,7 +799,14 @@ private fun TwixtorModalDialog(
     selectedLayer: LayerNode?,
     playheadMs: Long,
     onDismiss: () -> Unit,
-    onApply: (speed: Float, smooth: Boolean, useRamp: Boolean, velocityCurve: AnimatedProperty) -> Unit
+    onApply: (
+        speed: Float,
+        smooth: Boolean,
+        motionBlur: Boolean,
+        motionBlurAmount: Float,
+        useRamp: Boolean,
+        velocityCurve: AnimatedProperty
+    ) -> Unit
 ) {
     val isVideo = selectedLayer?.type == LayerType.VIDEO && selectedLayer.mediaData != null
     val md = selectedLayer?.mediaData ?: MediaLayerData()
@@ -807,6 +821,8 @@ private fun TwixtorModalDialog(
     var speed by remember(selectedLayer?.id) { mutableFloatStateOf(initialSpeed) }
     var speedInputText by remember(selectedLayer?.id) { mutableStateOf("%.2f".format(initialSpeed)) }
     var smooth by remember(selectedLayer?.id) { mutableStateOf(md.twixtorSmooth) }
+    var motionBlur by remember(selectedLayer?.id) { mutableStateOf(md.twixtorMotionBlur) }
+    var motionBlurAmount by remember(selectedLayer?.id) { mutableFloatStateOf(md.twixtorMotionBlurAmount.coerceIn(0f, 1f)) }
     var useRamp by remember(selectedLayer?.id) { mutableStateOf(md.useVelocityCurve && md.velocityCurve.isAnimated) }
     var velocityCurve by remember(selectedLayer?.id) {
         mutableStateOf(
@@ -1065,60 +1081,127 @@ private fun TwixtorModalDialog(
                 ),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Row(
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 14.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Column(
-                        modifier = Modifier.weight(1f).padding(end = 10.dp),
-                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        Column(
+                            modifier = Modifier.weight(1f).padding(end = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
                         ) {
-                            Text(
-                                text = "Smooth",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.Bold,
-                                color = StudioTextPrimary
-                            )
-                            Surface(
-                                color = if (smooth) EmeraldAccentContainer else StudioPanel,
-                                shape = RoundedCornerShape(5.dp)
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
                                 Text(
-                                    text = if (smooth) "ON" else "OFF",
-                                    style = StudioTimecodeStyle.copy(fontSize = 9.sp, fontWeight = FontWeight.Bold),
-                                    color = if (smooth) EmeraldAccent else StudioTextMuted,
-                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                                    text = "Smooth",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = StudioTextPrimary
+                                )
+                                Surface(
+                                    color = if (smooth) EmeraldAccentContainer else StudioPanel,
+                                    shape = RoundedCornerShape(5.dp)
+                                ) {
+                                    Text(
+                                        text = if (smooth) "ON · 60 FPS" else "OFF",
+                                        style = StudioTimecodeStyle.copy(fontSize = 9.sp, fontWeight = FontWeight.Bold),
+                                        color = if (smooth) EmeraldAccent else StudioTextMuted,
+                                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                                    )
+                                }
+                            }
+                            Text(
+                                text = if (smooth) {
+                                    "Bidirectional optical-flow warping with 60fps smooth MP4 export."
+                                } else {
+                                    "Raw frame-nearest timing with zero interpolation or smoothing."
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = StudioTextSecondary
+                            )
+                        }
+                        Switch(
+                            checked = smooth,
+                            onCheckedChange = { smooth = it },
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = StudioBackground,
+                                checkedTrackColor = EmeraldAccent,
+                                uncheckedThumbColor = StudioTextSecondary,
+                                uncheckedTrackColor = StudioPanelElevated
+                            ),
+                            modifier = Modifier.testTag("twixtor_smooth_switch")
+                        )
+                    }
+
+                    if (smooth) {
+                        HorizontalDivider(color = StudioOutlineSubtle)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                Text(
+                                    text = "Motion Blur Compensation",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = StudioTextPrimary
+                                )
+                                Text(
+                                    text = "AE-style directional vector blur for silky slow-mo",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = StudioTextMuted
+                                )
+                            }
+                            Switch(
+                                checked = motionBlur,
+                                onCheckedChange = { motionBlur = it },
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = StudioBackground,
+                                    checkedTrackColor = EmeraldAccent,
+                                    uncheckedThumbColor = StudioTextSecondary,
+                                    uncheckedTrackColor = StudioPanelElevated
+                                ),
+                                modifier = Modifier.testTag("twixtor_motion_blur_switch")
+                            )
+                        }
+
+                        if (motionBlur) {
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "Blur Intensity",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = StudioTextSecondary
+                                    )
+                                    Text(
+                                        text = "${(motionBlurAmount * 100f).roundToInt()}%",
+                                        style = StudioTimecodeStyle.copy(fontSize = 11.sp, fontWeight = FontWeight.Bold),
+                                        color = EmeraldAccent
+                                    )
+                                }
+                                Slider(
+                                    value = motionBlurAmount,
+                                    onValueChange = { motionBlurAmount = it.coerceIn(0f, 1f) },
+                                    valueRange = 0f..1f,
+                                    colors = studioSliderColors(),
+                                    modifier = Modifier.testTag("twixtor_motion_blur_slider")
                                 )
                             }
                         }
-                        Text(
-                            text = if (smooth) {
-                                "Optical-flow frame interpolation active in preview & MP4 export."
-                            } else {
-                                "Raw frame-nearest timing with zero interpolation or smoothing."
-                            },
-                            style = MaterialTheme.typography.labelSmall,
-                            color = StudioTextSecondary
-                        )
                     }
-                    Switch(
-                        checked = smooth,
-                        onCheckedChange = { smooth = it },
-                        colors = SwitchDefaults.colors(
-                            checkedThumbColor = StudioBackground,
-                            checkedTrackColor = EmeraldAccent,
-                            uncheckedThumbColor = StudioTextSecondary,
-                            uncheckedTrackColor = StudioPanelElevated
-                        ),
-                        modifier = Modifier.testTag("twixtor_smooth_switch")
-                    )
                 }
             }
         }
@@ -1126,7 +1209,7 @@ private fun TwixtorModalDialog(
         Button(
             onClick = {
                 val finalSpeed = speedInputText.toFloatOrNull()?.coerceIn(0.10f, 4.00f) ?: speed
-                onApply(finalSpeed, smooth, useRamp, velocityCurve)
+                onApply(finalSpeed, smooth, motionBlur, motionBlurAmount, useRamp, velocityCurve)
             },
             enabled = isVideo,
             colors = ButtonDefaults.buttonColors(containerColor = EmeraldAccent, contentColor = StudioBackground),

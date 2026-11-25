@@ -315,14 +315,19 @@ class ExportEngine(
         stamp: Long,
         onProgress: (Float, Int, Int, String) -> Unit
     ): ExportResult {
-        val safeFps = fps.coerceIn(12, 60)
-        val totalFrames = ((project.durationMs / 1000.0) * safeFps).toInt().coerceIn(1, 3600)
+        val hasTwixtorSmooth = TwixtorVideoEngine.hasActiveTwixtorSmoothClip(project)
+        val safeFps = if (hasTwixtorSmooth) {
+            max(fps, 60).coerceIn(12, 60)
+        } else {
+            fps.coerceIn(12, 60)
+        }
+        val totalFrames = ((project.durationMs / 1000.0) * safeFps).toInt().coerceIn(1, 7200)
         val outFile = File(exportCacheDir, fileName)
         if (outFile.exists()) outFile.delete()
         val posterFile = File(exportCacheDir, "poster_mp4_$stamp.png")
 
         val baseBitrate = (w.toLong() * h.toLong() * (safeFps / 30f)).toLong()
-        val bitrate = (baseBitrate * (2.5f + quality * 9.5f)).toInt().coerceIn(1_500_000, 22_000_000)
+        val bitrate = (baseBitrate * (2.5f + quality * 9.5f)).toInt().coerceIn(1_500_000, 24_000_000)
 
         // Pick a ByteBuffer YUV420 color format supported by the device's H.264 encoder so we pass exact
         // deterministic presentationTimeUs instead of wall-clock Surface.unlockCanvasAndPost() timestamps!

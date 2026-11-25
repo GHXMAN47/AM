@@ -125,12 +125,12 @@ class ExampleUnitTest {
 
     val radiusParam = def.params.first { it.key == "radius" }
     assertTrue("Radius max must reach 1500+", radiusParam.max >= 1500f)
-    assertEquals(1000f, inst.eval("radius", 0L, -1f), 0.01f)
+    assertEquals(380f, inst.eval("radius", 0L, -1f), 0.01f)
 
     val exposureParam = def.params.first { it.key == "exposure" }
     assertEquals(0f, exposureParam.min, 0.001f)
     assertEquals(5f, exposureParam.max, 0.001f)
-    assertEquals(0.11f, inst.eval("exposure", 0L, -1f), 0.001f)
+    assertEquals(0.45f, inst.eval("exposure", 0L, -1f), 0.001f)
 
     assertEquals(0f, inst.eval("threshold", 0L, -1f), 0.001f)
     assertEquals(1.0f, inst.eval("aspectRatio", 0L, -1f), 0.001f)
@@ -161,9 +161,9 @@ class ExampleUnitTest {
       w = w,
       h = h,
       blendMode = 0, // Screen
-      radiusParam = 1000f,
+      radiusParam = 380f,
       scaleToProject = 1f,
-      exposure = 0.25f,
+      exposure = 0.55f,
       thresholdPct = 0f,
       aspectRatio = 1.0f,
       enableAngle = false,
@@ -203,9 +203,9 @@ class ExampleUnitTest {
       w = w,
       h = h,
       blendMode = 0,
-      radiusParam = 1000f,
+      radiusParam = 420f,
       scaleToProject = 1f,
-      exposure = 0.25f,
+      exposure = 0.65f,
       thresholdPct = 0f,
       aspectRatio = 1.0f,
       enableAngle = true,
@@ -645,8 +645,315 @@ class ExampleUnitTest {
     )
     // Average speed across linear 50%..150% ramp is 100% -> ~5000ms
     assertTrue("Ramp adjusted duration should be ~5000ms (got $rampDur)", rampDur in 4800L..5200L)
+
+    // 6. Motion blur defaults ON & end-of-clip timestamp strictly clamps below mediaDurationMs (zero black end frame)
+    assertTrue("Motion blur must default ON", defaultMd.twixtorMotionBlur)
+    assertEquals(0.50f, defaultMd.twixtorMotionBlurAmount, 0.001f)
+    val endSample = com.example.engine.TwixtorVideoEngine.resolveSourceTimestamp(smoothSlowClip, 10_000L)
+    assertTrue(
+      "End-of-clip sourceTimeMs (${endSample.sourceTimeMs}) must stay strictly below mediaDurationMs (5000.0)",
+      endSample.sourceTimeMs < 5000.0 && endSample.sourceTimeMs >= 4900.0
+    )
+  }
+
+  @Test
+  fun proDeepGlow_silhouetteTracking_pureWhiteAndZeroOuterCliff() {
+    // 1. Exact IEC sRGB curve has zero 0->8 cliff in the dark exponential tail
+    val srgb1 = com.example.engine.ProDeepGlowRenderer.linearToSrgbExact(0.0003f) * 255f
+    val srgb3 = com.example.engine.ProDeepGlowRenderer.linearToSrgbExact(0.0009f) * 255f
+    assertTrue("Tiny linear energy must map smoothly into 0.5..2.0/255 (got $srgb1)", srgb1 in 0.5f..2.0f)
+    assertTrue("Low linear energy must step smoothly into 2.0..4.5/255 (got $srgb3)", srgb3 in 2.0f..4.5f)
+
+    // 2. Wide horizontal white bar on transparent background must produce a silhouette-tracking glow
+    //    (pure neutral white glow, fading to exact 0 far above/below — NO giant circular gray cloud!)
+    val w = 240
+    val h = 240
+    val srcPx = IntArray(w * h) { idx ->
+      val x = idx % w
+      val y = idx / w
+      if (x in 40..199 && y in 115..124) 0xFFFFFFFF.toInt() else 0x00000000
+    }
+    val out = com.example.engine.ProDeepGlowRenderer.processPixels(
+      srcPx = srcPx,
+      w = w,
+      h = h,
+      blendMode = 0,
+      radiusParam = 380f,
+      scaleToProject = 1f,
+      exposure = 0.45f,
+      thresholdPct = 0f,
+      aspectRatio = 1.0f,
+      enableAngle = false,
+      angleDeg = 0f,
+      tintMode = 0,
+      tintColorArgb = 0xFF00E676.toInt(),
+      sourceOpacityPct = 100f,
+      unmult = true
+    )
+
+    // Near bar edge: bright crisp neutral white glow (R == G == B within +/-2)
+    val nearBar = out[109 * w + 120]
+    val nearA = (nearBar ushr 24) and 0xFF
+    val nearR = (nearBar ushr 16) and 0xFF
+    val nearG = (nearBar ushr 8) and 0xFF
+    val nearB = nearBar and 0xFF
+    assertTrue("Inner bloom hugging white bar must be luminous (alpha=$nearA)", nearA > 50)
+    assertTrue("White text glow must stay pure neutral white (R=$nearR G=$nearG B=$nearB)",
+      kotlin.math.abs(nearR - nearG) <= 2 && kotlin.math.abs(nearG - nearB) <= 2)
+
+    // Far above bar (y = 8) must decay cleanly to 0% pure black (zero muddy oval blob)
+    val farTopA = (out[8 * w + 120] ushr 24) and 0xFF
+    assertTrue("Far above bar should fade cleanly near pure black (alpha=$farTopA)", farTopA <= 6)
+  }
+
+  @Test
+  fun textExplosion_cleanAndFlicker1TapPresets_preserveKinematicsAndEditableParams() {
+    val def = EffectCatalog.allEffects.first { it.id == "ae_text_explosion" }
+    val base = def.createInstance()
+
+    val clean = TextExplosionRenderer.buildCleanExplosionPreset(base, layerStartMs = 1000L, layerEndMs = 4000L)
+    val flicker = TextExplosionRenderer.buildFlickerExplosionPreset(base, layerStartMs = 1000L, layerEndMs = 4000L)
+
+    // Both hold cleanly at 0% during initial phase, burst rapidly with ease-out, then drift to 100%
+    assertEquals(0f, clean.eval("progress", 1000L, -1f), 0.01f)
+    assertEquals(0f, clean.eval("progress", 1500L, -1f), 0.01f)
+    val midBurst = clean.eval("progress", 2100L, -1f)
+    assertTrue("Snappy ease-out burst should progress rapidly (got $midBurst)", midBurst > 45f)
+    assertEquals(100f, clean.eval("progress", 4000L, -1f), 0.01f)
+
+    // Clean Explosion has zero flicker and zero ghost trails
+    assertFalse("Clean Explosion must disable flicker", clean.evalBool("flickerEnable", 2500L, true))
+    assertFalse("Clean Explosion must disable ghost trails", clean.evalBool("motionBlurTrail", 2500L, true))
+    assertEquals(360f, clean.eval("spreadAngle", 2500L, 0f), 0.01f)
+    assertTrue("Clean Explosion should slightly scale down during flight", clean.eval("scaleDecay", 2500L, 0f) < 0f)
+
+    // Flicker Explosion shares identical kinematics & zero ghost trails, with independent per-char flicker ON
+    assertTrue("Flicker Explosion must enable flicker", flicker.evalBool("flickerEnable", 2500L, false))
+    assertFalse("Flicker Explosion must disable ghost trails", flicker.evalBool("motionBlurTrail", 2500L, true))
+    assertEquals(clean.eval("progress", 2100L, -1f), flicker.eval("progress", 2100L, -1f), 0.01f)
+    assertEquals(clean.eval("distance", 2500L, -1f), flicker.eval("distance", 2500L, -1f), 0.01f)
+    assertEquals(clean.eval("spin3D", 2500L, -1f), flicker.eval("spin3D", 2500L, -1f), 0.01f)
+    assertTrue("Flicker Explosion intensity should be strong", flicker.eval("flickerIntensity", 2500L, 0f) >= 70f)
+  }
+
+  @Test
+  fun timelineContextOps_trimSplitExtendAndMove_preserveSyncAndKeyframes() {
+    val ops = com.example.ui.TimelineContextOps
+    val layer = com.example.model.LayerNode(
+      name = "Clip A",
+      type = com.example.model.LayerType.VIDEO,
+      startTimeMs = 1000L,
+      endTimeMs = 5000L,
+      transform = com.example.model.TransformData(
+        posX = com.example.model.AnimatedProperty(
+          baseValue = 0f,
+          keyframes = listOf(
+            com.example.model.Keyframe(timeMs = 1500L, value = -100f),
+            com.example.model.Keyframe(timeMs = 3500L, value = 100f)
+          )
+        )
+      ),
+      mediaData = com.example.model.MediaLayerData(mediaDurationMs = 8000L, mediaTrimOffsetMs = 500L, speed = 0.5f)
+    )
+
+    // Playhead relation classification
+    assertEquals(com.example.ui.TimelineContextOps.PlayheadRelation.BEFORE_START, ops.relationOf(layer, 500L))
+    assertEquals(com.example.ui.TimelineContextOps.PlayheadRelation.INSIDE, ops.relationOf(layer, 2500L))
+    assertEquals(com.example.ui.TimelineContextOps.PlayheadRelation.AFTER_END, ops.relationOf(layer, 6500L))
+
+    // 1. Trim Left to 2000ms: start=2000, mediaTrimOffset advances by (1000 * 0.5) = 500 -> 1000ms, keyframes untouched
+    val trimmedLeft = ops.trimLeftToPlayhead(layer, 2000L)!!
+    assertEquals(2000L, trimmedLeft.startTimeMs)
+    assertEquals(5000L, trimmedLeft.endTimeMs)
+    assertEquals(1000L, trimmedLeft.mediaData!!.mediaTrimOffsetMs)
+    assertEquals(listOf(1500L, 3500L), trimmedLeft.transform.posX.keyframes.map { it.timeMs })
+
+    // 2. Trim Right to 3800ms
+    val trimmedRight = ops.trimRightToPlayhead(layer, 3800L)!!
+    assertEquals(1000L, trimmedRight.startTimeMs)
+    assertEquals(3800L, trimmedRight.endTimeMs)
+
+    // 3. Split at 3000ms: left=[1000,3000], right=[3000,5000] with trimOffset = 500 + (2000 * 0.5) = 1500ms
+    val (leftHalf, rightHalf) = ops.splitAtPlayhead(layer, 3000L) { it.copy(id = "clone_id") }!!
+    assertEquals(1000L, leftHalf.startTimeMs)
+    assertEquals(3000L, leftHalf.endTimeMs)
+    assertEquals(3000L, rightHalf.startTimeMs)
+    assertEquals(5000L, rightHalf.endTimeMs)
+    assertEquals(1500L, rightHalf.mediaData!!.mediaTrimOffsetMs)
+    assertEquals(2, rightHalf.transform.posX.keyframes.size)
+
+    // 4. Extend Edge when playhead is before start (400ms) & after end (6800ms)
+    val (extStart, wasStart) = ops.extendEdgeToPlayhead(layer, 400L)!!
+    assertTrue(wasStart)
+    assertEquals(400L, extStart.startTimeMs)
+    assertEquals(5000L, extStart.endTimeMs)
+    assertEquals(200L, extStart.mediaData!!.mediaTrimOffsetMs) // 500 - (600 * 0.5)
+
+    val (extEnd, wasStart2) = ops.extendEdgeToPlayhead(layer, 6800L)!!
+    assertFalse(wasStart2)
+    assertEquals(1000L, extEnd.startTimeMs)
+    assertEquals(6800L, extEnd.endTimeMs)
+
+    // 5. Move / Shift Layer to Playhead: preserves exact 4000ms duration and shifts all keyframes by exact delta!
+    val (movedBefore, deltaBefore) = ops.moveLayerToPlayhead(layer, 200L)!!
+    assertEquals(-800L, deltaBefore)
+    assertEquals(200L, movedBefore.startTimeMs)
+    assertEquals(4200L, movedBefore.endTimeMs)
+    assertEquals(listOf(700L, 2700L), movedBefore.transform.posX.keyframes.map { it.timeMs })
+
+    val (movedAfter, deltaAfter) = ops.moveLayerToPlayhead(layer, 7000L)!!
+    assertEquals(2000L, deltaAfter)
+    assertEquals(3000L, movedAfter.startTimeMs)
+    assertEquals(7000L, movedAfter.endTimeMs)
+    assertEquals(listOf(3500L, 5500L), movedAfter.transform.posX.keyframes.map { it.timeMs })
+  }
+
+  @Test
+  fun crispWarmHdrPreset_hasExact13LayerStackAndParameters() {
+    val ccList = com.example.model.StudioPresetLibrary.byCategory(com.example.model.StudioPresetCategory.CC)
+    assertTrue("CC tab must have presets", ccList.isNotEmpty())
+    val preset = ccList.first()
+    assertEquals("Crisp Warm HDR", preset.name)
+    assertEquals(com.example.model.StudioPresetLibrary.PRESET_CRISP_WARM_HDR_ID, preset.id)
+
+    val stack = preset.buildEffects!!.invoke(0L, 5000L)
+    assertEquals("Crisp Warm HDR must contain exactly 13 effects in order", 13, stack.size)
+
+    val expectedIds = listOf(
+      "ae_magic_bullet_looks",
+      "ae_looks_colorista",
+      "ae_looks_hue_sat",
+      "ae_looks_ca",
+      "ae_looks_haze_flare",
+      "ae_looks_edge_softness",
+      "ae_hue_saturation",
+      "ae_s_sharpen",
+      "ae_bcc_unsharp_mask",
+      "ae_s_sharpen",
+      "ae_bcc_unsharp_mask",
+      "ae_s_glow",
+      "ae_s_sharpen"
+    )
+    assertEquals(expectedIds, stack.map { it.definitionId })
+
+    // 1. Magic Bullet Looks
+    assertEquals(21.0f, stack[0].eval("strength", 0L, -1f), 0.001f)
+
+    // 2. Looks: Colorista
+    assertEquals(100f, stack[1].eval("strength", 0L, -1f), 0.001f)
+    assertEquals(0.00f, stack[1].eval("exposure", 0L, -1f), 0.001f)
+    assertEquals(100f, stack[1].eval("saturation", 0L, -1f), 0.001f)
+    assertEquals(1.00f, stack[1].eval("shadowsLiftR", 0L, -1f), 0.001f)
+    assertEquals(0.99f, stack[1].eval("shadowsLiftG", 0L, -1f), 0.001f)
+    assertEquals(0.98f, stack[1].eval("shadowsLiftB", 0L, -1f), 0.001f)
+
+    // 3. Looks: Hue/Saturation
+    assertEquals(-7.23f, stack[2].eval("masterHue", 0L, 0f), 0.001f)
+    assertEquals(100f, stack[2].eval("saturation", 0L, -1f), 0.001f)
+    assertEquals(0.72f, stack[2].eval("lumaWeightR", 0L, -1f), 0.001f)
+    assertEquals(0.27f, stack[2].eval("lumaWeightG", 0L, -1f), 0.001f)
+    assertEquals(0.02f, stack[2].eval("lumaWeightB", 0L, -1f), 0.001f)
+
+    // 4. Looks: Chromatic Aberration
+    assertEquals(-0.02f, stack[3].eval("redCyan", 0L, 0f), 0.001f)
+    assertEquals(-0.11f, stack[3].eval("greenMagenta", 0L, 0f), 0.001f)
+    assertEquals(-0.07f, stack[3].eval("blueYellow", 0L, 0f), 0.001f)
+
+    // 5. Looks: Haze/Flare
+    assertEquals(42.9f, stack[4].eval("spillage", 0L, 0f), 0.01f)
+    assertEquals(72.2f, stack[4].eval("softness", 0L, 0f), 0.01f)
+    assertEquals(47.4f, stack[4].eval("reach", 0L, 0f), 0.01f)
+    assertEquals(0.10f, stack[4].eval("exposure", 0L, 0f), 0.001f)
+    assertEquals(-0.30f, stack[4].eval("reflectionExposure", 0L, 0f), 0.001f)
+    assertTrue(stack[4].evalBool("reflectionOn", 0L, false))
+    assertEquals(50.0f, stack[4].eval("matteBoxSize", 0L, 0f), 0.01f)
+    assertEquals(75.0f, stack[4].eval("shade", 0L, 0f), 0.01f)
+    assertEquals(1.00f, stack[4].eval("tintR", 0L, 0f), 0.001f)
+    assertEquals(0.73f, stack[4].eval("tintG", 0L, 0f), 0.001f)
+    assertEquals(0.63f, stack[4].eval("tintB", 0L, 0f), 0.001f)
+
+    // 6. Looks: Edge Softness
+    assertEquals(3.00f, stack[5].eval("blurAmount", 0L, 0f), 0.001f)
+    assertEquals(3f, stack[5].eval("quality", 0L, 0f), 0.001f)
+    assertEquals(0.00f, stack[5].eval("centerX", 0L, -1f), 0.001f)
+    assertEquals(1.03f, stack[5].eval("radius", 0L, 0f), 0.001f)
+    assertEquals(0.25f, stack[5].eval("spread", 0L, 0f), 0.001f)
+    assertEquals(1.00f, stack[5].eval("aspectRatio", 0L, 0f), 0.001f)
+
+    // 7. AE Hue/Saturation
+    assertEquals(0.00f, stack[6].eval("masterLight", 0L, -1f), 0.001f)
+    assertFalse(stack[6].evalBool("colorize", 0L, true))
+    assertEquals(315f, stack[6].eval("redsRangeMin", 0L, 0f), 0.01f)
+    assertEquals(345f, stack[6].eval("redsRangeCoreMin", 0L, 0f), 0.01f)
+    assertEquals(15.0f, stack[6].eval("redsRangeCoreMax", 0L, 0f), 0.01f)
+    assertEquals(45.0f, stack[6].eval("redsRangeMax", 0L, 0f), 0.01f)
+
+    // 8. S_Sharpen (#1) & 13. S_Sharpen (#3)
+    listOf(stack[7], stack[12]).forEach { sh ->
+      assertEquals(0.70f, sh.eval("amount", 0L, 0f), 0.001f)
+      assertEquals(0.09f, sh.eval("threshold", 0L, 0f), 0.001f)
+      assertEquals(6.00f, sh.eval("width", 0L, 0f), 0.001f)
+      assertEquals(1.19f, sh.eval("luma", 0L, 0f), 0.001f)
+      assertEquals(1.24f, sh.eval("chroma", 0L, 0f), 0.001f)
+      assertEquals(1.18f, sh.eval("rgbR", 0L, 0f), 0.001f)
+      assertEquals(1.15f, sh.eval("rgbG", 0L, 0f), 0.001f)
+      assertEquals(1.21f, sh.eval("rgbB", 0L, 0f), 0.001f)
+      assertEquals(1.78f, sh.eval("detailTiny", 0L, 0f), 0.001f)
+      assertEquals(2.06f, sh.eval("detailSmall", 0L, 0f), 0.001f)
+      assertEquals(1.63f, sh.eval("detailMedium", 0L, 0f), 0.001f)
+      assertEquals(1.67f, sh.eval("detailLarge", 0L, 0f), 0.001f)
+    }
+
+    // 9. BCC Unsharp Mask 3 (#1)
+    assertEquals(0.15f, stack[8].eval("gain", 0L, 0f), 0.001f)
+    assertEquals(12.4f, stack[8].eval("radius", 0L, 0f), 0.01f)
+    assertEquals(0.00f, stack[8].eval("threshold", 0L, -1f), 0.001f)
+    assertEquals(0, stack[8].evalInt("blurType", 0L, -1))
+    assertEquals(0, stack[8].evalInt("blendMode", 0L, -1))
+    assertEquals(1.00f, stack[8].eval("mix", 0L, 0f), 0.001f)
+
+    // 10. S_Sharpen (#2)
+    assertEquals(0.30f, stack[9].eval("amount", 0L, 0f), 0.001f)
+    assertEquals(0.10f, stack[9].eval("threshold", 0L, 0f), 0.001f)
+    assertEquals(1.50f, stack[9].eval("width", 0L, 0f), 0.001f)
+    assertEquals(1.00f, stack[9].eval("luma", 0L, 0f), 0.001f)
+    assertEquals(2.00f, stack[9].eval("detailSmall", 0L, 0f), 0.001f)
+    assertEquals(1.00f, stack[9].eval("detailMedium", 0L, 0f), 0.001f)
+    assertEquals(2.00f, stack[9].eval("detailLarge", 0L, 0f), 0.001f)
+
+    // 11. BCC Unsharp Mask 3 (#2)
+    assertEquals(0.12f, stack[10].eval("gain", 0L, 0f), 0.001f)
+    assertEquals(34.0f, stack[10].eval("radius", 0L, 0f), 0.01f)
+    assertEquals(0.00f, stack[10].eval("threshold", 0L, -1f), 0.001f)
+    assertEquals(1.00f, stack[10].eval("mix", 0L, 0f), 0.001f)
+
+    // 12. S_Glow
+    assertEquals(0.93f, stack[11].eval("brightness", 0L, 0f), 0.001f)
+    assertEquals(0xFFFFCE9EL, stack[11].evalColor("glowColor", 0L))
+    assertEquals(0.49f, stack[11].eval("threshold", 0L, 0f), 0.001f)
+    assertEquals(0, stack[11].evalInt("combineMode", 0L, -1))
+    assertEquals(0, stack[11].evalInt("edgeMode", 0L, -1))
+    assertEquals(1.00f, stack[11].eval("widthX", 0L, 0f), 0.001f)
+    assertEquals(1.00f, stack[11].eval("widthY", 0L, 0f), 0.001f)
+    assertEquals(1.00f, stack[11].eval("widthR", 0L, 0f), 0.001f)
+    assertEquals(1.20f, stack[11].eval("widthG", 0L, 0f), 0.001f)
+    assertEquals(1.40f, stack[11].eval("widthB", 0L, 0f), 0.001f)
+    assertTrue(stack[11].evalBool("subpixel", 0L, false))
+
+    // Verify all 3 Preset categories and ResolutionPreset constants remain intact
+    assertTrue(com.example.model.StudioPresetLibrary.byCategory(com.example.model.StudioPresetCategory.TEXT_ANIMATOR).isNotEmpty())
+    assertTrue(com.example.model.StudioPresetLibrary.byCategory(com.example.model.StudioPresetCategory.SHAKE).isNotEmpty())
+    assertEquals(
+      listOf(
+        com.example.model.ResolutionPreset.RES_720P,
+        com.example.model.ResolutionPreset.RES_1080P,
+        com.example.model.ResolutionPreset.RES_4K
+      ).size,
+      3
+    )
   }
 }
+
 
 
 

@@ -159,6 +159,7 @@ internal object EffectBrowserDirectory {
         "ae_s_glow" to EffectCategory.COLOR_LIGHT,
         "ae_4color_gradient" to EffectCategory.COLOR_LIGHT,
         "ae_tritone" to EffectCategory.COLOR_LIGHT,
+        "ae_magic_bullet_looks" to EffectCategory.COLOR_LIGHT,
         "ae_looks_colorista" to EffectCategory.COLOR_LIGHT,
         "ae_looks_hue_sat" to EffectCategory.COLOR_LIGHT,
         "ae_looks_haze_flare" to EffectCategory.COLOR_LIGHT,
@@ -176,6 +177,7 @@ internal object EffectBrowserDirectory {
     )
 
     private val recentlyAddedPriorityIds: List<String> = listOf(
+        "ae_magic_bullet_looks",
         "ae_deep_glow",
         "pro_texture_cells",
         "pro_texture_flux",

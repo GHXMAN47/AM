@@ -226,14 +226,26 @@ fun AfterEffectsAppRoot(
                     state = state,
                     onSelectTab = { viewModel.selectDashboardTab(it) },
                     onOpenCreate = { viewModel.openCreateProject() },
+                    onCreateProject = { name, ratio, res, fps, bg, customBg ->
+                        viewModel.createProject(name, ratio, res, fps, bg, customBg)
+                    },
                     onOpenProject = { viewModel.openProject(it) },
                     onDuplicateProject = { viewModel.duplicateProject(it) },
                     onDeleteProject = { viewModel.deleteProject(it) },
                     onDeleteElement = { viewModel.deleteElement(it) },
                     onCreateFromTemplate = { viewModel.createFromTemplate(it) },
+                    onCreateProjectWithPreset = { viewModel.createProjectWithPreset(it) },
                     onImportPackageClick = launchImportXml,
                     onExportProjectXml = { proj -> launchExportXmlForProject(proj) },
-                    onShareProjectXml = { proj -> shareXmlForProject(proj) }
+                    onShareProjectXml = { proj -> shareXmlForProject(proj) },
+                    onToggleTheme = { viewModel.toggleStudioThemeVariant() },
+                    onSelectDefaultRes = { viewModel.setDefaultNewProjectRes(it) },
+                    onSelectDefaultFps = { viewModel.setDefaultNewProjectFps(it) },
+                    onTogglePreviewQuality = { viewModel.togglePreviewQuality() },
+                    onToggleHardwareAccel = { viewModel.toggleHardwareAccel() },
+                    onToggleGridGuides = { viewModel.toggleGridGuides() },
+                    onToggleAutoSave = { viewModel.toggleAutoSave() },
+                    onShowMessage = { viewModel.showSnackbar(it) }
                 )
 
                 StudioDestination.CREATE_PROJECT -> CreateProjectScreen(

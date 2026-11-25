@@ -1,13 +1,27 @@
 package com.example.ui
 
-import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.*
+import android.graphics.BitmapFactory
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.*
@@ -17,892 +31,833 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import android.graphics.Bitmap
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.example.R
-import com.example.data.ThumbnailManager
 import com.example.model.*
 import com.example.ui.theme.*
 import com.example.viewmodel.DashboardTab
 import com.example.viewmodel.StudioUiState
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
 
 @Composable
 fun DashboardHostScreen(
     state: StudioUiState,
     onSelectTab: (DashboardTab) -> Unit,
     onOpenCreate: () -> Unit,
+    onCreateProject: (String, AspectRatioPreset, ResolutionPreset, Int, BackgroundStyle, Long?) -> Unit = { _, _, _, _, _, _ -> onOpenCreate() },
     onOpenProject: (Project) -> Unit,
     onDuplicateProject: (Project) -> Unit,
     onDeleteProject: (String) -> Unit,
     onDeleteElement: (String) -> Unit,
     onCreateFromTemplate: (Int) -> Unit,
+    onCreateProjectWithPreset: (StudioPresetItem) -> Unit = {},
     onImportPackageClick: () -> Unit,
     onExportProjectXml: (Project) -> Unit = {},
-    onShareProjectXml: (Project) -> Unit = {}
+    onShareProjectXml: (Project) -> Unit = {},
+    onToggleTheme: () -> Unit = {},
+    onSelectDefaultRes: (ResolutionPreset) -> Unit = {},
+    onSelectDefaultFps: (Int) -> Unit = {},
+    onTogglePreviewQuality: () -> Unit = {},
+    onToggleHardwareAccel: () -> Unit = {},
+    onToggleGridGuides: () -> Unit = {},
+    onToggleAutoSave: () -> Unit = {},
+    onShowMessage: (String) -> Unit = {}
 ) {
-    Scaffold(
-        containerColor = StudioBackground,
-        bottomBar = {
-            StudioBottomBar(
-                activeTab = state.dashboardTab,
-                onSelectTab = onSelectTab,
-                onCreateClick = onOpenCreate
-            )
+    val drawerState = rememberDrawerState(DrawerValue.Closed)
+    val scope = rememberCoroutineScope()
+
+    var showNewProjectSheet by remember { mutableStateOf(false) }
+    var showFeedbackDialog by remember { mutableStateOf(false) }
+    var showSettingsDialog by remember { mutableStateOf(false) }
+    var showProfileDialog by remember { mutableStateOf(false) }
+
+    val rootBg = if (state.darkStudioVariant == 1) Color(0xFF030305) else StudioBackground
+
+    ModalNavigationDrawer(
+        drawerState = drawerState,
+        drawerContent = {
+            ModalDrawerSheet(
+                drawerContainerColor = StudioPanel,
+                drawerContentColor = StudioTextPrimary,
+                modifier = Modifier.width(280.dp)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .statusBarsPadding()
+                        .navigationBarsPadding()
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.padding(vertical = 8.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(Brush.linearGradient(listOf(EmeraldAccent, EmeraldAccentDark))),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text("Ae", fontWeight = FontWeight.ExtraBold, color = StudioBackground)
+                        }
+                        Column {
+                            Text("After Effects", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                            Text("Dark Studio Engine", style = MaterialTheme.typography.labelSmall, color = EmeraldAccent)
+                        }
+                    }
+                    HorizontalDivider(color = StudioOutlineSubtle, modifier = Modifier.padding(vertical = 6.dp))
+
+                    val drawerItems = listOf(
+                        Triple(DashboardTab.HOME, "Home", Icons.Outlined.Home),
+                        Triple(DashboardTab.PRESETS, "Presets (Text / CC / Shake)", Icons.Outlined.AutoAwesome),
+                        Triple(DashboardTab.PROJECTS, "Projects (${state.projects.size})", Icons.Outlined.Folder),
+                        Triple(DashboardTab.TEMPLATES, "Templates & Elements", Icons.Outlined.DashboardCustomize)
+                    )
+                    drawerItems.forEach { (tab, label, icon) ->
+                        val selected = state.dashboardTab == tab
+                        NavigationDrawerItem(
+                            label = { Text(label, fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium) },
+                            selected = selected,
+                            onClick = {
+                                onSelectTab(tab)
+                                scope.launch { drawerState.close() }
+                            },
+                            icon = { Icon(icon, contentDescription = null) },
+                            colors = NavigationDrawerItemDefaults.colors(
+                                selectedContainerColor = EmeraldAccentContainer,
+                                selectedIconColor = EmeraldAccent,
+                                selectedTextColor = EmeraldAccent,
+                                unselectedContainerColor = Color.Transparent,
+                                unselectedIconColor = StudioTextSecondary,
+                                unselectedTextColor = StudioTextPrimary
+                            )
+                        )
+                    }
+
+                    HorizontalDivider(color = StudioOutlineSubtle, modifier = Modifier.padding(vertical = 6.dp))
+
+                    NavigationDrawerItem(
+                        label = { Text("New Project") },
+                        selected = false,
+                        onClick = {
+                            scope.launch { drawerState.close() }
+                            showNewProjectSheet = true
+                        },
+                        icon = { Icon(Icons.Filled.AddCircleOutline, contentDescription = null, tint = EmeraldAccent) },
+                        colors = NavigationDrawerItemDefaults.colors(
+                            unselectedContainerColor = Color.Transparent,
+                            unselectedTextColor = StudioTextPrimary
+                        )
+                    )
+                    NavigationDrawerItem(
+                        label = { Text("Import XML / JSON") },
+                        selected = false,
+                        onClick = {
+                            scope.launch { drawerState.close() }
+                            onImportPackageClick()
+                        },
+                        icon = { Icon(Icons.Outlined.Download, contentDescription = null, tint = StudioTextSecondary) },
+                        colors = NavigationDrawerItemDefaults.colors(
+                            unselectedContainerColor = Color.Transparent,
+                            unselectedTextColor = StudioTextPrimary
+                        )
+                    )
+                    NavigationDrawerItem(
+                        label = { Text("Studio Settings") },
+                        selected = false,
+                        onClick = {
+                            scope.launch { drawerState.close() }
+                            showSettingsDialog = true
+                        },
+                        icon = { Icon(Icons.Outlined.Settings, contentDescription = null, tint = StudioTextSecondary) },
+                        colors = NavigationDrawerItemDefaults.colors(
+                            unselectedContainerColor = Color.Transparent,
+                            unselectedTextColor = StudioTextPrimary
+                        )
+                    )
+                }
+            }
         }
-    ) { innerPadding ->
+    ) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(innerPadding)
+                .background(rootBg)
         ) {
-            when (state.dashboardTab) {
-                DashboardTab.HOME -> HomeTabContent(
-                    projects = state.projects,
-                    elementCount = state.elements.size,
-                    onOpenProject = onOpenProject,
-                    onOpenCreate = onOpenCreate,
-                    onCreateFromTemplate = onCreateFromTemplate,
-                    onImportPackageClick = onImportPackageClick,
-                    onDuplicateProject = onDuplicateProject,
-                    onDeleteProject = onDeleteProject,
-                    onExportProjectXml = onExportProjectXml,
-                    onShareProjectXml = onShareProjectXml
+            Column(modifier = Modifier.fillMaxSize()) {
+                DarkStudioTopBar(
+                    darkVariant = state.darkStudioVariant,
+                    onOpenDrawer = { scope.launch { drawerState.open() } },
+                    onToggleTheme = onToggleTheme,
+                    onOpenFeedback = { showFeedbackDialog = true },
+                    onImportClick = onImportPackageClick,
+                    onOpenSettings = { showSettingsDialog = true },
+                    onOpenProfile = { showProfileDialog = true }
                 )
-                DashboardTab.TEMPLATES -> TemplatesTabContent(
-                    onCreateFromTemplate = onCreateFromTemplate,
-                    onOpenCreate = onOpenCreate
-                )
-                DashboardTab.PROJECTS -> ProjectsTabContent(
-                    projects = state.projects,
-                    onOpenProject = onOpenProject,
-                    onDuplicateProject = onDuplicateProject,
-                    onDeleteProject = onDeleteProject,
-                    onImportPackageClick = onImportPackageClick,
-                    onExportProjectXml = onExportProjectXml,
-                    onShareProjectXml = onShareProjectXml
-                )
-                DashboardTab.ELEMENTS -> ElementsTabContent(
-                    elements = state.elements,
-                    onDeleteElement = onDeleteElement
-                )
-            }
-        }
-    }
-}
 
-@Composable
-private fun StudioBottomBar(
-    activeTab: DashboardTab,
-    onSelectTab: (DashboardTab) -> Unit,
-    onCreateClick: () -> Unit
-) {
-    Surface(
-        color = StudioPanel,
-        tonalElevation = 0.dp,
-        modifier = Modifier
-            .fillMaxWidth()
-            .border(width = 0.5.dp, color = StudioOutlineSubtle)
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .navigationBarsPadding()
-                .padding(horizontal = 6.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceEvenly
-        ) {
-            BottomTabItem(
-                label = stringResource(R.string.nav_home),
-                selected = activeTab == DashboardTab.HOME,
-                icon = if (activeTab == DashboardTab.HOME) Icons.Filled.Home else Icons.Outlined.Home,
-                testTag = "tab_home",
-                modifier = Modifier.weight(1f),
-                onClick = { onSelectTab(DashboardTab.HOME) }
-            )
-            BottomTabItem(
-                label = stringResource(R.string.nav_templates),
-                selected = activeTab == DashboardTab.TEMPLATES,
-                icon = if (activeTab == DashboardTab.TEMPLATES) Icons.Filled.School else Icons.Outlined.School,
-                testTag = "tab_templates",
-                modifier = Modifier.weight(1f),
-                onClick = { onSelectTab(DashboardTab.TEMPLATES) }
-            )
+                // Smooth spring tab switcher across Home, Presets, Projects, Templates
+                AnimatedContent(
+                    targetState = state.dashboardTab,
+                    transitionSpec = {
+                        fadeIn(spring(stiffness = Spring.StiffnessMediumLow)) togetherWith
+                            fadeOut(spring(stiffness = Spring.StiffnessMedium))
+                    },
+                    label = "dashboard_tab_transition",
+                    modifier = Modifier.weight(1f)
+                ) { tab ->
+                    when (tab) {
+                        DashboardTab.HOME -> HomeExpandableBody(
+                            state = state,
+                            onOpenNewProjectSheet = { showNewProjectSheet = true },
+                            onOpenProject = onOpenProject,
+                            onNavigateTab = onSelectTab,
+                            onApplyPresetNewProject = onCreateProjectWithPreset,
+                            onImportClick = onImportPackageClick,
+                            onToggleTheme = onToggleTheme,
+                            onSelectDefaultRes = onSelectDefaultRes,
+                            onSelectDefaultFps = onSelectDefaultFps,
+                            onTogglePreviewQuality = onTogglePreviewQuality,
+                            onToggleHardwareAccel = onToggleHardwareAccel,
+                            onToggleGridGuides = onToggleGridGuides,
+                            onToggleAutoSave = onToggleAutoSave
+                        )
 
-            // Prominent Centered Alight Motion Circular Emerald "+" Button
-            Box(
-                modifier = Modifier
-                    .padding(horizontal = 4.dp)
-                    .size(54.dp)
-                    .clip(CircleShape)
-                    .background(
-                        Brush.linearGradient(listOf(EmeraldAccent, EmeraldAccentDark))
-                    )
-                    .border(2.dp, EmeraldAccent.copy(alpha = 0.35f), CircleShape)
-                    .clickable(onClick = onCreateClick)
-                    .testTag("fab_create_project"),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = Icons.Filled.Add,
-                    contentDescription = stringResource(R.string.nav_create),
-                    tint = StudioBackground,
-                    modifier = Modifier.size(30.dp)
-                )
+                        DashboardTab.PRESETS -> DashboardPresetsTab(
+                            onUsePreset = onCreateProjectWithPreset
+                        )
+
+                        DashboardTab.PROJECTS -> DashboardProjectsGridTab(
+                            projects = state.projects,
+                            onOpenProject = onOpenProject,
+                            onDuplicateProject = onDuplicateProject,
+                            onDeleteProject = onDeleteProject,
+                            onExportProjectXml = onExportProjectXml,
+                            onShareProjectXml = onShareProjectXml,
+                            onCreateNew = { showNewProjectSheet = true },
+                            onImportClick = onImportPackageClick
+                        )
+
+                        DashboardTab.TEMPLATES -> DashboardTemplatesTab(
+                            elements = state.elements,
+                            onCreateFromTemplate = onCreateFromTemplate,
+                            onDeleteElement = onDeleteElement
+                        )
+                    }
+                }
             }
 
-            BottomTabItem(
-                label = stringResource(R.string.nav_projects),
-                selected = activeTab == DashboardTab.PROJECTS,
-                icon = if (activeTab == DashboardTab.PROJECTS) Icons.Filled.Folder else Icons.Outlined.Folder,
-                testTag = "tab_projects",
-                modifier = Modifier.weight(1f),
-                onClick = { onSelectTab(DashboardTab.PROJECTS) }
-            )
-            BottomTabItem(
-                label = stringResource(R.string.nav_elements),
-                selected = activeTab == DashboardTab.ELEMENTS,
-                icon = if (activeTab == DashboardTab.ELEMENTS) Icons.Filled.AutoAwesomeMosaic else Icons.Outlined.AutoAwesomeMosaic,
-                testTag = "tab_elements",
-                modifier = Modifier.weight(1f),
-                onClick = { onSelectTab(DashboardTab.ELEMENTS) }
+            // Bottom Navigation Bar with prominent floating emerald green circular "+" button
+            DarkStudioBottomNavBar(
+                currentTab = state.dashboardTab,
+                darkVariant = state.darkStudioVariant,
+                onSelectTab = onSelectTab,
+                onOpenNewProject = { showNewProjectSheet = true },
+                modifier = Modifier.align(Alignment.BottomCenter)
             )
         }
     }
+
+    if (showNewProjectSheet) {
+        NewProjectBottomSheet(
+            defaultResolution = state.defaultNewProjectRes,
+            defaultFps = state.defaultNewProjectFps,
+            onDismiss = { showNewProjectSheet = false },
+            onImportXmlClick = onImportPackageClick,
+            onCreate = onCreateProject
+        )
+    }
+
+    if (showFeedbackDialog) {
+        StudioFeedbackDialog(
+            onDismiss = { showFeedbackDialog = false },
+            onSubmitted = { msg ->
+                onShowMessage(if (msg.isNotBlank()) "Feedback saved — thank you!" else "Thanks for using After Effects Studio!")
+            }
+        )
+    }
+
+    if (showSettingsDialog) {
+        StudioSettingsDialog(
+            state = state,
+            onDismiss = { showSettingsDialog = false },
+            onToggleTheme = onToggleTheme,
+            onSelectDefaultRes = onSelectDefaultRes,
+            onSelectDefaultFps = onSelectDefaultFps,
+            onToggleHardwareAccel = onToggleHardwareAccel,
+            onToggleAutoSave = onToggleAutoSave
+        )
+    }
+
+    if (showProfileDialog) {
+        StudioProfileDialog(
+            state = state,
+            onDismiss = { showProfileDialog = false },
+            onOpenProjects = { onSelectTab(DashboardTab.PROJECTS) }
+        )
+    }
 }
 
+// =========================================================================
+// TAB 2: PRESETS TAB (Text Animator, CC with Crisp Warm HDR #1, Shake)
+// =========================================================================
+
 @Composable
-private fun BottomTabItem(
-    label: String,
-    selected: Boolean,
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
-    testTag: String,
-    modifier: Modifier = Modifier,
-    onClick: () -> Unit
+private fun DashboardPresetsTab(
+    onUsePreset: (StudioPresetItem) -> Unit
 ) {
+    var selectedCategory by remember { mutableStateOf(StudioPresetCategory.CC) }
+    var expandedId by remember { mutableStateOf<String?>(StudioPresetLibrary.PRESET_CRISP_WARM_HDR_ID) }
+
     Column(
-        modifier = modifier
-            .minimumInteractiveComponentSize()
-            .clip(RoundedCornerShape(10.dp))
-            .clickable(onClick = onClick)
-            .padding(vertical = 4.dp)
-            .testTag(testTag),
-        horizontalAlignment = Alignment.CenterHorizontally
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(horizontal = 16.dp)
+            .testTag("dashboard_presets_tab")
     ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = label,
-            tint = if (selected) EmeraldAccent else StudioTextSecondary,
-            modifier = Modifier.size(21.dp)
-        )
-        Spacer(Modifier.height(2.dp))
+        Spacer(Modifier.height(14.dp))
         Text(
-            text = label,
-            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-            color = if (selected) EmeraldAccent else StudioTextSecondary,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
+            text = "Presets Library",
+            style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
+            color = StudioTextPrimary
         )
+        Text(
+            text = "Saved Text Animator, CC & Shake presets ready to load or apply in 1 tap.",
+            style = MaterialTheme.typography.bodySmall,
+            color = StudioTextSecondary
+        )
+
+        Spacer(Modifier.height(12.dp))
+
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            items(StudioPresetCategory.entries) { cat ->
+                val selected = selectedCategory == cat
+                val icon = when (cat) {
+                    StudioPresetCategory.TEXT_ANIMATOR -> Icons.Filled.TextFields
+                    StudioPresetCategory.CC -> Icons.Filled.ColorLens
+                    StudioPresetCategory.SHAKE -> Icons.Filled.Vibration
+                }
+                val count = remember(cat) { StudioPresetLibrary.byCategory(cat).size }
+                Surface(
+                    color = if (selected) EmeraldAccentContainer else StudioPanel,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, if (selected) EmeraldAccent else StudioOutlineSubtle),
+                    modifier = Modifier
+                        .heightIn(min = 44.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable { selectedCategory = cat }
+                        .testTag("home_preset_cat_${cat.name}")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = icon,
+                            contentDescription = cat.label,
+                            tint = if (selected) EmeraldAccent else StudioTextSecondary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = "${cat.label} ($count)",
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = if (selected) EmeraldAccent else StudioTextPrimary
+                        )
+                    }
+                }
+            }
+        }
+
+        Spacer(Modifier.height(12.dp))
+
+        AnimatedContent(
+            targetState = selectedCategory,
+            transitionSpec = {
+                fadeIn(spring(stiffness = Spring.StiffnessMediumLow)) togetherWith
+                    fadeOut(spring(stiffness = Spring.StiffnessMedium))
+            },
+            label = "home_presets_category_anim",
+            modifier = Modifier.weight(1f)
+        ) { cat ->
+            val presets = remember(cat) { StudioPresetLibrary.byCategory(cat) }
+            LazyColumn(
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                contentPadding = PaddingValues(bottom = 112.dp),
+                modifier = Modifier.fillMaxSize()
+            ) {
+                items(presets, key = { it.id }) { preset ->
+                    StudioPresetCard(
+                        preset = preset,
+                        expanded = expandedId == preset.id,
+                        onToggleExpand = { expandedId = if (expandedId == preset.id) null else preset.id },
+                        actionLabel = "Use",
+                        onAction = { onUsePreset(preset) }
+                    )
+                }
+            }
+        }
     }
 }
 
+// =========================================================================
+// TAB 3: PROJECTS GRID TAB (Recent Projects Grid with Thumbnails & Badges)
+// =========================================================================
+
 @Composable
-private fun HomeTabContent(
+private fun DashboardProjectsGridTab(
     projects: List<Project>,
-    elementCount: Int,
     onOpenProject: (Project) -> Unit,
-    onOpenCreate: () -> Unit,
-    onCreateFromTemplate: (Int) -> Unit,
-    onImportPackageClick: () -> Unit,
     onDuplicateProject: (Project) -> Unit,
     onDeleteProject: (String) -> Unit,
     onExportProjectXml: (Project) -> Unit,
-    onShareProjectXml: (Project) -> Unit
+    onShareProjectXml: (Project) -> Unit,
+    onCreateNew: () -> Unit,
+    onImportClick: () -> Unit
 ) {
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp)
+    var searchQuery by remember { mutableStateOf("") }
+    val filtered = remember(projects, searchQuery) {
+        if (searchQuery.isBlank()) projects
+        else projects.filter { it.name.contains(searchQuery.trim(), ignoreCase = true) }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(horizontal = 16.dp)
+            .testTag("dashboard_projects_tab")
     ) {
-        // Studio Header
-        item {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+        Spacer(Modifier.height(14.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column {
+                Text(
+                    text = "Projects",
+                    style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
+                    color = StudioTextPrimary
+                )
+                Text(
+                    text = "${projects.size} ${if (projects.size == 1) "composition" else "compositions"} saved locally",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = StudioTextSecondary
+                )
+            }
+            OutlinedButton(
+                onClick = onImportClick,
+                border = BorderStroke(1.dp, EmeraldAccent.copy(alpha = 0.6f)),
+                colors = ButtonDefaults.outlinedButtonColors(
+                    containerColor = EmeraldAccentContainer.copy(alpha = 0.45f),
+                    contentColor = EmeraldAccent
+                ),
+                shape = RoundedCornerShape(10.dp),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                modifier = Modifier.heightIn(min = 42.dp)
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = stringResource(R.string.app_name),
-                        style = MaterialTheme.typography.displaySmall,
-                        color = StudioTextPrimary
-                    )
-                    Text(
-                        text = "MOTION DESIGN & VIDEO COMPOSITING",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = EmeraldAccent,
-                        letterSpacing = 1.2.sp
-                    )
-                }
-                OutlinedButton(
-                    onClick = onImportPackageClick,
-                    border = BorderStroke(1.dp, EmeraldAccent.copy(alpha = 0.65f)),
-                    contentPadding = PaddingValues(horizontal = 11.dp, vertical = 8.dp),
-                    modifier = Modifier.testTag("btn_import_xml_home")
-                ) {
-                    Icon(Icons.Filled.FileOpen, contentDescription = null, tint = EmeraldAccent, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(5.dp))
-                    Text("Import XML", style = MaterialTheme.typography.labelMedium, color = StudioTextPrimary)
-                }
+                Icon(Icons.Outlined.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(5.dp))
+                Text("Import XML", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
             }
         }
 
-        // Hero Banner
-        item {
+        Spacer(Modifier.height(10.dp))
+
+        OutlinedTextField(
+            value = searchQuery,
+            onValueChange = { searchQuery = it },
+            placeholder = { Text("Search projects...", color = StudioTextMuted) },
+            leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null, tint = StudioTextSecondary) },
+            singleLine = true,
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedBorderColor = EmeraldAccent,
+                unfocusedBorderColor = StudioOutlineSubtle,
+                focusedContainerColor = StudioPanel,
+                unfocusedContainerColor = StudioPanel,
+                focusedTextColor = StudioTextPrimary,
+                unfocusedTextColor = StudioTextPrimary
+            ),
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("projects_search_input")
+        )
+
+        Spacer(Modifier.height(12.dp))
+
+        if (filtered.isEmpty()) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(176.dp)
-                    .clip(RoundedCornerShape(18.dp))
-                    .border(1.dp, StudioOutline, RoundedCornerShape(18.dp))
-                    .clickable(onClick = onOpenCreate)
+                    .weight(1f),
+                contentAlignment = Alignment.Center
             ) {
-                Image(
-                    painter = painterResource(id = R.drawable.img_studio_hero_1795321218515),
-                    contentDescription = "After Effects motion design studio showcase",
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize()
-                )
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(
-                            Brush.verticalGradient(
-                                listOf(Color.Transparent, Color(0xD9121218))
-                            )
-                        )
-                )
-                Column(
-                    modifier = Modifier
-                        .align(Alignment.BottomStart)
-                        .padding(16.dp)
-                ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Box(
+                        modifier = Modifier
+                            .size(64.dp)
+                            .clip(CircleShape)
+                            .background(EmeraldAccentContainer),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(Icons.Outlined.MovieCreation, contentDescription = null, tint = EmeraldAccent, modifier = Modifier.size(30.dp))
+                    }
+                    Spacer(Modifier.height(12.dp))
                     Text(
-                        text = "Keyframes · 3D Camera · 95+ Effects",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = EmeraldAccent
+                        text = if (projects.isEmpty()) "No Projects Yet" else "No Matching Projects",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = StudioTextPrimary
                     )
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        text = "Start a New Motion Composition",
-                        style = MaterialTheme.typography.headlineSmall,
-                        color = StudioTextPrimary
-                    )
-                    Text(
-                        text = "${projects.size} local projects · $elementCount saved elements",
+                        text = "Tap the emerald + button below to create your first composition.",
                         style = MaterialTheme.typography.bodySmall,
                         color = StudioTextSecondary
                     )
+                    Spacer(Modifier.height(14.dp))
+                    Button(
+                        onClick = onCreateNew,
+                        colors = ButtonDefaults.buttonColors(containerColor = EmeraldAccent, contentColor = StudioBackground),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Create Project", fontWeight = FontWeight.Bold)
+                    }
                 }
             }
-        }
-
-        // Quick Start Templates
-        item {
-            Text(
-                text = "QUICK TEMPLATES",
-                style = MaterialTheme.typography.labelSmall,
-                color = StudioTextSecondary,
-                letterSpacing = 1.sp
-            )
-            Spacer(Modifier.height(8.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                TemplateCard(
-                    title = "Kinetic Shake + CC",
-                    subtitle = "9:16 · Vector + Copy BG + RGB Split",
-                    accent = EmeraldAccent,
-                    modifier = Modifier.weight(1f).testTag("template_kinetic"),
-                    onClick = { onCreateFromTemplate(0) }
-                )
-                TemplateCard(
-                    title = "3D Camera & Mask",
-                    subtitle = "16:9 · Z-Depth DOF + Fog + Clip Mask",
-                    accent = TrackShapeColor,
-                    modifier = Modifier.weight(1f).testTag("template_camera"),
-                    onClick = { onCreateFromTemplate(1) }
-                )
-            }
-        }
-
-        // Recent Projects
-        item {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "RECENT COMPOSITIONS",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = StudioTextSecondary,
-                    letterSpacing = 1.sp
-                )
-                Text(
-                    text = "${projects.size} Total",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = StudioTextMuted
-                )
-            }
-        }
-
-        if (projects.isEmpty()) {
-            item {
-                StudioEmptyCard(
-                    icon = Icons.Outlined.MovieCreation,
-                    title = stringResource(R.string.empty_projects_title),
-                    body = stringResource(R.string.empty_projects_body)
-                )
-            }
         } else {
-            items(projects.take(6), key = { it.id }) { proj ->
-                ProjectRowCard(
-                    project = proj,
-                    onClick = { onOpenProject(proj) },
-                    onExportXml = { onExportProjectXml(proj) },
-                    onShareXml = { onShareProjectXml(proj) },
-                    onDuplicate = { onDuplicateProject(proj) },
-                    onDelete = { onDeleteProject(proj.id) }
-                )
+            LazyVerticalGrid(
+                columns = GridCells.Adaptive(minSize = 158.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                contentPadding = PaddingValues(bottom = 112.dp),
+                modifier = Modifier.weight(1f)
+            ) {
+                items(filtered, key = { it.id }) { project ->
+                    ProjectGridCard(
+                        project = project,
+                        onOpen = { onOpenProject(project) },
+                        onDuplicate = { onDuplicateProject(project) },
+                        onDelete = { onDeleteProject(project.id) },
+                        onExportXml = { onExportProjectXml(project) },
+                        onShareXml = { onShareProjectXml(project) }
+                    )
+                }
             }
         }
     }
 }
 
 @Composable
-private fun TemplateCard(
-    title: String,
-    subtitle: String,
-    accent: Color,
-    modifier: Modifier = Modifier,
-    onClick: () -> Unit
+private fun ProjectGridCard(
+    project: Project,
+    onOpen: () -> Unit,
+    onDuplicate: () -> Unit,
+    onDelete: () -> Unit,
+    onExportXml: () -> Unit,
+    onShareXml: () -> Unit
 ) {
+    var menuExpanded by remember { mutableStateOf(false) }
+    val thumbBitmap by produceState<android.graphics.Bitmap?>(initialValue = null, key1 = project.thumbnailPath) {
+        value = withContext(Dispatchers.IO) {
+            val path = project.thumbnailPath ?: return@withContext null
+            val file = File(path)
+            if (file.exists()) runCatching { BitmapFactory.decodeFile(path) }.getOrNull() else null
+        }
+    }
+
     Surface(
         color = StudioPanel,
         shape = RoundedCornerShape(14.dp),
         border = BorderStroke(1.dp, StudioOutlineSubtle),
-        modifier = modifier.clickable(onClick = onClick)
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .clickable(onClick = onOpen)
+            .testTag("project_grid_card_${project.id}")
     ) {
-        Column(modifier = Modifier.padding(12.dp)) {
+        Column {
+            // Thumbnail Preview Area + Resolution / FPS Badges
             Box(
                 modifier = Modifier
-                    .size(30.dp)
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(accent.copy(alpha = 0.16f)),
-                contentAlignment = Alignment.Center
+                    .fillMaxWidth()
+                    .height(114.dp)
+                    .background(
+                        Brush.linearGradient(
+                            listOf(Color(0xFF171A24), Color(0xFF0E1318))
+                        )
+                    )
             ) {
-                Icon(Icons.Filled.AutoFixHigh, contentDescription = null, tint = accent, modifier = Modifier.size(18.dp))
+                if (thumbBitmap != null) {
+                    Image(
+                        bitmap = thumbBitmap!!.asImageBitmap(),
+                        contentDescription = project.name,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else {
+                    Box(
+                        modifier = Modifier.fillMaxSize(),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Movie,
+                            contentDescription = null,
+                            tint = EmeraldAccent.copy(alpha = 0.5f),
+                            modifier = Modifier.size(34.dp)
+                        )
+                    }
+                }
+
+                // Top-left Resolution & FPS badges
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(7.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Surface(
+                        color = StudioBackground.copy(alpha = 0.84f),
+                        shape = RoundedCornerShape(6.dp)
+                    ) {
+                        Text(
+                            text = project.resolution.label,
+                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp, fontWeight = FontWeight.Bold),
+                            color = EmeraldAccent,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+                    Surface(
+                        color = StudioBackground.copy(alpha = 0.84f),
+                        shape = RoundedCornerShape(6.dp)
+                    ) {
+                        Text(
+                            text = "${project.fps}fps",
+                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp, fontWeight = FontWeight.SemiBold),
+                            color = StudioTextPrimary,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+
+                // Bottom-right duration badge
+                Surface(
+                    color = StudioBackground.copy(alpha = 0.84f),
+                    shape = RoundedCornerShape(6.dp),
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(7.dp)
+                ) {
+                    val secs = (project.durationMs / 1000f)
+                    Text(
+                        text = String.format("%.1fs", secs),
+                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp),
+                        color = StudioTextSecondary,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                    )
+                }
             }
-            Spacer(Modifier.height(10.dp))
-            Text(title, style = MaterialTheme.typography.titleSmall, color = StudioTextPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Spacer(Modifier.height(2.dp))
-            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = StudioTextSecondary, maxLines = 2, overflow = TextOverflow.Ellipsis)
+
+            // Card Footer
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 10.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = project.name,
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                        color = StudioTextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "${project.aspectRatio.label} · ${project.layers.size} layers",
+                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                        color = StudioTextSecondary,
+                        maxLines = 1
+                    )
+                }
+                Box {
+                    IconButton(
+                        onClick = { menuExpanded = true },
+                        modifier = Modifier.size(36.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.MoreVert,
+                            contentDescription = "Project options",
+                            tint = StudioTextSecondary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                    DropdownMenu(
+                        expanded = menuExpanded,
+                        onDismissRequest = { menuExpanded = false },
+                        containerColor = StudioPanelElevated
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("Export XML", color = StudioTextPrimary) },
+                            leadingIcon = { Icon(Icons.Outlined.Code, contentDescription = null, tint = EmeraldAccent) },
+                            onClick = { menuExpanded = false; onExportXml() }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Share XML", color = StudioTextPrimary) },
+                            leadingIcon = { Icon(Icons.Outlined.Share, contentDescription = null, tint = EmeraldAccent) },
+                            onClick = { menuExpanded = false; onShareXml() }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Duplicate", color = StudioTextPrimary) },
+                            leadingIcon = { Icon(Icons.Outlined.ContentCopy, contentDescription = null, tint = StudioTextSecondary) },
+                            onClick = { menuExpanded = false; onDuplicate() }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Delete", color = StudioDanger) },
+                            leadingIcon = { Icon(Icons.Outlined.Delete, contentDescription = null, tint = StudioDanger) },
+                            onClick = { menuExpanded = false; onDelete() }
+                        )
+                    }
+                }
+            }
         }
     }
 }
 
+// =========================================================================
+// TAB 4: TEMPLATES & SAVED ELEMENTS TAB
+// =========================================================================
+
 @Composable
-private fun TemplatesTabContent(
+private fun DashboardTemplatesTab(
+    elements: List<SavedElementItem>,
     onCreateFromTemplate: (Int) -> Unit,
-    onOpenCreate: () -> Unit
+    onDeleteElement: (String) -> Unit
 ) {
-    val tutorials = remember {
+    val templates = remember {
         listOf(
-            Triple(
-                "Per-Character & Word 3D Text Animator",
-                "Select any Text layer → Edit Text / 3D → toggle Enable 3D, add an Animator, and keyframe Range Selector Start/End/Offset with Ramp Up or Smooth shapes.",
-                TrackTextColor
-            ),
-            Triple(
-                "Keyframes & Custom Bezier Speed Graph",
-                "Tap any diamond keyframe icon in Move & Transform or Effects to keyframe properties, then tap the Graph button to drag custom Bezier easing handles.",
-                EmeraldAccent
-            ),
-            Triple(
-                "Copy Background & Global Shake CC",
-                "Add an Adjustment CC layer on top of your timeline, stack Copy Background + Tiles (Mirror) + Oscillate + Exposure/Gamma + RGB Split.",
-                TrackShapeColor
-            ),
-            Triple(
-                "Parent Rigging, 3D Camera & Masks",
-                "Link child layers to a Null Rig in Move & Transform, add a 3D Camera for Z-depth parallax/DOF/fog, or multi-select 2+ layers for Clipping/Inverted Masks.",
-                TrackCameraColor
-            )
+            Triple(0, "Kinetic Lower Third", "Clean emerald editorial broadcast title with slide-in easing & glow"),
+            Triple(1, "Neon Motion Intro", "High-contrast 9:16 opener with animated shapes, glow & beat timing"),
+            Triple(2, "3D Text Animator Reel", "Per-character 3D tumble, range selector keyframes & cinematic depth"),
+            Triple(3, "Minimal Split Reveal", "Sleek dark studio product reveal with layered mask & typography")
         )
     }
 
     LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
+        modifier = Modifier
+            .fillMaxSize()
+            .testTag("dashboard_templates_tab"),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 112.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         item {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column {
-                    Text("Templates & Tutorials", style = MaterialTheme.typography.headlineSmall, color = StudioTextPrimary)
-                    Text("Launch motion templates or learn pro studio workflows", style = MaterialTheme.typography.bodySmall, color = StudioTextSecondary)
-                }
-            }
-        }
-
-        item {
-            Text("STARTER TEMPLATES", style = MaterialTheme.typography.labelSmall, color = StudioTextSecondary, letterSpacing = 1.sp)
-        }
-
-        item {
-            TemplateBannerCard(
-                title = "3D Text Animator Reel",
-                badge = "9:16 · AE 3D TEXT",
-                description = "Per-Word 3D X-Rotation flip + Per-Character Z-fly using Range Selector & Ease High/Low.",
-                accent = TrackTextColor,
-                testTag = "template_3d_text",
-                onClick = { onCreateFromTemplate(2) }
+            Text(
+                text = "Templates",
+                style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
+                color = StudioTextPrimary
             )
-        }
-        item {
-            TemplateBannerCard(
-                title = "Kinetic Shake + Global CC",
-                badge = "9:16 · 95+ FX",
-                description = "Vector Drawing Progress ribbon + Null Rig + Copy Background + Tiles + Oscillate + RGB Split.",
-                accent = EmeraldAccent,
-                testTag = "template_kinetic_full",
-                onClick = { onCreateFromTemplate(0) }
+            Text(
+                text = "Launch a ready-made composition and customize every layer & keyframe.",
+                style = MaterialTheme.typography.bodySmall,
+                color = StudioTextSecondary
             )
-        }
-        item {
-            TemplateBannerCard(
-                title = "3D Virtual Camera & Clip Mask",
-                badge = "16:9 · 3D CAM",
-                description = "Multi-plane Z-depth composition with active Virtual Camera, Depth-of-Field blur, Fog, and Star Clipping Mask.",
-                accent = TrackCameraColor,
-                testTag = "template_camera_full",
-                onClick = { onCreateFromTemplate(1) }
-            )
+            Spacer(Modifier.height(6.dp))
         }
 
-        item {
-            Spacer(Modifier.height(4.dp))
-            Text("PRO STUDIO TUTORIALS", style = MaterialTheme.typography.labelSmall, color = StudioTextSecondary, letterSpacing = 1.sp)
-        }
-
-        items(tutorials) { (title, body, accent) ->
+        items(templates, key = { it.first }) { (idx, title, desc) ->
             Surface(
                 color = StudioPanel,
                 shape = RoundedCornerShape(14.dp),
                 border = BorderStroke(1.dp, StudioOutlineSubtle),
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .clickable { onCreateFromTemplate(idx) }
+                    .testTag("template_card_$idx")
             ) {
                 Row(
                     modifier = Modifier.padding(14.dp),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    verticalAlignment = Alignment.Top
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(34.dp)
-                            .clip(RoundedCornerShape(9.dp))
-                            .background(accent.copy(alpha = 0.16f)),
-                        contentAlignment = Alignment.Center
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier.weight(1f)
                     ) {
-                        Icon(Icons.Filled.PlayLesson, contentDescription = null, tint = accent, modifier = Modifier.size(18.dp))
+                        Box(
+                            modifier = Modifier
+                                .size(44.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(EmeraldAccentContainer),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(Icons.Filled.DashboardCustomize, contentDescription = null, tint = EmeraldAccent)
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = StudioTextPrimary)
+                            Text(desc, style = MaterialTheme.typography.bodySmall, color = StudioTextSecondary, maxLines = 2)
+                        }
                     }
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(title, style = MaterialTheme.typography.titleSmall, color = StudioTextPrimary)
-                        Spacer(Modifier.height(4.dp))
-                        Text(body, style = MaterialTheme.typography.bodySmall, color = StudioTextSecondary)
-                    }
-                }
-            }
-        }
-
-        item {
-            OutlinedButton(
-                onClick = onOpenCreate,
-                border = BorderStroke(1.dp, EmeraldAccent),
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.fillMaxWidth().height(48.dp)
-            ) {
-                Icon(Icons.Filled.Add, contentDescription = null, tint = EmeraldAccent, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(6.dp))
-                Text("Start From Blank Canvas", color = EmeraldAccent, style = MaterialTheme.typography.labelLarge)
-            }
-        }
-    }
-}
-
-@Composable
-private fun TemplateBannerCard(
-    title: String,
-    badge: String,
-    description: String,
-    accent: Color,
-    testTag: String,
-    onClick: () -> Unit
-) {
-    Surface(
-        color = StudioPanel,
-        shape = RoundedCornerShape(14.dp),
-        border = BorderStroke(1.dp, accent.copy(alpha = 0.4f)),
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onClick)
-            .testTag(testTag)
-    ) {
-        Row(
-            modifier = Modifier.padding(14.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(44.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(accent.copy(alpha = 0.18f))
-                    .border(1.dp, accent.copy(alpha = 0.6f), RoundedCornerShape(12.dp)),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(Icons.Filled.AutoFixHigh, contentDescription = null, tint = accent, modifier = Modifier.size(22.dp))
-            }
-            Column(modifier = Modifier.weight(1f)) {
-                Text(badge, style = MaterialTheme.typography.labelSmall, color = accent)
-                Text(title, style = MaterialTheme.typography.titleMedium, color = StudioTextPrimary)
-                Spacer(Modifier.height(2.dp))
-                Text(description, style = MaterialTheme.typography.bodySmall, color = StudioTextSecondary, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            }
-            Icon(Icons.Filled.ChevronRight, contentDescription = "Use Template", tint = StudioTextMuted)
-        }
-    }
-}
-
-@Composable
-private fun ProjectsTabContent(
-    projects: List<Project>,
-    onOpenProject: (Project) -> Unit,
-    onDuplicateProject: (Project) -> Unit,
-    onDeleteProject: (String) -> Unit,
-    onImportPackageClick: () -> Unit,
-    onExportProjectXml: (Project) -> Unit,
-    onShareProjectXml: (Project) -> Unit
-) {
-    var query by remember { mutableStateOf("") }
-    val filtered = remember(projects, query) {
-        if (query.isBlank()) projects else projects.filter { it.name.contains(query, ignoreCase = true) }
-    }
-
-    Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text("Projects", style = MaterialTheme.typography.headlineSmall, color = StudioTextPrimary)
-            OutlinedButton(
-                onClick = onImportPackageClick,
-                border = BorderStroke(1.dp, EmeraldAccent.copy(alpha = 0.65f)),
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                modifier = Modifier.testTag("btn_import_xml_projects")
-            ) {
-                Icon(Icons.Filled.FileOpen, contentDescription = null, tint = EmeraldAccent, modifier = Modifier.size(16.dp))
-                Spacer(Modifier.width(5.dp))
-                Text("Import XML Project", style = MaterialTheme.typography.labelMedium, color = EmeraldAccent)
-            }
-        }
-        Spacer(Modifier.height(10.dp))
-        OutlinedTextField(
-            value = query,
-            onValueChange = { query = it },
-            placeholder = { Text("Search projects...", color = StudioTextMuted) },
-            leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null, tint = StudioTextSecondary) },
-            singleLine = true,
-            shape = RoundedCornerShape(12.dp),
-            colors = OutlinedTextFieldDefaults.colors(
-                focusedBorderColor = EmeraldAccent,
-                unfocusedBorderColor = StudioOutline,
-                focusedContainerColor = StudioPanel,
-                unfocusedContainerColor = StudioPanel
-            ),
-            modifier = Modifier.fillMaxWidth().testTag("search_projects_input")
-        )
-        Spacer(Modifier.height(12.dp))
-
-        if (filtered.isEmpty()) {
-            StudioEmptyCard(
-                icon = Icons.Outlined.VideoLibrary,
-                title = stringResource(R.string.empty_projects_title),
-                body = stringResource(R.string.empty_projects_body)
-            )
-        } else {
-            LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                items(filtered, key = { it.id }) { proj ->
-                    ProjectRowCard(
-                        project = proj,
-                        onClick = { onOpenProject(proj) },
-                        onExportXml = { onExportProjectXml(proj) },
-                        onShareXml = { onShareProjectXml(proj) },
-                        onDuplicate = { onDuplicateProject(proj) },
-                        onDelete = { onDeleteProject(proj.id) }
-                    )
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun ProjectRowCard(
-    project: Project,
-    onClick: () -> Unit,
-    onExportXml: (() -> Unit)? = null,
-    onShareXml: (() -> Unit)? = null,
-    onDuplicate: (() -> Unit)? = null,
-    onDelete: (() -> Unit)? = null
-) {
-    var menuExpanded by remember { mutableStateOf(false) }
-
-    val thumbBitmap by produceState<Bitmap?>(
-        initialValue = ThumbnailManager.getCachedThumbnailSync(project.thumbnailPath),
-        key1 = project.thumbnailPath,
-        key2 = project.updatedAt
-    ) {
-        value = ThumbnailManager.loadThumbnail(project.thumbnailPath)
-    }
-
-    Surface(
-        color = StudioPanel,
-        shape = RoundedCornerShape(14.dp),
-        border = BorderStroke(1.dp, StudioOutlineSubtle),
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onClick)
-            .testTag("project_card_${project.id}")
-    ) {
-        Row(
-            modifier = Modifier.padding(10.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            // Alight Motion-style Auto Project Cover Thumbnail with resolution/duration badge overlay
-            Box(
-                modifier = Modifier
-                    .width(92.dp)
-                    .height(64.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(StudioBackground)
-                    .border(1.dp, StudioOutline, RoundedCornerShape(10.dp)),
-                contentAlignment = Alignment.Center
-            ) {
-                val bmp = thumbBitmap
-                if (bmp != null && !bmp.isRecycled) {
-                    Image(
-                        bitmap = bmp.asImageBitmap(),
-                        contentDescription = "${project.name} cover thumbnail",
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize()
-                    )
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .background(
-                                Brush.verticalGradient(
-                                    listOf(Color.Transparent, Color(0xB308080C))
-                                )
-                            )
-                    )
-                } else {
-                    val boxW = if (project.aspectRatio.aspectFloat >= 1f) 44.dp else (44f * project.aspectRatio.aspectFloat).dp
-                    val boxH = if (project.aspectRatio.aspectFloat >= 1f) (44f / project.aspectRatio.aspectFloat).dp else 44.dp
-                    Box(
-                        modifier = Modifier
-                            .size(width = boxW.coerceAtLeast(20.dp), height = boxH.coerceAtLeast(20.dp))
-                            .clip(RoundedCornerShape(4.dp))
-                            .background(EmeraldAccent.copy(alpha = 0.2f))
-                            .border(1.dp, EmeraldAccent.copy(alpha = 0.8f), RoundedCornerShape(4.dp)),
-                        contentAlignment = Alignment.Center
+                    Spacer(Modifier.width(8.dp))
+                    Surface(
+                        color = EmeraldAccent,
+                        shape = RoundedCornerShape(10.dp)
                     ) {
                         Text(
-                            text = project.aspectRatio.label,
-                            style = StudioTimecodeStyle.copy(fontSize = 8.sp),
-                            color = EmeraldAccent
-                        )
-                    }
-                }
-                // Corner Resolution + FPS + Duration Overlay Badge
-                Surface(
-                    color = Color(0xCC0B0B0F),
-                    shape = RoundedCornerShape(4.dp),
-                    modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .padding(3.dp)
-                ) {
-                    Text(
-                        text = "${project.resolution.label}·${project.fps}·${"%.1f".format(project.durationMs / 1000f)}s",
-                        style = StudioTimecodeStyle.copy(fontSize = 7.5.sp, fontWeight = FontWeight.SemiBold),
-                        color = StudioTextPrimary,
-                        maxLines = 1,
-                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
-                    )
-                }
-            }
-            Spacer(Modifier.width(12.dp))
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = project.name,
-                    style = MaterialTheme.typography.titleMedium,
-                    color = StudioTextPrimary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Spacer(Modifier.height(4.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    MiniBadge("${project.aspectRatio.label} · ${project.fps}fps")
-                    MiniBadge("${project.layers.size} layers")
-                    MiniBadge("${"%.1f".format(project.durationMs / 1000f)}s")
-                }
-            }
-            Box {
-                IconButton(
-                    onClick = { menuExpanded = true },
-                    modifier = Modifier.testTag("project_menu_${project.id}")
-                ) {
-                    Icon(
-                        Icons.Filled.MoreVert,
-                        contentDescription = "Project options",
-                        tint = StudioTextSecondary,
-                        modifier = Modifier.size(20.dp)
-                    )
-                }
-                DropdownMenu(
-                    expanded = menuExpanded,
-                    onDismissRequest = { menuExpanded = false },
-                    containerColor = StudioPanelElevated
-                ) {
-                    if (onExportXml != null) {
-                        DropdownMenuItem(
-                            text = { Text("Export Project (.xml)", color = StudioTextPrimary) },
-                            leadingIcon = { Icon(Icons.Outlined.Description, contentDescription = null, tint = EmeraldAccent, modifier = Modifier.size(18.dp)) },
-                            onClick = {
-                                menuExpanded = false
-                                onExportXml()
-                            }
-                        )
-                    }
-                    if (onShareXml != null) {
-                        DropdownMenuItem(
-                            text = { Text("Share Project (.xml)", color = StudioTextPrimary) },
-                            leadingIcon = { Icon(Icons.Filled.Share, contentDescription = null, tint = EmeraldAccent, modifier = Modifier.size(18.dp)) },
-                            onClick = {
-                                menuExpanded = false
-                                onShareXml()
-                            }
-                        )
-                    }
-                    if (onDuplicate != null) {
-                        DropdownMenuItem(
-                            text = { Text("Duplicate", color = StudioTextPrimary) },
-                            leadingIcon = { Icon(Icons.Outlined.ContentCopy, contentDescription = null, tint = StudioTextSecondary, modifier = Modifier.size(18.dp)) },
-                            onClick = {
-                                menuExpanded = false
-                                onDuplicate()
-                            }
-                        )
-                    }
-                    if (onDelete != null) {
-                        DropdownMenuItem(
-                            text = { Text("Delete", color = StudioDanger) },
-                            leadingIcon = { Icon(Icons.Outlined.Delete, contentDescription = null, tint = StudioDanger, modifier = Modifier.size(18.dp)) },
-                            onClick = {
-                                menuExpanded = false
-                                onDelete()
-                            }
+                            text = "Open",
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                            color = StudioBackground,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
                         )
                     }
                 }
             }
         }
-    }
-}
 
-@Composable
-private fun ElementsTabContent(
-    elements: List<SavedElementItem>,
-    onDeleteElement: (String) -> Unit
-) {
-    Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
-        Text("Reusable Elements", style = MaterialTheme.typography.headlineSmall, color = StudioTextPrimary)
-        Text(
-            "Saved layers, groups, and effect stacks ready to drop into any timeline via the green + sheet.",
-            style = MaterialTheme.typography.bodySmall,
-            color = StudioTextSecondary
-        )
-        Spacer(Modifier.height(14.dp))
-
-        if (elements.isEmpty()) {
-            StudioEmptyCard(
-                icon = Icons.Outlined.AutoAwesomeMosaic,
-                title = stringResource(R.string.empty_elements_title),
-                body = stringResource(R.string.empty_elements_body)
-            )
-        } else {
-            LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                items(elements, key = { it.id }) { elem ->
-                    Surface(
-                        color = StudioPanel,
-                        shape = RoundedCornerShape(14.dp),
-                        border = BorderStroke(1.dp, StudioOutlineSubtle),
-                        modifier = Modifier.fillMaxWidth()
+        if (elements.isNotEmpty()) {
+            item {
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    text = "Saved Reusable Elements (${elements.size})",
+                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                    color = StudioTextPrimary
+                )
+            }
+            items(elements, key = { it.id }) { elem ->
+                Surface(
+                    color = StudioPanel,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, StudioOutlineSubtle),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Row(
-                            modifier = Modifier.padding(12.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(44.dp)
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(Color(elem.accentColor).copy(alpha = 0.22f))
-                                    .border(1.dp, Color(elem.accentColor), RoundedCornerShape(10.dp)),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(Icons.Filled.Layers, contentDescription = null, tint = Color(elem.accentColor))
-                            }
-                            Spacer(Modifier.width(12.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(elem.name, style = MaterialTheme.typography.titleMedium, color = StudioTextPrimary)
-                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    MiniBadge(elem.category)
-                                    MiniBadge("${elem.layer.effects.size} FX")
-                                    if (elem.layer.children.isNotEmpty()) {
-                                        MiniBadge("${elem.layer.children.size} children")
-                                    }
-                                }
-                            }
-                            IconButton(onClick = { onDeleteElement(elem.id) }) {
-                                Icon(Icons.Outlined.Delete, contentDescription = "Delete element", tint = StudioDanger, modifier = Modifier.size(18.dp))
-                            }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(elem.name, style = MaterialTheme.typography.labelLarge, color = StudioTextPrimary, fontWeight = FontWeight.SemiBold)
+                            Text("Reusable layer element", style = MaterialTheme.typography.labelSmall, color = StudioTextSecondary)
+                        }
+                        IconButton(onClick = { onDeleteElement(elem.id) }) {
+                            Icon(Icons.Outlined.Delete, contentDescription = "Delete element", tint = StudioDanger)
                         }
                     }
                 }
@@ -911,272 +866,126 @@ private fun ElementsTabContent(
     }
 }
 
-@Composable
-private fun MiniBadge(text: String) {
-    Surface(
-        color = StudioSurfaceVariant,
-        shape = RoundedCornerShape(6.dp)
-    ) {
-        Text(
-            text = text,
-            style = MaterialTheme.typography.labelSmall,
-            color = StudioTextSecondary,
-            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-        )
-    }
-}
+// =========================================================================
+// FULL-SCREEN CREATE PROJECT SCREEN (Kept intact for StudioDestination.CREATE_PROJECT)
+// =========================================================================
 
-@Composable
-private fun StudioEmptyCard(
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
-    title: String,
-    body: String
-) {
-    Surface(
-        color = StudioPanel,
-        shape = RoundedCornerShape(16.dp),
-        border = BorderStroke(1.dp, StudioOutlineSubtle),
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Column(
-            modifier = Modifier.padding(28.dp),
-            horizontalAlignment = Alignment.CenterHorizontally
-        ) {
-            Icon(icon, contentDescription = null, tint = EmeraldAccent, modifier = Modifier.size(40.dp))
-            Spacer(Modifier.height(10.dp))
-            Text(title, style = MaterialTheme.typography.titleMedium, color = StudioTextPrimary)
-            Spacer(Modifier.height(4.dp))
-            Text(body, style = MaterialTheme.typography.bodySmall, color = StudioTextSecondary)
-        }
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun CreateProjectScreen(
     onBack: () -> Unit,
-    onImportXmlClick: () -> Unit = {},
+    onImportXmlClick: () -> Unit,
     onCreate: (String, AspectRatioPreset, ResolutionPreset, Int, BackgroundStyle, Long?) -> Unit
 ) {
-    BackHandler(onBack = onBack)
+    var projectName by remember { mutableStateOf("") }
+    var aspectRatio by remember { mutableStateOf(AspectRatioPreset.RATIO_9_16) }
+    var resolution by remember { mutableStateOf(ResolutionPreset.RES_1080P) }
+    var fps by remember { mutableIntStateOf(60) }
+    var background by remember { mutableStateOf(BackgroundStyle.BLACK) }
 
-    var name by remember { mutableStateOf("Motion Comp") }
-    var ratio by remember { mutableStateOf(AspectRatioPreset.RATIO_9_16) }
-    var res by remember { mutableStateOf(ResolutionPreset.RES_1080P) }
-    var fps by remember { mutableIntStateOf(30) }
-    var bg by remember { mutableStateOf(BackgroundStyle.BLACK) }
-    var customBgColor by remember { mutableStateOf<Long?>(null) }
-
-    val dims = ratio.resolveDimensions(res)
-
-    Scaffold(
-        containerColor = StudioBackground,
-        topBar = {
-            TopAppBar(
-                title = { Text(stringResource(R.string.create_project_title), style = MaterialTheme.typography.headlineSmall) },
-                navigationIcon = {
-                    IconButton(onClick = onBack, modifier = Modifier.testTag("btn_create_back")) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
-                    }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = StudioPanel,
-                    titleContentColor = StudioTextPrimary,
-                    navigationIconContentColor = StudioTextPrimary
-                )
-            )
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(StudioBackground)
+            .statusBarsPadding()
+            .navigationBarsPadding()
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(56.dp)
+                .padding(horizontal = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            IconButton(onClick = onBack, modifier = Modifier.size(48.dp)) {
+                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = StudioTextPrimary)
+            }
+            Text("New Project", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = StudioTextPrimary)
+            TextButton(onClick = onImportXmlClick) {
+                Text("Import XML", color = EmeraldAccent, fontWeight = FontWeight.SemiBold)
+            }
         }
-    ) { padding ->
+        HorizontalDivider(color = StudioOutlineSubtle)
+
         Column(
             modifier = Modifier
-                .fillMaxSize()
-                .padding(padding)
+                .weight(1f)
                 .verticalScroll(rememberScrollState())
                 .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(18.dp)
+            verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            // Quick Import XML Project Banner inside "+" Create Screen
-            Surface(
-                color = StudioPanel,
-                shape = RoundedCornerShape(14.dp),
-                border = BorderStroke(1.dp, EmeraldAccent.copy(alpha = 0.55f)),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable(onClick = onImportXmlClick)
-                    .testTag("btn_import_xml_create")
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(38.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(EmeraldAccentContainer),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(Icons.Filled.FileOpen, contentDescription = null, tint = EmeraldAccent, modifier = Modifier.size(20.dp))
-                    }
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("Import XML Project", style = MaterialTheme.typography.titleSmall, color = StudioTextPrimary)
-                        Text("Open Alight Motion (.xml) or native After Effects XML presets", style = MaterialTheme.typography.bodySmall, color = StudioTextSecondary)
-                    }
-                    Icon(Icons.Filled.ChevronRight, contentDescription = "Import XML Project", tint = EmeraldAccent)
-                }
-            }
+            OutlinedTextField(
+                value = projectName,
+                onValueChange = { projectName = it },
+                label = { Text("Project Name") },
+                singleLine = true,
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = EmeraldAccent,
+                    unfocusedBorderColor = StudioOutline,
+                    focusedTextColor = StudioTextPrimary,
+                    unfocusedTextColor = StudioTextPrimary
+                ),
+                modifier = Modifier.fillMaxWidth()
+            )
 
-            // Project Name
-            Column {
-                Text("PROJECT NAME", style = MaterialTheme.typography.labelSmall, color = StudioTextSecondary)
-                Spacer(Modifier.height(6.dp))
-                OutlinedTextField(
-                    value = name,
-                    onValueChange = { name = it },
-                    singleLine = true,
-                    shape = RoundedCornerShape(12.dp),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = EmeraldAccent,
-                        unfocusedBorderColor = StudioOutline,
-                        focusedContainerColor = StudioPanel,
-                        unfocusedContainerColor = StudioPanel
-                    ),
-                    modifier = Modifier.fillMaxWidth().testTag("input_project_name")
-                )
-            }
-
-            // Aspect Ratio
-            Column {
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text("ASPECT RATIO", style = MaterialTheme.typography.labelSmall, color = StudioTextSecondary)
-                    Text("${dims.first} × ${dims.second} px", style = StudioTimecodeStyle, color = EmeraldAccent)
-                }
-                Spacer(Modifier.height(8.dp))
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    items(AspectRatioPreset.entries) { preset ->
-                        val selected = preset == ratio
-                        Surface(
-                            color = if (selected) EmeraldAccentContainer else StudioPanel,
-                            shape = RoundedCornerShape(12.dp),
-                            border = BorderStroke(1.5.dp, if (selected) EmeraldAccent else StudioOutlineSubtle),
-                            modifier = Modifier
-                                .width(78.dp)
-                                .clickable { ratio = preset }
-                                .testTag("ratio_${preset.name}")
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(vertical = 12.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally
-                            ) {
-                                val bw = if (preset.aspectFloat >= 1f) 34.dp else (34f * preset.aspectFloat).dp
-                                val bh = if (preset.aspectFloat >= 1f) (34f / preset.aspectFloat).dp else 34.dp
-                                Box(
-                                    modifier = Modifier.height(36.dp),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(bw.coerceAtLeast(16.dp), bh.coerceAtLeast(16.dp))
-                                            .clip(RoundedCornerShape(3.dp))
-                                            .border(1.5.dp, if (selected) EmeraldAccent else StudioTextSecondary, RoundedCornerShape(3.dp))
-                                    )
-                                }
-                                Spacer(Modifier.height(6.dp))
-                                Text(
-                                    preset.label,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = if (selected) EmeraldAccent else StudioTextPrimary
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Resolution
-            Column {
-                Text("RESOLUTION", style = MaterialTheme.typography.labelSmall, color = StudioTextSecondary)
-                Spacer(Modifier.height(8.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-                    ResolutionPreset.entries.forEach { r ->
-                        StudioChoiceChip(
-                            label = r.label,
-                            selected = r == res,
-                            modifier = Modifier.weight(1f).testTag("res_${r.label}"),
-                            onClick = { res = r }
-                        )
-                    }
-                }
-            }
-
-            // Frame Rate
-            Column {
-                Text("FRAME RATE", style = MaterialTheme.typography.labelSmall, color = StudioTextSecondary)
-                Spacer(Modifier.height(8.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-                    listOf(24, 30, 60).forEach { f ->
-                        StudioChoiceChip(
-                            label = "$f fps",
-                            selected = fps == f,
-                            modifier = Modifier.weight(1f).testTag("fps_$f"),
-                            onClick = { fps = f }
-                        )
-                    }
-                }
-            }
-
-            // Background + Universal Custom Color Picker
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("BACKGROUND", style = MaterialTheme.typography.labelSmall, color = StudioTextSecondary)
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-                    BackgroundStyle.entries.forEach { b ->
-                        StudioChoiceChip(
-                            label = b.label,
-                            selected = bg == b,
-                            modifier = Modifier.weight(1f).testTag("bg_${b.name}"),
-                            onClick = {
-                                bg = b
-                                if (b == BackgroundStyle.TRANSPARENT) customBgColor = null
-                            }
-                        )
-                    }
-                }
-                if (bg != BackgroundStyle.TRANSPARENT) {
-                    val effectiveBg = customBgColor ?: if (bg == BackgroundStyle.WHITE) 0xFFFFFFFF else 0xFF000000
-                    UniversalColorPickerRow(
-                        label = "Custom Canvas Color",
-                        selectedColor = effectiveBg,
-                        onColorSelected = { customBgColor = it },
-                        showAlpha = false
+            Text("ASPECT RATIO", style = MaterialTheme.typography.labelSmall, color = StudioTextSecondary)
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(AspectRatioPreset.entries) { ratio ->
+                    val sel = aspectRatio == ratio
+                    FilterChip(
+                        selected = sel,
+                        onClick = { aspectRatio = ratio },
+                        label = { Text(ratio.label) }
                     )
                 }
             }
 
-            Spacer(Modifier.height(10.dp))
-
-            Button(
-                onClick = {
-                    onCreate(
-                        name,
-                        ratio,
-                        res,
-                        fps,
-                        bg,
-                        if (bg == BackgroundStyle.TRANSPARENT) null else customBgColor
+            Text("RESOLUTION", style = MaterialTheme.typography.labelSmall, color = StudioTextSecondary)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                listOf(ResolutionPreset.RES_720P, ResolutionPreset.RES_1080P, ResolutionPreset.RES_4K).forEach { res ->
+                    FilterChip(
+                        selected = resolution == res,
+                        onClick = { resolution = res },
+                        label = { Text(res.label) },
+                        modifier = Modifier.weight(1f)
                     )
-                },
-                colors = ButtonDefaults.buttonColors(containerColor = EmeraldAccent, contentColor = StudioBackground),
-                shape = RoundedCornerShape(14.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(54.dp)
-                    .testTag("btn_confirm_create_project")
-            ) {
-                Icon(Icons.Filled.MovieCreation, contentDescription = null)
-                Spacer(Modifier.width(8.dp))
-                Text(stringResource(R.string.create_project_button), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                }
             }
+
+            Text("FRAME RATE", style = MaterialTheme.typography.labelSmall, color = StudioTextSecondary)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                listOf(24, 30, 60).forEach { f ->
+                    FilterChip(
+                        selected = fps == f,
+                        onClick = { fps = f },
+                        label = { Text("${f}fps") },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+
+            Text("BACKGROUND", style = MaterialTheme.typography.labelSmall, color = StudioTextSecondary)
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(BackgroundStyle.entries) { bg ->
+                    FilterChip(
+                        selected = background == bg,
+                        onClick = { background = bg },
+                        label = { Text(bg.label) }
+                    )
+                }
+            }
+        }
+
+        Button(
+            onClick = { onCreate(projectName, aspectRatio, resolution, fps, background, null) },
+            colors = ButtonDefaults.buttonColors(containerColor = EmeraldAccent, contentColor = StudioBackground),
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp)
+                .height(52.dp)
+        ) {
+            Text("Create Project", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
         }
     }
 }
@@ -1189,19 +998,26 @@ fun StudioChoiceChip(
     onClick: () -> Unit
 ) {
     Surface(
-        color = if (selected) EmeraldAccentContainer else StudioPanel,
+        color = if (selected) EmeraldAccentContainer else StudioPanelElevated,
         shape = RoundedCornerShape(10.dp),
-        border = BorderStroke(1.5.dp, if (selected) EmeraldAccent else StudioOutlineSubtle),
+        border = BorderStroke(1.dp, if (selected) EmeraldAccent else StudioOutlineSubtle),
         modifier = modifier
-            .height(44.dp)
+            .heightIn(min = 38.dp)
+            .clip(RoundedCornerShape(10.dp))
             .clickable(onClick = onClick)
     ) {
-        Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 8.dp)) {
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+        ) {
             Text(
                 text = label,
-                style = MaterialTheme.typography.labelLarge,
+                style = MaterialTheme.typography.labelMedium.copy(
+                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                ),
                 color = if (selected) EmeraldAccent else StudioTextPrimary,
-                maxLines = 1
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
         }
     }

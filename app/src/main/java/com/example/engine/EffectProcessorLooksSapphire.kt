@@ -9,7 +9,8 @@ import kotlin.math.*
  * Magic Bullet Looks (MBL), Boris FX Sapphire, Boris FX Continuum (BCC), and Adobe AE Hue/Saturation
  * high-precision pixel processors.
  *
- * Designed for unlimited multi-instance stacking (e.g., S_Sharpen x3 + BCC Unsharp Mask x3 + Colorista + S_Glow)
+ * Designed for unlimited multi-instance stacking (e.g., 13-layer Crisp Warm HDR CC stack with
+ * S_Sharpen x3 + BCC Unsharp Mask 3 x2 + MBL Colorista/HueSat/CA/HazeFlare/EdgeSoftness + S_Glow)
  * with zero intermediate bitmap leaks on both HD Preview and 4K Export.
  */
 object EffectProcessorLooksSapphire {
@@ -21,6 +22,7 @@ object EffectProcessorLooksSapphire {
         scaleToProject: Float = 1f
     ): Bitmap? {
         return when (fx.definitionId) {
+            "ae_magic_bullet_looks" -> processMagicBulletLooks(src, fx, timeMs)
             "ae_looks_colorista" -> processLooksColorista(src, fx, timeMs, scaleToProject)
             "ae_looks_hue_sat" -> processLooksHueSat(src, fx, timeMs)
             "ae_looks_ca" -> processLooksChromaticAberration(src, fx, timeMs, scaleToProject)
@@ -35,7 +37,61 @@ object EffectProcessorLooksSapphire {
     }
 
     // =========================================================================
-    // 1. MAGIC BULLET LOOKS: COLORISTA (3-Way Wheels + Exposure/Contrast/Pop)
+    // 0. MAGIC BULLET LOOKS MASTER PIPELINE (Filmic S-Curve + Warm HDR Balance)
+    // =========================================================================
+    private fun processMagicBulletLooks(
+        src: Bitmap,
+        fx: EffectInstance,
+        timeMs: Long
+    ): Bitmap {
+        val strength = (fx.eval("strength", timeMs, 21.0f) / 100f).coerceIn(0f, 1f)
+        if (strength <= 0.001f) return src.copy(Bitmap.Config.ARGB_8888, false)
+
+        val w = src.width
+        val h = src.height
+        val count = w * h
+        val srcPx = IntArray(count)
+        src.getPixels(srcPx, 0, w, 0, 0, w, h)
+        val outPx = IntArray(count)
+
+        for (i in 0 until count) {
+            val c = srcPx[i]
+            val a = (c ushr 24) and 0xFF
+            if (a == 0) continue
+
+            val sr = ((c ushr 16) and 0xFF) / 255f
+            val sg = ((c ushr 8) and 0xFF) / 255f
+            val sb = (c and 0xFF) / 255f
+
+            // Subtle cinematic MBL filmic S-curve + warm highlight rolloff
+            val fR = filmicCurve(sr * 1.03f)
+            val fG = filmicCurve(sg * 1.00f)
+            val fB = filmicCurve(sb * 0.965f)
+
+            val r = EffectProcessorAePro.lerp(sr, fR, strength).coerceIn(0f, 1f)
+            val g = EffectProcessorAePro.lerp(sg, fG, strength).coerceIn(0f, 1f)
+            val b = EffectProcessorAePro.lerp(sb, fB, strength).coerceIn(0f, 1f)
+
+            outPx[i] = (a shl 24) or
+                ((r * 255f).toInt() shl 16) or
+                ((g * 255f).toInt() shl 8) or
+                (b * 255f).toInt()
+        }
+
+        return Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
+            setPixels(outPx, 0, w, 0, 0, w, h)
+        }
+    }
+
+    private fun filmicCurve(xRaw: Float): Float {
+        val x = xRaw.coerceIn(0f, 1.25f)
+        // Smooth shoulder + gentle toe contrast
+        val s = x * x * (3f - 2f * x.coerceIn(0f, 1f))
+        return EffectProcessorAePro.lerp(x, s, 0.36f).coerceIn(0f, 1f)
+    }
+
+    // =========================================================================
+    // 1. MAGIC BULLET LOOKS: COLORISTA (Strength + Shadows Lift RGB + 3-Way Wheels)
     // =========================================================================
     private fun processLooksColorista(
         src: Bitmap,
@@ -47,6 +103,9 @@ object EffectProcessorLooksSapphire {
         val h = src.height
         val count = w * h
 
+        val strength = (fx.eval("strength", timeMs, 100f) / 100f).coerceIn(0f, 1f)
+        if (strength <= 0.001f) return src.copy(Bitmap.Config.ARGB_8888, false)
+
         val shCol = fx.evalColor("shadowsColor", 0xFF808080).toInt()
         val shMix = (fx.eval("shadowsWeight", timeMs, 0f) / 100f).coerceIn(0f, 1f)
         val midCol = fx.evalColor("midtonesColor", 0xFF808080).toInt()
@@ -56,7 +115,11 @@ object EffectProcessorLooksSapphire {
 
         val exposureEv = fx.eval("exposure", timeMs, 0f).coerceIn(-3f, 3f)
         val contrast = (fx.eval("contrast", timeMs, 0f) / 100f).coerceIn(-1f, 1f)
-        val saturation = (fx.eval("saturation", timeMs, 0f) / 100f).coerceIn(-1f, 1f)
+        // MBL Colorista Saturation: 100% = neutral (1.0x), 0% = grayscale, 200% = 2.0x
+        val satMult = (fx.eval("saturation", timeMs, 100f) / 100f).coerceIn(0f, 2f)
+        val shadowsLiftR = fx.eval("shadowsLiftR", timeMs, 1.00f).coerceIn(0.5f, 1.5f)
+        val shadowsLiftG = fx.eval("shadowsLiftG", timeMs, 1.00f).coerceIn(0.5f, 1.5f)
+        val shadowsLiftB = fx.eval("shadowsLiftB", timeMs, 1.00f).coerceIn(0.5f, 1.5f)
         val highlightsAdj = (fx.eval("highlights", timeMs, 0f) / 100f).coerceIn(-1f, 1f)
         val shadowsAdj = (fx.eval("shadows", timeMs, 0f) / 100f).coerceIn(-1f, 1f)
         val pop = (fx.eval("pop", timeMs, 0f) / 100f).coerceIn(0f, 1f)
@@ -64,7 +127,6 @@ object EffectProcessorLooksSapphire {
         val srcPx = IntArray(count)
         src.getPixels(srcPx, 0, w, 0, 0, w, h)
 
-        // Optional local contrast / clarity luminance blur for MBL Pop
         val blurredLum: FloatArray? = if (pop > 0.01f) {
             val lumArr = FloatArray(count) { i ->
                 val c = srcPx[i]
@@ -78,12 +140,14 @@ object EffectProcessorLooksSapphire {
 
         val expMult = 2.0.pow(exposureEv.toDouble()).toFloat()
         val contrastSlope = 1f + contrast * 0.95f
-        val satMult = (1f + saturation).coerceAtLeast(0f)
 
-        // Centered color-wheel offsets around neutral 0.5 gray
-        val shDr = (Color.red(shCol) / 255f - 0.5f) * shMix * 0.75f
-        val shDg = (Color.green(shCol) / 255f - 0.5f) * shMix * 0.75f
-        val shDb = (Color.blue(shCol) / 255f - 0.5f) * shMix * 0.75f
+        val liftDr = (shadowsLiftR - 1f) * 0.45f
+        val liftDg = (shadowsLiftG - 1f) * 0.45f
+        val liftDb = (shadowsLiftB - 1f) * 0.45f
+
+        val shDr = (Color.red(shCol) / 255f - 0.5f) * shMix * 0.75f + liftDr
+        val shDg = (Color.green(shCol) / 255f - 0.5f) * shMix * 0.75f + liftDg
+        val shDb = (Color.blue(shCol) / 255f - 0.5f) * shMix * 0.75f + liftDb
 
         val midDr = (Color.red(midCol) / 255f - 0.5f) * midMix * 0.85f
         val midDg = (Color.green(midCol) / 255f - 0.5f) * midMix * 0.85f
@@ -99,45 +163,46 @@ object EffectProcessorLooksSapphire {
             val a = (c ushr 24) and 0xFF
             if (a == 0) continue
 
-            var r = ((c ushr 16) and 0xFF) / 255f
-            var g = ((c ushr 8) and 0xFF) / 255f
-            var b = (c and 0xFF) / 255f
+            val origR = ((c ushr 16) and 0xFF) / 255f
+            val origG = ((c ushr 8) and 0xFF) / 255f
+            val origB = (c and 0xFF) / 255f
 
-            // Exposure
-            r *= expMult; g *= expMult; b *= expMult
+            var r = origR * expMult
+            var g = origG * expMult
+            var b = origB * expMult
 
             val lum = (0.2126f * r + 0.7152f * g + 0.0722f * b).coerceIn(0f, 1f)
 
-            // Smooth 3-way tonal masks (Shadows / Midtones / Highlights)
             val shW = (1f - EffectProcessorAePro.smoothstep(0.05f, 0.55f, lum))
             val hiW = EffectProcessorAePro.smoothstep(0.45f, 0.95f, lum)
             val midW = (1f - shW - hiW).coerceAtLeast(0f)
 
-            // Highlights & Shadows lift/recovery
             val toneDelta = shadowsAdj * 0.42f * shW + highlightsAdj * 0.42f * hiW
             r += toneDelta; g += toneDelta; b += toneDelta
 
-            // 3-Way Color Wheels
             r += shDr * shW + midDr * midW + hiDr * hiW
             g += shDg * shW + midDg * midW + hiDg * hiW
             b += shDb * shW + midDb * midW + hiDb * hiW
 
-            // Pop / Clarity (midtone local micro-contrast boost)
             if (blurredLum != null) {
                 val detail = (lum - blurredLum[i]) * pop * 1.45f * (0.4f + midW * 0.6f)
                 r += detail; g += detail; b += detail
             }
 
-            // Contrast around perceptual midpoint
             r = (r - 0.5f) * contrastSlope + 0.5f
             g = (g - 0.5f) * contrastSlope + 0.5f
             b = (b - 0.5f) * contrastSlope + 0.5f
 
-            // Saturation
             val postLum = 0.2126f * r + 0.7152f * g + 0.0722f * b
             r = postLum + (r - postLum) * satMult
             g = postLum + (g - postLum) * satMult
             b = postLum + (b - postLum) * satMult
+
+            if (strength < 0.999f) {
+                r = EffectProcessorAePro.lerp(origR, r, strength)
+                g = EffectProcessorAePro.lerp(origG, g, strength)
+                b = EffectProcessorAePro.lerp(origB, b, strength)
+            }
 
             outPx[i] = (a shl 24) or
                 ((r.coerceIn(0f, 1f) * 255f).toInt() shl 16) or
@@ -151,7 +216,7 @@ object EffectProcessorLooksSapphire {
     }
 
     // =========================================================================
-    // 2. MAGIC BULLET LOOKS: HUE / SATURATION (Master + 6 Hue Ranges)
+    // 2. MAGIC BULLET LOOKS: HUE / SATURATION (Hue + Sat + Luma RGB Weights + 6 Bands)
     // =========================================================================
     private fun processLooksHueSat(
         src: Bitmap,
@@ -163,8 +228,19 @@ object EffectProcessorLooksSapphire {
         val count = w * h
 
         val mHue = fx.eval("masterHue", timeMs, 0f)
-        val mSat = fx.eval("masterSat", timeMs, 0f) / 100f
+        // MBL Saturation: 100 = neutral (1.0x)
+        val satScale = (fx.eval("saturation", timeMs, 100f) / 100f).coerceIn(0f, 2f)
+        val legacySatDelta = fx.eval("masterSat", timeMs, 0f) / 100f
         val mLight = fx.eval("masterLight", timeMs, 0f) / 100f
+
+        val rawLW_R = fx.eval("lumaWeightR", timeMs, 0.30f).coerceAtLeast(0f)
+        val rawLW_G = fx.eval("lumaWeightG", timeMs, 0.59f).coerceAtLeast(0f)
+        val rawLW_B = fx.eval("lumaWeightB", timeMs, 0.11f).coerceAtLeast(0f)
+        val lwSum = (rawLW_R + rawLW_G + rawLW_B).coerceAtLeast(0.001f)
+        val lwR = rawLW_R / lwSum
+        val lwG = rawLW_G / lwSum
+        val lwB = rawLW_B / lwSum
+        val hasCustomLumaWeights = abs(lwR - 0.30f) > 0.03f || abs(lwG - 0.59f) > 0.03f || abs(lwB - 0.11f) > 0.03f
 
         val bandSat = floatArrayOf(
             fx.eval("redsSat", timeMs, 0f) / 100f,
@@ -194,10 +270,15 @@ object EffectProcessorLooksSapphire {
             val a = (c ushr 24) and 0xFF
             if (a == 0) continue
 
+            val origR = ((c ushr 16) and 0xFF) / 255f
+            val origG = ((c ushr 8) and 0xFF) / 255f
+            val origB = (c and 0xFF) / 255f
+            val origWeightedLum = lwR * origR + lwG * origG + lwB * origB
+
             rgbToHsl((c ushr 16) and 0xFF, (c ushr 8) and 0xFF, c and 0xFF, hsl)
             val origH = hsl[0]
             var dH = mHue
-            var dS = mSat
+            var dS = legacySatDelta
 
             for (bIdx in 0..5) {
                 if (abs(bandSat[bIdx]) > 0.001f || abs(bandHue[bIdx]) > 0.05f) {
@@ -210,7 +291,7 @@ object EffectProcessorLooksSapphire {
             }
 
             hsl[0] = ((origH + dH) % 360f + 360f) % 360f
-            hsl[1] = (hsl[1] * (1f + dS)).coerceIn(0f, 1f)
+            hsl[1] = (hsl[1] * satScale * (1f + dS)).coerceIn(0f, 1f)
             hsl[2] = if (mLight >= 0f) {
                 hsl[2] + (1f - hsl[2]) * mLight
             } else {
@@ -218,7 +299,23 @@ object EffectProcessorLooksSapphire {
             }.coerceIn(0f, 1f)
 
             val rgb = hslToRgb(hsl[0], hsl[1], hsl[2])
-            outPx[i] = (a shl 24) or (rgb and 0xFFFFFF)
+            if (hasCustomLumaWeights) {
+                var nr = ((rgb ushr 16) and 0xFF) / 255f
+                var ng = ((rgb ushr 8) and 0xFF) / 255f
+                var nb = (rgb and 0xFF) / 255f
+                val newWeightedLum = lwR * nr + lwG * ng + lwB * nb
+                // Preserve MBL custom RGB luma weighting subtly without clipping
+                val lumShift = (origWeightedLum - newWeightedLum) * 0.55f
+                nr = (nr + lumShift).coerceIn(0f, 1f)
+                ng = (ng + lumShift).coerceIn(0f, 1f)
+                nb = (nb + lumShift).coerceIn(0f, 1f)
+                outPx[i] = (a shl 24) or
+                    ((nr * 255f).toInt() shl 16) or
+                    ((ng * 255f).toInt() shl 8) or
+                    (nb * 255f).toInt()
+            } else {
+                outPx[i] = (a shl 24) or (rgb and 0xFFFFFF)
+            }
         }
 
         return Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
@@ -227,7 +324,7 @@ object EffectProcessorLooksSapphire {
     }
 
     // =========================================================================
-    // 3. MAGIC BULLET LOOKS: CHROMATIC ABERRATION (Radial Lens Fringing)
+    // 3. MAGIC BULLET LOOKS: CHROMATIC ABERRATION (Red/Cyan + Green/Magenta + Blue/Yellow)
     // =========================================================================
     private fun processLooksChromaticAberration(
         src: Bitmap,
@@ -237,8 +334,18 @@ object EffectProcessorLooksSapphire {
     ): Bitmap {
         val w = src.width
         val h = src.height
-        val redCyan = fx.eval("redCyan", timeMs, 25f) * 0.00085f
-        val blueYellow = fx.eval("blueYellow", timeMs, -18f) * 0.00085f
+        val redCyanRaw = fx.eval("redCyan", timeMs, -0.02f)
+        val greenMagentaRaw = fx.eval("greenMagenta", timeMs, -0.11f)
+        val blueYellowRaw = fx.eval("blueYellow", timeMs, -0.07f)
+
+        if (abs(redCyanRaw) < 0.0005f && abs(greenMagentaRaw) < 0.0005f && abs(blueYellowRaw) < 0.0005f) {
+            return src.copy(Bitmap.Config.ARGB_8888, false)
+        }
+
+        // Optical scale calibrated so small MBL values (-0.02, -0.11, -0.07) give clean crisp sub-pixel fringing
+        val redShift = redCyanRaw * 0.012f
+        val greenShift = greenMagentaRaw * 0.012f
+        val blueShift = blueYellowRaw * 0.012f
         val falloff = (fx.eval("falloff", timeMs, 60f) / 100f).coerceIn(0f, 1f)
         val cx = (fx.eval("centerX", timeMs, 50f) / 100f) * w
         val cy = (fx.eval("centerY", timeMs, 50f) / 100f) * h
@@ -248,8 +355,8 @@ object EffectProcessorLooksSapphire {
         src.getPixels(srcPx, 0, w, 0, 0, w, h)
         val outPx = IntArray(w * h)
 
-        val power = EffectProcessorAePro.lerp(0.6f, 2.2f, falloff)
-        val boost = (1f + scaleToProject * 0.25f)
+        val power = EffectProcessorAePro.lerp(0.6f, 2.0f, falloff)
+        val boost = (0.85f + scaleToProject * 0.25f)
 
         for (y in 0 until h) {
             val dy = y - cy
@@ -259,9 +366,9 @@ object EffectProcessorLooksSapphire {
                 val distNorm = (hypot(dx, dy) / maxDist.coerceAtLeast(1f)).coerceIn(0f, 1.5f)
                 val radialW = distNorm.pow(power) * boost
 
-                val rScale = 1f - redCyan * radialW * 2.2f
-                val bScale = 1f - blueYellow * radialW * 2.2f
-                val gScale = 1f - (redCyan + blueYellow) * 0.15f * radialW
+                val rScale = 1f - redShift * radialW
+                val gScale = 1f - greenShift * radialW
+                val bScale = 1f - blueShift * radialW
 
                 val cR = EffectProcessorAePro.sampleArgbBilinear(srcPx, w, h, cx + dx * rScale, cy + dy * rScale)
                 val cG = EffectProcessorAePro.sampleArgbBilinear(srcPx, w, h, cx + dx * gScale, cy + dy * gScale)
@@ -281,7 +388,7 @@ object EffectProcessorLooksSapphire {
     }
 
     // =========================================================================
-    // 4. MAGIC BULLET LOOKS: HAZE / FLARE
+    // 4. MAGIC BULLET LOOKS: HAZE / FLARE (Spillage, Softness, Reach, Reflection, Matte Box, Tint RGB)
     // =========================================================================
     private fun processLooksHazeFlare(
         src: Bitmap,
@@ -291,17 +398,25 @@ object EffectProcessorLooksSapphire {
     ): Bitmap {
         val w = src.width
         val h = src.height
-        val hazeAmt = (fx.eval("hazeAmount", timeMs, 35f) / 100f).coerceIn(0f, 1f)
-        val flareStrength = (fx.eval("flareStrength", timeMs, 45f) / 100f).coerceIn(0f, 1f)
-        val threshold = (fx.eval("threshold", timeMs, 55f) / 100f).coerceIn(0f, 1f)
-        val flareColor = fx.evalColor("flareColor", 0xFFFFD6A5).toInt()
-        val softness = (fx.eval("softness", timeMs, 48f) * scaleToProject).coerceIn(4f, 180f)
+
+        val spillage = (fx.eval("spillage", timeMs, 42.9f) / 100f).coerceIn(0f, 1f)
+        val softness = (fx.eval("softness", timeMs, 72.2f) * scaleToProject).coerceIn(4f, 180f)
+        val reach = (fx.eval("reach", timeMs, 47.4f) / 100f).coerceIn(0f, 1f)
+        val exposureEv = fx.eval("exposure", timeMs, 0.10f).coerceIn(-2f, 2f)
+        val reflExposureEv = fx.eval("reflectionExposure", timeMs, -0.30f).coerceIn(-2f, 2f)
+        val reflectionOn = fx.evalBool("reflectionOn", timeMs, true)
+        val matteBoxSize = (fx.eval("matteBoxSize", timeMs, 50.0f) / 100f).coerceIn(0f, 1f)
+        val shade = (fx.eval("shade", timeMs, 75.0f) / 100f).coerceIn(0f, 1f)
+
+        val tintR = fx.eval("tintR", timeMs, 1.00f).coerceIn(0f, 1f)
+        val tintG = fx.eval("tintG", timeMs, 0.73f).coerceIn(0f, 1f)
+        val tintB = fx.eval("tintB", timeMs, 0.63f).coerceIn(0f, 1f)
         val blendMode = fx.evalInt("blendMode", timeMs, 0) // 0=Screen, 1=Add
 
         val srcPx = IntArray(w * h)
         src.getPixels(srcPx, 0, w, 0, 0, w, h)
 
-        val workScale = if (max(w, h) > 360) 360f / max(w, h) else 1f
+        val workScale = if (max(w, h) > 320) 320f / max(w, h) else 1f
         val bw = (w * workScale).toInt().coerceAtLeast(16)
         val bh = (h * workScale).toInt().coerceAtLeast(16)
 
@@ -310,6 +425,8 @@ object EffectProcessorLooksSapphire {
         val hazeB = FloatArray(bw * bh)
         val flareBuf = FloatArray(bw * bh)
 
+        // Higher reach lowers threshold slightly so highlights bloom further cleanly
+        val threshold = (0.72f - reach * 0.34f).coerceIn(0.25f, 0.85f)
         for (y in 0 until bh) {
             val sy = ((y + 0.5f) / workScale).toInt().coerceIn(0, h - 1)
             val sRow = sy * w
@@ -323,49 +440,58 @@ object EffectProcessorLooksSapphire {
                 val g = (((c ushr 8) and 0xFF) / 255f) * a
                 val b = ((c and 0xFF) / 255f) * a
                 val lum = 0.2126f * r + 0.7152f * g + 0.0722f * b
-                val knee = EffectProcessorAePro.smoothstep((threshold - 0.15f).coerceAtLeast(0f), (threshold + 0.15f).coerceAtMost(1f), lum)
-                hazeR[dRow + x] = r * (0.25f + 0.75f * knee)
-                hazeG[dRow + x] = g * (0.25f + 0.75f * knee)
-                hazeB[dRow + x] = b * (0.25f + 0.75f * knee)
+                val knee = EffectProcessorAePro.smoothstep((threshold - 0.14f).coerceAtLeast(0f), (threshold + 0.16f).coerceAtMost(1f), lum)
+                hazeR[dRow + x] = r * knee
+                hazeG[dRow + x] = g * knee
+                hazeB[dRow + x] = b * knee
                 flareBuf[dRow + x] = lum * knee
             }
         }
 
         val tmp = FloatArray(bw * bh)
-        val rHaze = (softness * workScale).toInt().coerceIn(2, (min(bw, bh) / 2).coerceAtLeast(2))
+        val rHaze = (softness * (0.45f + reach * 0.55f) * workScale).toInt().coerceIn(2, (min(bw, bh) / 2).coerceAtLeast(2))
         repeat(2) {
             EffectProcessorAePro.boxBlurFloatChannel(hazeR, tmp, bw, bh, rHaze, rHaze)
             EffectProcessorAePro.boxBlurFloatChannel(hazeG, tmp, bw, bh, rHaze, rHaze)
             EffectProcessorAePro.boxBlurFloatChannel(hazeB, tmp, bw, bh, rHaze, rHaze)
         }
-        // Horizontal anamorphic streak for cinematic lens flare
-        val rFlareX = (rHaze * 2.8f).toInt().coerceIn(4, (bw / 2).coerceAtLeast(4))
-        val rFlareY = (rHaze * 0.28f).toInt().coerceIn(1, (bh / 4).coerceAtLeast(1))
+        val rFlareX = (rHaze * 2.2f).toInt().coerceIn(4, (bw / 2).coerceAtLeast(4))
+        val rFlareY = (rHaze * 0.32f).toInt().coerceIn(1, (bh / 4).coerceAtLeast(1))
         repeat(2) {
             EffectProcessorAePro.boxBlurFloatChannel(flareBuf, tmp, bw, bh, rFlareX, rFlareY)
         }
 
-        val fRf = Color.red(flareColor) / 255f
-        val fGf = Color.green(flareColor) / 255f
-        val fBf = Color.blue(flareColor) / 255f
+        // Scale haze energy gracefully using MBL Exposure & Reflection Exposure
+        val hazeGain = (spillage * 0.38f) * 2.0.pow(exposureEv.toDouble()).toFloat()
+        val reflGain = if (reflectionOn) (spillage * 0.22f) * 2.0.pow(reflExposureEv.toDouble()).toFloat() else 0f
+        val matteAtten = 1f - shade * 0.42f * (1f - matteBoxSize * 0.5f)
 
         val outPx = IntArray(w * h)
         for (y in 0 until h) {
             val fy = y * workScale
+            val fyFlip = (bh - 1f - fy).coerceIn(0f, bh - 1f)
             val row = y * w
+            val ny = (y / h.toFloat()) - 0.5f
             for (x in 0 until w) {
                 val sc = srcPx[row + x]
                 val aInt = (sc ushr 24) and 0xFF
                 if (aInt == 0) continue
+
+                val nx = (x / w.toFloat()) - 0.5f
+                val edgeMask = (1f - hypot(nx, ny) * (1f - matteAtten) * 0.85f).coerceIn(0.35f, 1f)
+
                 val fxCoord = x * workScale
                 val hr = EffectProcessorAePro.sampleFloatBilinear(hazeR, bw, bh, fxCoord, fy)
                 val hg = EffectProcessorAePro.sampleFloatBilinear(hazeG, bw, bh, fxCoord, fy)
                 val hb = EffectProcessorAePro.sampleFloatBilinear(hazeB, bw, bh, fxCoord, fy)
-                val fl = EffectProcessorAePro.sampleFloatBilinear(flareBuf, bw, bh, fxCoord, fy) * flareStrength * 2.1f
+                val refl = if (reflectionOn) {
+                    val fxFlip = (bw - 1f - fxCoord).coerceIn(0f, bw - 1f)
+                    EffectProcessorAePro.sampleFloatBilinear(flareBuf, bw, bh, fxFlip, fyFlip) * reflGain
+                } else 0f
 
-                val addR = EffectProcessorAePro.toneMapGlow(hr * hazeAmt * (0.55f + fRf * 0.65f) + fl * fRf)
-                val addG = EffectProcessorAePro.toneMapGlow(hg * hazeAmt * (0.55f + fGf * 0.65f) + fl * fGf)
-                val addB = EffectProcessorAePro.toneMapGlow(hb * hazeAmt * (0.55f + fBf * 0.65f) + fl * fBf)
+                val addR = EffectProcessorAePro.toneMapGlow((hr * hazeGain + refl) * tintR * edgeMask)
+                val addG = EffectProcessorAePro.toneMapGlow((hg * hazeGain + refl) * tintG * edgeMask)
+                val addB = EffectProcessorAePro.toneMapGlow((hb * hazeGain + refl) * tintB * edgeMask)
 
                 val sr = ((sc ushr 16) and 0xFF) / 255f
                 val sg = ((sc ushr 8) and 0xFF) / 255f
@@ -397,7 +523,7 @@ object EffectProcessorLooksSapphire {
     }
 
     // =========================================================================
-    // 5. MAGIC BULLET LOOKS: EDGE SOFTNESS (Sharp Center + Radial Edge Blur)
+    // 5. MAGIC BULLET LOOKS: EDGE SOFTNESS (Blur Size, Quality, Center X, Radius, Spread, Aspect)
     // =========================================================================
     private fun processLooksEdgeSoftness(
         src: Bitmap,
@@ -407,15 +533,18 @@ object EffectProcessorLooksSapphire {
     ): Bitmap {
         val w = src.width
         val h = src.height
-        val blurAmt = (fx.eval("blurAmount", timeMs, 16f) * scaleToProject).coerceIn(0f, 55f)
-        val centerRad = (fx.eval("centerRadius", timeMs, 45f) / 100f).coerceIn(0.05f, 0.95f)
-        val feather = (fx.eval("edgeFeather", timeMs, 35f) / 100f).coerceIn(0.05f, 1f)
-        val aspect = fx.eval("aspectRatio", timeMs, 1f).coerceIn(0.3f, 3f)
+        val blurSize = (fx.eval("blurAmount", timeMs, 3.00f) * scaleToProject).coerceIn(0f, 55f)
+        val quality = fx.eval("quality", timeMs, 3f).roundToInt().coerceIn(1, 5)
+        val centerXNorm = fx.eval("centerX", timeMs, 0.00f).coerceIn(-1f, 1f)
+        val radius = fx.eval("radius", timeMs, 1.03f).coerceIn(0.10f, 2.50f)
+        val spread = fx.eval("spread", timeMs, 0.25f).coerceIn(0.01f, 1.50f)
+        val aspect = fx.eval("aspectRatio", timeMs, 1.00f).coerceIn(0.3f, 3f)
 
-        if (blurAmt < 0.8f) return src.copy(Bitmap.Config.ARGB_8888, false)
+        if (blurSize < 0.35f) return src.copy(Bitmap.Config.ARGB_8888, false)
 
-        val blurRad = (blurAmt * 0.65f).toInt().coerceIn(1, 36)
-        val blurred = EffectProcessorCore.fastBoxBlur(src, blurRad, passes = 2)
+        val blurRad = (blurSize * 0.75f).roundToInt().coerceIn(1, 36)
+        val passes = quality.coerceIn(1, 3)
+        val blurred = EffectProcessorCore.fastBoxBlur(src, blurRad, passes = passes)
 
         val srcPx = IntArray(w * h)
         val blurPx = IntArray(w * h)
@@ -423,11 +552,14 @@ object EffectProcessorLooksSapphire {
         blurred.getPixels(blurPx, 0, w, 0, 0, w, h)
         if (blurred !== src) blurred.recycle()
 
-        val cx = w * 0.5f
+        val cx = w * (0.5f + centerXNorm * 0.5f)
         val cy = h * 0.5f
-        val invRx = 1f / (cx * aspect).coerceAtLeast(1f)
-        val invRy = 1f / cy.coerceAtLeast(1f)
+        val invRx = 1f / (w * 0.5f * aspect).coerceAtLeast(1f)
+        val invRy = 1f / (h * 0.5f).coerceAtLeast(1f)
         val outPx = IntArray(w * h)
+
+        val innerR = (radius - spread * 0.5f).coerceAtLeast(0.02f)
+        val outerR = (radius + spread * 0.5f).coerceAtLeast(innerR + 0.02f)
 
         for (y in 0 until h) {
             val ny = (y - cy) * invRy
@@ -435,7 +567,7 @@ object EffectProcessorLooksSapphire {
             for (x in 0 until w) {
                 val nx = (x - cx) * invRx
                 val dist = hypot(nx, ny)
-                val t = EffectProcessorAePro.smoothstep(centerRad, (centerRad + feather).coerceAtLeast(centerRad + 0.02f), dist)
+                val t = EffectProcessorAePro.smoothstep(innerR, outerR, dist)
                 val sc = srcPx[row + x]
                 val bc = blurPx[row + x]
                 if (t <= 0.002f) {
@@ -458,7 +590,7 @@ object EffectProcessorLooksSapphire {
     }
 
     // =========================================================================
-    // 6. BORIS FX SAPPHIRE: S_SHARPEN (High-Clarity Edge Sharpening)
+    // 6. BORIS FX SAPPHIRE: S_SHARPEN (Amp, Threshold, Detail Size, Luma/Chroma, RGB, Detail Levels)
     // =========================================================================
     private fun processSapphireSharpen(
         src: Bitmap,
@@ -466,22 +598,105 @@ object EffectProcessorLooksSapphire {
         timeMs: Long,
         scaleToProject: Float
     ): Bitmap {
-        val amount = fx.eval("amount", timeMs, 1.35f).coerceIn(0f, 5f)
-        val widthPx = (fx.eval("width", timeMs, 2.5f) * scaleToProject).coerceIn(0.5f, 24f)
-        val threshold = fx.eval("threshold", timeMs, 0.03f).coerceIn(0f, 1f)
+        val amount = fx.eval("amount", timeMs, 0.70f).coerceIn(0f, 5f)
+        val widthPx = (fx.eval("width", timeMs, 6.00f) * scaleToProject).coerceIn(0.5f, 24f)
+        val threshold = fx.eval("threshold", timeMs, 0.09f).coerceIn(0f, 1f)
+        val lumaW = fx.eval("luma", timeMs, 1.00f).coerceIn(0f, 3f)
+        val chromaW = fx.eval("chroma", timeMs, 1.00f).coerceIn(0f, 3f)
+        val rgbR = fx.eval("rgbR", timeMs, 1.00f).coerceIn(0f, 2.5f)
+        val rgbG = fx.eval("rgbG", timeMs, 1.00f).coerceIn(0f, 2.5f)
+        val rgbB = fx.eval("rgbB", timeMs, 1.00f).coerceIn(0f, 2.5f)
+        val detailTiny = fx.eval("detailTiny", timeMs, 1.00f).coerceIn(0f, 3f)
+        val detailSmall = fx.eval("detailSmall", timeMs, 1.00f).coerceIn(0f, 3f)
+        val detailMedium = fx.eval("detailMedium", timeMs, 1.00f).coerceIn(0f, 3f)
+        val detailLarge = fx.eval("detailLarge", timeMs, 1.00f).coerceIn(0f, 3f)
         val mixSource = (fx.eval("mixSource", timeMs, 0f) / 100f).coerceIn(0f, 1f)
 
-        return applyUnsharpCore(
-            src = src,
-            radiusPx = widthPx,
-            gain = amount,
-            thresholdNorm = threshold,
-            mixOriginal = mixSource
-        )
+        if (amount <= 0.005f || mixSource >= 0.995f) {
+            return src.copy(Bitmap.Config.ARGB_8888, false)
+        }
+
+        val w = src.width
+        val h = src.height
+        val count = w * h
+
+        // Two-scale detail extraction (Fine + Broad) weighted by Tiny/Small/Medium/Large detail knobs
+        val fineRad = (widthPx * 0.42f).roundToInt().coerceIn(1, 14)
+        val broadRad = (widthPx * 1.15f).roundToInt().coerceIn(fineRad + 1, 28)
+
+        val blurFine = EffectProcessorCore.fastBoxBlur(src, fineRad, passes = 2)
+        val blurBroad = EffectProcessorCore.fastBoxBlur(src, broadRad, passes = 2)
+
+        val srcPx = IntArray(count)
+        val finePx = IntArray(count)
+        val broadPx = IntArray(count)
+        src.getPixels(srcPx, 0, w, 0, 0, w, h)
+        blurFine.getPixels(finePx, 0, w, 0, 0, w, h)
+        blurBroad.getPixels(broadPx, 0, w, 0, 0, w, h)
+        if (blurFine !== src) blurFine.recycle()
+        if (blurBroad !== src) blurBroad.recycle()
+
+        val outPx = IntArray(count)
+        val keepEffect = 1f - mixSource
+        val thresh255 = threshold * 255f
+        // Normalize multi-scale weights so stacked passes stay crisp HDR without halo clipping
+        val fineGain = amount * (0.28f * detailTiny + 0.34f * detailSmall) * 0.52f * keepEffect
+        val broadGain = amount * (0.20f * detailMedium + 0.18f * detailLarge) * 0.38f * keepEffect
+
+        for (i in 0 until count) {
+            val sc = srcPx[i]
+            val a = (sc ushr 24) and 0xFF
+            if (a == 0) continue
+
+            val fc = finePx[i]
+            val bc = broadPx[i]
+
+            val sr = (sc ushr 16) and 0xFF
+            val sg = (sc ushr 8) and 0xFF
+            val sb = sc and 0xFF
+
+            val dFineR = sr - ((fc ushr 16) and 0xFF)
+            val dFineG = sg - ((fc ushr 8) and 0xFF)
+            val dFineB = sb - (fc and 0xFF)
+
+            val dBroadR = ((fc ushr 16) and 0xFF) - ((bc ushr 16) and 0xFF)
+            val dBroadG = ((fc ushr 8) and 0xFF) - ((bc ushr 8) and 0xFF)
+            val dBroadB = (fc and 0xFF) - (bc and 0xFF)
+
+            val drRaw = dFineR * fineGain + dBroadR * broadGain
+            val dgRaw = dFineG * fineGain + dBroadG * broadGain
+            val dbRaw = dFineB * fineGain + dBroadB * broadGain
+
+            val edgeMag = max(abs(dFineR), max(abs(dFineG), abs(dFineB))).toFloat()
+            val edgeWeight = if (thresh255 <= 0.25f) 1f else {
+                EffectProcessorAePro.smoothstep(thresh255 * 0.65f, thresh255 * 1.45f, edgeMag)
+            }
+
+            // Separate luminance & chrominance detail for authentic Sapphire Luma / Chroma controls
+            val dLum = 0.2126f * drRaw + 0.7152f * dgRaw + 0.0722f * dbRaw
+            val fR = (dLum * lumaW + (drRaw - dLum) * chromaW) * rgbR * edgeWeight
+            val fG = (dLum * lumaW + (dgRaw - dLum) * chromaW) * rgbG * edgeWeight
+            val fB = (dLum * lumaW + (dbRaw - dLum) * chromaW) * rgbB * edgeWeight
+
+            // Soft anti-ringing clamp per pass for clean 3x stackability
+            val oR = (sr + softClampDelta(fR)).toInt().coerceIn(0, 255)
+            val oG = (sg + softClampDelta(fG)).toInt().coerceIn(0, 255)
+            val oB = (sb + softClampDelta(fB)).toInt().coerceIn(0, 255)
+            outPx[i] = (a shl 24) or (oR shl 16) or (oG shl 8) or oB
+        }
+
+        return Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
+            setPixels(outPx, 0, w, 0, 0, w, h)
+        }
+    }
+
+    private fun softClampDelta(d: Float): Float {
+        val limit = 68f
+        return limit * tanh((d / limit).toDouble()).toFloat()
     }
 
     // =========================================================================
-    // 7. BORIS FX CONTINUUM: BCC UNSHARP MASK
+    // 7. BORIS FX CONTINUUM: BCC UNSHARP MASK 3 (Gain, Radius, Threshold, Blur, Blend, Mix)
     // =========================================================================
     private fun processBccUnsharpMask(
         src: Bitmap,
@@ -489,36 +704,28 @@ object EffectProcessorLooksSapphire {
         timeMs: Long,
         scaleToProject: Float
     ): Bitmap {
-        val radiusPx = (fx.eval("radius", timeMs, 3.5f) * scaleToProject).coerceIn(0.5f, 50f)
-        val amount = (fx.eval("amount", timeMs, 140f) / 100f).coerceIn(0f, 5f)
-        val thresholdNorm = (fx.eval("threshold", timeMs, 4f) / 255f).coerceIn(0f, 1f)
-        val mixOriginal = (fx.eval("mixOriginal", timeMs, 0f) / 100f).coerceIn(0f, 1f)
+        val gain = fx.eval("gain", timeMs, 0.15f).coerceIn(0f, 3f)
+        val radiusPx = (fx.eval("radius", timeMs, 12.4f) * scaleToProject).coerceIn(0.5f, 80f)
+        val thresholdNorm = fx.eval("threshold", timeMs, 0.00f).coerceIn(0f, 1f)
+        val blurType = fx.evalInt("blurType", timeMs, 0) // 0=Box, 1=Gaussian, 2=Fast
+        val blendMode = fx.evalInt("blendMode", timeMs, 0) // 0=Normal, 1=Screen, 2=Overlay, 3=Luminance
+        val mix = fx.eval("mix", timeMs, 1.00f).coerceIn(0f, 1f)
 
-        return applyUnsharpCore(
-            src = src,
-            radiusPx = radiusPx,
-            gain = amount,
-            thresholdNorm = thresholdNorm,
-            mixOriginal = mixOriginal
-        )
-    }
-
-    private fun applyUnsharpCore(
-        src: Bitmap,
-        radiusPx: Float,
-        gain: Float,
-        thresholdNorm: Float,
-        mixOriginal: Float
-    ): Bitmap {
-        if (gain <= 0.005f || mixOriginal >= 0.995f) {
+        if (gain <= 0.002f || mix <= 0.002f) {
             return src.copy(Bitmap.Config.ARGB_8888, false)
         }
+
         val w = src.width
         val h = src.height
         val count = w * h
-        val rad = radiusPx.roundToInt().coerceIn(1, 40)
+        val rad = radiusPx.roundToInt().coerceIn(1, 48)
+        val passes = when (blurType) {
+            1 -> 3 // Gaussian approx
+            2 -> 1 // Fast
+            else -> 2 // Box
+        }
 
-        val blurred = EffectProcessorCore.fastBoxBlur(src, rad, passes = 2)
+        val blurred = EffectProcessorCore.fastBoxBlur(src, rad, passes = passes)
         val srcPx = IntArray(count)
         val blurPx = IntArray(count)
         src.getPixels(srcPx, 0, w, 0, 0, w, h)
@@ -526,7 +733,6 @@ object EffectProcessorLooksSapphire {
         if (blurred !== src) blurred.recycle()
 
         val outPx = IntArray(count)
-        val keepEffect = 1f - mixOriginal
         val thresh255 = thresholdNorm * 255f
 
         for (i in 0 until count) {
@@ -551,11 +757,34 @@ object EffectProcessorLooksSapphire {
             val edgeWeight = if (thresh255 <= 0.25f) 1f else {
                 EffectProcessorAePro.smoothstep(thresh255 * 0.7f, thresh255 * 1.45f, edgeMag)
             }
-            val k = gain * edgeWeight * keepEffect
+            val k = gain * 1.45f * edgeWeight
 
-            val oR = (sr + dr * k).toInt().coerceIn(0, 255)
-            val oG = (sg + dg * k).toInt().coerceIn(0, 255)
-            val oB = (sb + db * k).toInt().coerceIn(0, 255)
+            var uR = (sr + dr * k).coerceIn(0f, 255f)
+            var uG = (sg + dg * k).coerceIn(0f, 255f)
+            var uB = (sb + db * k).coerceIn(0f, 255f)
+
+            when (blendMode) {
+                1 -> { // Screen
+                    uR = (1f - (1f - sr / 255f) * (1f - uR / 255f)) * 255f
+                    uG = (1f - (1f - sg / 255f) * (1f - uG / 255f)) * 255f
+                    uB = (1f - (1f - sb / 255f) * (1f - uB / 255f)) * 255f
+                }
+                2 -> { // Overlay
+                    uR = overlayChannel(sr / 255f, uR / 255f) * 255f
+                    uG = overlayChannel(sg / 255f, uG / 255f) * 255f
+                    uB = overlayChannel(sb / 255f, uB / 255f) * 255f
+                }
+                3 -> { // Luminance only
+                    val dLum = (0.2126f * dr + 0.7152f * dg + 0.0722f * db) * k
+                    uR = (sr + dLum).coerceIn(0f, 255f)
+                    uG = (sg + dLum).coerceIn(0f, 255f)
+                    uB = (sb + dLum).coerceIn(0f, 255f)
+                }
+            }
+
+            val oR = EffectProcessorAePro.lerp(sr.toFloat(), uR, mix).toInt().coerceIn(0, 255)
+            val oG = EffectProcessorAePro.lerp(sg.toFloat(), uG, mix).toInt().coerceIn(0, 255)
+            val oB = EffectProcessorAePro.lerp(sb.toFloat(), uB, mix).toInt().coerceIn(0, 255)
             outPx[i] = (a shl 24) or (oR shl 16) or (oG shl 8) or oB
         }
 
@@ -564,8 +793,13 @@ object EffectProcessorLooksSapphire {
         }
     }
 
+    private fun overlayChannel(base: Float, blend: Float): Float {
+        return if (base < 0.5f) (2f * base * blend).coerceIn(0f, 1f)
+        else (1f - 2f * (1f - base) * (1f - blend)).coerceIn(0f, 1f)
+    }
+
     // =========================================================================
-    // 8. BORIS FX SAPPHIRE: S_GLOW (Anisotropic Optical Glow + Sub-Glow)
+    // 8. BORIS FX SAPPHIRE: S_GLOW (Chromatic RGB Widths + Edge Mode + Subpixel)
     // =========================================================================
     private fun processSapphireGlow(
         src: Bitmap,
@@ -575,13 +809,16 @@ object EffectProcessorLooksSapphire {
     ): Bitmap {
         val w = src.width
         val h = src.height
-        val brightness = fx.eval("brightness", timeMs, 1.25f).coerceIn(0f, 5f)
-        val threshold = fx.eval("threshold", timeMs, 0.35f).coerceIn(0f, 1f)
-        val glowWidth = (fx.eval("glowWidth", timeMs, 85f) * scaleToProject).coerceIn(0f, 360f)
-        val widthX = fx.eval("widthX", timeMs, 1f).coerceIn(0.1f, 3f)
-        val widthY = fx.eval("widthY", timeMs, 1f).coerceIn(0.1f, 3f)
-        val glowColor = fx.evalColor("glowColor", 0xFFFFFFFF).toInt()
-        val subGlow = fx.eval("subGlow", timeMs, 0.35f).coerceIn(0f, 2f)
+        val brightness = fx.eval("brightness", timeMs, 0.93f).coerceIn(0f, 5f)
+        val threshold = fx.eval("threshold", timeMs, 0.49f).coerceIn(0f, 1f)
+        val glowWidth = (fx.eval("glowWidth", timeMs, 68f) * scaleToProject).coerceIn(0f, 360f)
+        val widthX = fx.eval("widthX", timeMs, 1.00f).coerceIn(0.1f, 3f)
+        val widthY = fx.eval("widthY", timeMs, 1.00f).coerceIn(0.1f, 3f)
+        val widthR = fx.eval("widthR", timeMs, 1.00f).coerceIn(0.1f, 3f)
+        val widthG = fx.eval("widthG", timeMs, 1.20f).coerceIn(0.1f, 3f)
+        val widthB = fx.eval("widthB", timeMs, 1.40f).coerceIn(0.1f, 3f)
+        val glowColor = fx.evalColor("glowColor", 0xFFFFCE9E).toInt()
+        val subGlow = fx.eval("subGlow", timeMs, 0.28f).coerceIn(0f, 2f)
         val combineMode = fx.evalInt("combineMode", timeMs, 0) // 0=Screen, 1=Add, 2=Normal
         val mixSource = (fx.eval("mixSource", timeMs, 0f) / 100f).coerceIn(0f, 1f)
 
@@ -592,7 +829,7 @@ object EffectProcessorLooksSapphire {
         val srcPx = IntArray(w * h)
         src.getPixels(srcPx, 0, w, 0, 0, w, h)
 
-        val workScale = if (max(w, h) > 400) 400f / max(w, h) else 1f
+        val workScale = if (max(w, h) > 360) 360f / max(w, h) else 1f
         val bw = (w * workScale).toInt().coerceAtLeast(16)
         val bh = (h * workScale).toInt().coerceAtLeast(16)
 
@@ -626,19 +863,29 @@ object EffectProcessorLooksSapphire {
         }
 
         val tmp = FloatArray(bw * bh)
-        val mainR = baseR.copyOf(); val mainG = baseG.copyOf(); val mainB = baseB.copyOf()
-        val rx1 = (glowWidth * 0.45f * widthX * workScale).toInt().coerceIn(1, (bw / 2).coerceAtLeast(1))
-        val ry1 = (glowWidth * 0.45f * widthY * workScale).toInt().coerceIn(1, (bh / 2).coerceAtLeast(1))
+        val mainR = baseR.copyOf()
+        val mainG = baseG.copyOf()
+        val mainB = baseB.copyOf()
+
+        // Independent RGB optical bloom widths (R=1.00, G=1.20, B=1.40)
+        val maxRx = (bw / 2).coerceAtLeast(1)
+        val maxRy = (bh / 2).coerceAtLeast(1)
+        val rxR = (glowWidth * 0.42f * widthX * widthR * workScale).toInt().coerceIn(1, maxRx)
+        val ryR = (glowWidth * 0.42f * widthY * widthR * workScale).toInt().coerceIn(1, maxRy)
+        val rxG = (glowWidth * 0.42f * widthX * widthG * workScale).toInt().coerceIn(1, maxRx)
+        val ryG = (glowWidth * 0.42f * widthY * widthG * workScale).toInt().coerceIn(1, maxRy)
+        val rxB = (glowWidth * 0.42f * widthX * widthB * workScale).toInt().coerceIn(1, maxRx)
+        val ryB = (glowWidth * 0.42f * widthY * widthB * workScale).toInt().coerceIn(1, maxRy)
+
         repeat(2) {
-            EffectProcessorAePro.boxBlurFloatChannel(mainR, tmp, bw, bh, rx1, ry1)
-            EffectProcessorAePro.boxBlurFloatChannel(mainG, tmp, bw, bh, rx1, ry1)
-            EffectProcessorAePro.boxBlurFloatChannel(mainB, tmp, bw, bh, rx1, ry1)
+            EffectProcessorAePro.boxBlurFloatChannel(mainR, tmp, bw, bh, rxR, ryR)
+            EffectProcessorAePro.boxBlurFloatChannel(mainG, tmp, bw, bh, rxG, ryG)
+            EffectProcessorAePro.boxBlurFloatChannel(mainB, tmp, bw, bh, rxB, ryB)
         }
 
-        // Wide atmospheric Sub-Glow pass
         if (subGlow > 0.01f) {
-            val rx2 = (glowWidth * 1.15f * widthX * workScale).toInt().coerceIn(2, (bw / 2).coerceAtLeast(2))
-            val ry2 = (glowWidth * 1.15f * widthY * workScale).toInt().coerceIn(2, (bh / 2).coerceAtLeast(2))
+            val rx2 = (glowWidth * 1.1f * widthX * workScale).toInt().coerceIn(2, maxRx)
+            val ry2 = (glowWidth * 1.1f * widthY * workScale).toInt().coerceIn(2, maxRy)
             repeat(2) {
                 EffectProcessorAePro.boxBlurFloatChannel(baseR, tmp, bw, bh, rx2, ry2)
                 EffectProcessorAePro.boxBlurFloatChannel(baseG, tmp, bw, bh, rx2, ry2)
@@ -658,18 +905,18 @@ object EffectProcessorLooksSapphire {
                 val fxCoord = x * workScale
                 val gR = EffectProcessorAePro.toneMapGlow(
                     (EffectProcessorAePro.sampleFloatBilinear(mainR, bw, bh, fxCoord, fy) +
-                        if (subGlow > 0.01f) EffectProcessorAePro.sampleFloatBilinear(baseR, bw, bh, fxCoord, fy) * subGlow * 0.6f else 0f) *
-                        brightness * tintR * 1.35f
+                        if (subGlow > 0.01f) EffectProcessorAePro.sampleFloatBilinear(baseR, bw, bh, fxCoord, fy) * subGlow * 0.55f else 0f) *
+                        brightness * tintR * 1.15f
                 )
                 val gG = EffectProcessorAePro.toneMapGlow(
                     (EffectProcessorAePro.sampleFloatBilinear(mainG, bw, bh, fxCoord, fy) +
-                        if (subGlow > 0.01f) EffectProcessorAePro.sampleFloatBilinear(baseG, bw, bh, fxCoord, fy) * subGlow * 0.6f else 0f) *
-                        brightness * tintG * 1.35f
+                        if (subGlow > 0.01f) EffectProcessorAePro.sampleFloatBilinear(baseG, bw, bh, fxCoord, fy) * subGlow * 0.55f else 0f) *
+                        brightness * tintG * 1.15f
                 )
                 val gB = EffectProcessorAePro.toneMapGlow(
                     (EffectProcessorAePro.sampleFloatBilinear(mainB, bw, bh, fxCoord, fy) +
-                        if (subGlow > 0.01f) EffectProcessorAePro.sampleFloatBilinear(baseB, bw, bh, fxCoord, fy) * subGlow * 0.6f else 0f) *
-                        brightness * tintB * 1.35f
+                        if (subGlow > 0.01f) EffectProcessorAePro.sampleFloatBilinear(baseB, bw, bh, fxCoord, fy) * subGlow * 0.55f else 0f) *
+                        brightness * tintB * 1.15f
                 )
                 val gA = max(gR, max(gG, gB)).coerceIn(0f, 1f)
 
@@ -720,25 +967,36 @@ object EffectProcessorLooksSapphire {
     }
 
     // =========================================================================
-    // 9. ADOBE AE HUE / SATURATION (Channel Range + Colorize)
+    // 9. ADOBE AE HUE / SATURATION (Channel Range + Custom Reds Range + Colorize)
     // =========================================================================
     private fun processAeHueSaturation(
         src: Bitmap,
         fx: EffectInstance,
         timeMs: Long
     ): Bitmap {
-        val w = src.width
-        val h = src.height
-        val count = w * h
-
         val rangeIdx = fx.evalInt("channelRange", timeMs, 0).coerceIn(0, 6)
         val mHue = fx.eval("masterHue", timeMs, 0f)
         val mSat = fx.eval("masterSat", timeMs, 0f) / 100f
         val mLight = fx.eval("masterLight", timeMs, 0f) / 100f
         val colorize = fx.evalBool("colorize", timeMs, false)
+
+        // Fast-path no-op when neutral (zero overhead in large stacks like Crisp Warm HDR)
+        if (!colorize && abs(mHue) < 0.01f && abs(mSat) < 0.001f && abs(mLight) < 0.001f) {
+            return src.copy(Bitmap.Config.ARGB_8888, false)
+        }
+
+        val w = src.width
+        val h = src.height
+        val count = w * h
+
         val colHue = fx.eval("colorizeHue", timeMs, 150f)
         val colSat = (fx.eval("colorizeSat", timeMs, 55f) / 100f).coerceIn(0f, 1f)
         val colLight = (fx.eval("colorizeLight", timeMs, 0f) / 100f).coerceIn(-1f, 1f)
+
+        val redsOuterLo = fx.eval("redsRangeMin", timeMs, 315f)
+        val redsInnerLo = fx.eval("redsRangeCoreMin", timeMs, 345f)
+        val redsInnerHi = fx.eval("redsRangeCoreMax", timeMs, 15.0f)
+        val redsOuterHi = fx.eval("redsRangeMax", timeMs, 45.0f)
 
         val srcPx = IntArray(count)
         src.getPixels(srcPx, 0, w, 0, 0, w, h)
@@ -765,7 +1023,11 @@ object EffectProcessorLooksSapphire {
                 val rgb = hslToRgb(((colHue % 360f) + 360f) % 360f, colSat, l.coerceIn(0f, 1f))
                 outPx[i] = (a shl 24) or (rgb and 0xFFFFFF)
             } else {
-                val wMask = if (targetCenter < 0f) 1f else hueRangeWeight(hsl[0], targetCenter, 42f)
+                val wMask = when {
+                    targetCenter < 0f -> 1f
+                    rangeIdx == 1 -> redsTrapezoidWeight(hsl[0], redsOuterLo, redsInnerLo, redsInnerHi, redsOuterHi)
+                    else -> hueRangeWeight(hsl[0], targetCenter, 42f)
+                }
                 if (wMask <= 0.001f) {
                     outPx[i] = c
                 } else {
@@ -781,6 +1043,27 @@ object EffectProcessorLooksSapphire {
 
         return Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
             setPixels(outPx, 0, w, 0, 0, w, h)
+        }
+    }
+
+    private fun redsTrapezoidWeight(
+        hueDeg: Float,
+        outerLo: Float,
+        innerLo: Float,
+        innerHi: Float,
+        outerHi: Float
+    ): Float {
+        // Shift around 0° so wrap-around [315, 345, 15, 45] becomes linear [-45, -15, 15, 45]
+        val h = if (hueDeg > 180f) hueDeg - 360f else hueDeg
+        val oL = if (outerLo > 180f) outerLo - 360f else outerLo
+        val iL = if (innerLo > 180f) innerLo - 360f else innerLo
+        val iH = if (innerHi > 180f) innerHi - 360f else innerHi
+        val oH = if (outerHi > 180f) outerHi - 360f else outerHi
+        return when {
+            h in iL..iH -> 1f
+            h < oL || h > oH -> 0f
+            h < iL -> EffectProcessorAePro.smoothstep(oL, iL, h)
+            else -> 1f - EffectProcessorAePro.smoothstep(iH, oH, h)
         }
     }
 

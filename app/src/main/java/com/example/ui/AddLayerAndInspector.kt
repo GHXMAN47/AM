@@ -406,31 +406,74 @@ fun DockedLayerInspector(
                         else -> "Edit"
                     }
                 }
-                Surface(
-                    color = if (selected) EmeraldAccentContainer else StudioPanel,
-                    shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(1.dp, if (selected) EmeraldAccent else StudioOutlineSubtle),
-                    modifier = Modifier
-                        .clickable { viewModel.setInspectorTab(tab) }
-                        .testTag("inspector_tab_${tab.name}")
-                ) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Surface(
+                        color = if (selected) EmeraldAccentContainer else StudioPanel,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, if (selected) EmeraldAccent else StudioOutlineSubtle),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .clickable { viewModel.setInspectorTab(tab) }
+                            .testTag("inspector_tab_${tab.name}")
                     ) {
-                        Icon(
-                            imageVector = tabIcon,
-                            contentDescription = tabTitle,
-                            tint = if (selected) EmeraldAccent else StudioTextSecondary,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(Modifier.height(2.dp))
-                        Text(
-                            text = tabTitle,
-                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                            color = if (selected) EmeraldAccent else StudioTextSecondary,
-                            maxLines = 1
-                        )
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                        ) {
+                            Icon(
+                                imageVector = tabIcon,
+                                contentDescription = tabTitle,
+                                tint = if (selected) EmeraldAccent else StudioTextSecondary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                text = tabTitle,
+                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                color = if (selected) EmeraldAccent else StudioTextSecondary,
+                                maxLines = 1
+                            )
+                        }
+                    }
+
+                    // Dedicated "Presets" button positioned directly beside "Effects" for every layer type
+                    if (tab == InspectorTab.EFFECTS) {
+                        Surface(
+                            color = if (state.showPresetsSheet) EmeraldAccentContainer else StudioPanelElevated,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(
+                                1.dp,
+                                if (state.showPresetsSheet) EmeraldAccent else EmeraldAccent.copy(alpha = 0.55f)
+                            ),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .clickable { viewModel.setShowPresetsSheet(true) }
+                                .testTag("inspector_btn_presets")
+                        ) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.Center,
+                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.AutoAwesome,
+                                    contentDescription = "Presets",
+                                    tint = EmeraldAccent,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(Modifier.height(2.dp))
+                                Text(
+                                    text = "Presets",
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    ),
+                                    color = EmeraldAccent,
+                                    maxLines = 1
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -975,15 +1018,40 @@ private fun EffectsStackSection(
     playheadMs: Long,
     viewModel: StudioViewModel
 ) {
-    Button(
-        onClick = { viewModel.setShowEffectsBrowser(true) },
-        colors = ButtonDefaults.buttonColors(containerColor = EmeraldAccent, contentColor = StudioBackground),
-        shape = RoundedCornerShape(10.dp),
-        modifier = Modifier.fillMaxWidth().testTag("btn_add_effect")
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        Icon(Icons.Filled.AutoFixHigh, contentDescription = null, modifier = Modifier.size(18.dp))
-        Spacer(Modifier.width(6.dp))
-        Text("Add Effect (After Effects Pro + 12 Categories)", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+        Button(
+            onClick = { viewModel.setShowEffectsBrowser(true) },
+            colors = ButtonDefaults.buttonColors(containerColor = EmeraldAccent, contentColor = StudioBackground),
+            shape = RoundedCornerShape(10.dp),
+            modifier = Modifier
+                .weight(1.35f)
+                .heightIn(min = 48.dp)
+                .testTag("btn_add_effect")
+        ) {
+            Icon(Icons.Filled.AutoFixHigh, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(6.dp))
+            Text("Add Effect", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+        }
+        OutlinedButton(
+            onClick = { viewModel.setShowPresetsSheet(true) },
+            colors = ButtonDefaults.outlinedButtonColors(
+                containerColor = EmeraldAccentContainer,
+                contentColor = EmeraldAccent
+            ),
+            border = BorderStroke(1.dp, EmeraldAccent),
+            shape = RoundedCornerShape(10.dp),
+            modifier = Modifier
+                .weight(1f)
+                .heightIn(min = 48.dp)
+                .testTag("btn_effects_section_presets")
+        ) {
+            Icon(Icons.Filled.AutoAwesome, contentDescription = null, modifier = Modifier.size(17.dp))
+            Spacer(Modifier.width(5.dp))
+            Text("Presets", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+        }
     }
 
     if (layer.effects.isEmpty()) {
@@ -1069,10 +1137,129 @@ private fun EffectsStackSection(
 
                 if (fx.definitionId == "ae_text_explosion") {
                     Text(
-                        text = "QUICK 1-TAP PRESETS",
+                        text = "1-TAP EXPLOSION PRESETS",
                         style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp, fontWeight = FontWeight.Bold),
                         color = EmeraldAccent
                     )
+                    val flickerOn = fx.evalBool("flickerEnable", playheadMs, true)
+                    val isAnimatedExplosion = fx.params["progress"]?.isAnimated == true
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        val cleanActive = isAnimatedExplosion && !flickerOn
+                        val flickerActive = isAnimatedExplosion && flickerOn
+                        Surface(
+                            color = if (cleanActive) EmeraldAccentContainer else StudioBackground,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(
+                                width = if (cleanActive) 1.25.dp else 0.85.dp,
+                                color = if (cleanActive) EmeraldAccent else StudioOutline
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 52.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable {
+                                    viewModel.updateEffect(fx.id, true) { inst ->
+                                        com.example.engine.TextExplosionRenderer.buildCleanExplosionPreset(
+                                            inst = inst,
+                                            layerStartMs = layer.startTimeMs,
+                                            layerEndMs = layer.endTimeMs
+                                        )
+                                    }
+                                    viewModel.showSnackbar("Applied Clean Explosion (No Flicker)")
+                                }
+                                .testTag("fx_text_explosion_preset_clean")
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.AutoAwesome,
+                                        contentDescription = null,
+                                        tint = if (cleanActive) EmeraldAccent else StudioTextPrimary,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Text(
+                                        text = "Clean Explosion",
+                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                        color = if (cleanActive) EmeraldAccent else StudioTextPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Text(
+                                    text = "360° burst · drift · no flicker",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp),
+                                    color = StudioTextMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+
+                        Surface(
+                            color = if (flickerActive) EmeraldAccentContainer else StudioBackground,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(
+                                width = if (flickerActive) 1.25.dp else 0.85.dp,
+                                color = if (flickerActive) EmeraldAccent else StudioOutline
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 52.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable {
+                                    viewModel.updateEffect(fx.id, true) { inst ->
+                                        com.example.engine.TextExplosionRenderer.buildFlickerExplosionPreset(
+                                            inst = inst,
+                                            layerStartMs = layer.startTimeMs,
+                                            layerEndMs = layer.endTimeMs
+                                        )
+                                    }
+                                    viewModel.showSnackbar("Applied Flicker Explosion (Per-Char Flicker)")
+                                }
+                                .testTag("fx_text_explosion_preset_flicker")
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.Bolt,
+                                        contentDescription = null,
+                                        tint = if (flickerActive) EmeraldAccent else StudioTextPrimary,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Text(
+                                        text = "Flicker Explosion",
+                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                        color = if (flickerActive) EmeraldAccent else StudioTextPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Text(
+                                    text = "360° burst · per-char flicker",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp),
+                                    color = StudioTextMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+
                     val presetLabels = listOf(
                         "Radial Blast + Flicker",
                         "3D Camera Shatter",

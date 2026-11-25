@@ -120,20 +120,20 @@ fun DeepGlowInspectorSection(
             testTag = "fx_ae_deep_glow_blendMode"
         )
 
-        // 2. Radius (0..2000 — default 1000)
+        // 2. Radius (0..2000 — default 380)
         DeepGlowSlider(
             key = "radius",
             label = "Radius",
-            fallback = 1000f,
+            fallback = 380f,
             range = 0f..2000f,
             unit = "px"
         )
 
-        // 3. Exposure (0.00..5.00 — default 0.11)
+        // 3. Exposure (0.00..5.00 — default 0.45)
         DeepGlowSlider(
             key = "exposure",
             label = "Exposure",
-            fallback = 0.11f,
+            fallback = 0.45f,
             range = 0f..5f,
             unit = ""
         )

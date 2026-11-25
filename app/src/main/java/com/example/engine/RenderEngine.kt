@@ -1700,9 +1700,9 @@ class RenderEngine(
         }
         val deepGlowFx = layer.effects.firstOrNull { it.enabled && it.definitionId == "ae_deep_glow" }
         if (deepGlowFx != null) {
-            val dgRadius = deepGlowFx.eval("radius", timeMs, 1000f).coerceAtLeast(0f)
-            // Generous unclipped margin so 1000..2000px atmospheric halos dissolve smoothly with zero flat box borders
-            pad += (dgRadius * 0.42f * scale).coerceIn(110f * scale, 480f * scale)
+            val dgRadius = deepGlowFx.eval("radius", timeMs, 380f).coerceAtLeast(0f)
+            // Generous unclipped margin so silhouette-tracking glow dissolves seamlessly to 0% pure black
+            pad += (dgRadius * 0.48f * scale).coerceIn(110f * scale, 480f * scale)
         }
         // Generous padding for After Effects Pro drop shadows, Saber halos, S_Glow, Haze/Flare, and displacement
         if (layer.effects.any { it.enabled && it.definitionId in setOf("ae_drop_shadow", "ae_saber", "ae_turbulent_displace", "ae_s_glow", "ae_looks_haze_flare") }) {

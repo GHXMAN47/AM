@@ -41,6 +41,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import com.example.engine.ExportEngine
 import com.example.engine.ExportFormat
 import com.example.engine.ExportResult
+import com.example.engine.TwixtorVideoEngine
 import com.example.model.Project
 import com.example.model.ResolutionPreset
 import com.example.ui.theme.*
@@ -144,9 +145,14 @@ private fun ColumnScope.ExportConfigurationView(
     onExportXmlPackage: () -> Unit,
     onShareXmlPackage: () -> Unit = {}
 ) {
+    val hasTwixtorSmooth = remember(project.layers) {
+        TwixtorVideoEngine.hasActiveTwixtorSmoothClip(project)
+    }
     var selectedFormat by remember { mutableStateOf(ExportFormat.MP4_VIDEO) }
     var selectedResolution by remember { mutableStateOf(project.resolution) }
-    var selectedFps by remember { mutableIntStateOf(project.fps) }
+    var selectedFps by remember(hasTwixtorSmooth) {
+        mutableIntStateOf(if (hasTwixtorSmooth) maxOf(project.fps, 60) else project.fps)
+    }
     var quality by remember { mutableFloatStateOf(0.8f) }
     var settingsExpanded by remember { mutableStateOf(true) }
     var packageExpanded by remember { mutableStateOf(true) }
@@ -407,6 +413,12 @@ private fun ColumnScope.ExportConfigurationView(
                                             "GIF capped at 20 fps for smooth size",
                                             style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
                                             color = StudioTextMuted
+                                        )
+                                    } else if (selectedFormat == ExportFormat.MP4_VIDEO && hasTwixtorSmooth) {
+                                        Text(
+                                            "Twixtor Smooth · 60 fps optical flow",
+                                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp, fontWeight = FontWeight.SemiBold),
+                                            color = EmeraldAccent
                                         )
                                     }
                                 }

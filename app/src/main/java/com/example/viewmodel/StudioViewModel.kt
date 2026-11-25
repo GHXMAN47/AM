@@ -34,9 +34,9 @@ enum class StudioDestination {
 
 enum class DashboardTab {
     HOME,
-    TEMPLATES,
+    PRESETS,
     PROJECTS,
-    ELEMENTS
+    TEMPLATES
 }
 
 enum class PreviewQuality(val label: String, val shortLabel: String, val maxLongEdge: Int) {
@@ -87,6 +87,7 @@ data class StudioUiState(
     val showInspector: Boolean = false,
     val showAddLayerSheet: Boolean = false,
     val showEffectsBrowser: Boolean = false,
+    val showPresetsSheet: Boolean = false,
     val showExportDialog: Boolean = false,
     val showProjectSettings: Boolean = false,
     val showVectorDrawDialog: Boolean = false,
@@ -112,6 +113,12 @@ data class StudioUiState(
     val xmlImportBanner: String? = null,
     val exportState: ExportUiState = ExportUiState.Idle,
     val isSavingToGallery: Boolean = false,
+    val darkStudioVariant: Int = 0,
+    val defaultNewProjectFps: Int = 60,
+    val defaultNewProjectRes: ResolutionPreset = ResolutionPreset.RES_1080P,
+    val hardwareAccelEnabled: Boolean = true,
+    val showGridGuides: Boolean = false,
+    val autoSaveEnabled: Boolean = true,
     val snackbarMessage: String? = null
 ) {
     val editingGroup: LayerNode?
@@ -280,6 +287,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 showInspector = false,
                 showAddLayerSheet = false,
                 showEffectsBrowser = false,
+                showPresetsSheet = false,
                 showReplaceMediaType = null,
                 showExportDialog = false,
                 exportState = ExportUiState.Idle,
@@ -287,6 +295,46 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 easingTarget = null
             )
         }
+    }
+
+    fun toggleStudioThemeVariant() {
+        _uiState.update {
+            val next = if (it.darkStudioVariant == 0) 1 else 0
+            it.copy(
+                darkStudioVariant = next,
+                snackbarMessage = if (next == 0) "Theme: Dark Studio Matte" else "Theme: Pure Obsidian OLED"
+            )
+        }
+    }
+
+    fun setDefaultNewProjectFps(fps: Int) {
+        _uiState.update { it.copy(defaultNewProjectFps = fps, snackbarMessage = "Default FPS set to ${fps}fps") }
+    }
+
+    fun setDefaultNewProjectRes(res: ResolutionPreset) {
+        _uiState.update { it.copy(defaultNewProjectRes = res, snackbarMessage = "Default resolution set to ${res.label}") }
+    }
+
+    fun toggleHardwareAccel() {
+        _uiState.update {
+            val next = !it.hardwareAccelEnabled
+            it.copy(
+                hardwareAccelEnabled = next,
+                snackbarMessage = if (next) "GPU Acceleration enabled" else "Software render fallback enabled"
+            )
+        }
+    }
+
+    fun toggleGridGuides() {
+        _uiState.update { it.copy(showGridGuides = !it.showGridGuides) }
+    }
+
+    fun toggleAutoSave() {
+        _uiState.update { it.copy(autoSaveEnabled = !it.autoSaveEnabled) }
+    }
+
+    fun setShowPresetsSheet(show: Boolean) {
+        _uiState.update { it.copy(showPresetsSheet = show) }
     }
 
     fun createProject(
@@ -1037,20 +1085,17 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
         val t = _uiState.value.playheadMs
-        if (t <= layer.startTimeMs + 100L || t >= layer.endTimeMs - 100L) {
+        val parts = com.example.ui.TimelineContextOps.splitAtPlayhead(
+            layer = layer,
+            playheadMs = t,
+            cloneWithNewIds = ::cloneLayerWithNewIds
+        )
+        if (parts == null) {
             showSnackbar("Move playhead inside the layer to split")
             return
         }
-        val firstPart = layer.copy(endTimeMs = t)
-        val secondPart = cloneLayerWithNewIds(layer).copy(
-            name = "${layer.name} (2)",
-            startTimeMs = t,
-            endTimeMs = layer.endTimeMs,
-            mediaData = layer.mediaData?.let { md ->
-                md.copy(mediaTrimOffsetMs = md.mediaTrimOffsetMs + (t - layer.startTimeMs))
-            }
-        )
-        mutateCurrentLayers { list ->
+        val (firstPart, secondPart) = parts
+        mutateCurrentLayers(recordUndo = true) { list ->
             val idx = list.indexOfFirst { it.id == layer.id }
             if (idx < 0) list else {
                 val mutable = list.toMutableList()
@@ -1406,6 +1451,168 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         showSnackbar("Added ${definition.name}")
     }
 
+    /**
+     * Applies any 1-tap preset from [StudioPresetLibrary] (Text Animator, CC — including the exact
+     * 13-layer "Crisp Warm HDR" stack — or Shake) onto the currently selected layer with Undo support.
+     */
+    fun applyStudioPreset(preset: StudioPresetItem) {
+        val target = _uiState.value.primarySelectedLayer
+        if (target == null) {
+            showSnackbar("Select a layer on the timeline first")
+            return
+        }
+
+        // 1. Text Animator library preset
+        val textId = preset.textPresetId
+        if (textId != null) {
+            if (target.type != LayerType.TEXT) {
+                showSnackbar("Select a Text layer to apply ${preset.name}")
+                return
+            }
+            val textDef = TextPresetLibrary.byId(textId)
+            if (textDef == null) {
+                showSnackbar("Preset not found")
+                return
+            }
+            updateSelectedLayer(recordUndo = true) { layer ->
+                val curTd = layer.textData ?: TextLayerData()
+                val built = textDef.builder(layer.startTimeMs, 1)
+                layer.copy(
+                    textData = curTd.copy(
+                        enablePerChar3D = built.enablePerChar3D || curTd.enablePerChar3D,
+                        anchorGrouping = built.anchorGrouping,
+                        animators = built.animators
+                    )
+                )
+            }
+            _uiState.update {
+                it.copy(
+                    showPresetsSheet = false,
+                    activeInspectorTab = InspectorTab.CONTENT,
+                    showInspector = true
+                )
+            }
+            showSnackbar("Applied ${preset.name} to ${target.name}")
+            return
+        }
+
+        // 2. Effect-stack preset (CC, Shake, or Text Explosion)
+        val builder = preset.buildEffects ?: return
+        val newEffects = builder(target.startTimeMs, target.endTimeMs)
+        if (newEffects.isEmpty()) return
+
+        updateSelectedLayer(recordUndo = true) { layer ->
+            layer.copy(effects = layer.effects + newEffects)
+        }
+        _uiState.update {
+            it.copy(
+                showPresetsSheet = false,
+                activeInspectorTab = InspectorTab.EFFECTS,
+                showInspector = true
+            )
+        }
+        showSnackbar("Applied ${preset.name} (${newEffects.size} ${if (newEffects.size == 1) "effect" else "effects"})")
+    }
+
+    /**
+     * Opens a fresh starter composition pre-loaded with the selected preset from the Home Presets tab.
+     */
+    fun createProjectWithPreset(preset: StudioPresetItem) {
+        val isText = preset.category == StudioPresetCategory.TEXT_ANIMATOR
+        val project = if (isText) {
+            val baseLayer = LayerNode(
+                name = preset.name,
+                type = LayerType.TEXT,
+                startTimeMs = 0L,
+                endTimeMs = 5000L,
+                textData = TextLayerData(
+                    text = "AFTER EFFECTS",
+                    fontSize = 64f,
+                    bold = true,
+                    enablePerChar3D = true
+                ),
+                effects = preset.buildEffects?.invoke(0L, 5000L) ?: emptyList()
+            ).let { layer ->
+                val tid = preset.textPresetId
+                val tdef = tid?.let { TextPresetLibrary.byId(it) }
+                if (tdef != null) {
+                    val built = tdef.builder(0L, 1)
+                    layer.copy(
+                        textData = layer.textData?.copy(
+                            enablePerChar3D = built.enablePerChar3D,
+                            anchorGrouping = built.anchorGrouping,
+                            animators = built.animators
+                        )
+                    )
+                } else layer
+            }
+            Project(
+                name = "${preset.name} Comp",
+                aspectRatio = AspectRatioPreset.RATIO_9_16,
+                resolution = _uiState.value.defaultNewProjectRes,
+                fps = _uiState.value.defaultNewProjectFps,
+                background = BackgroundStyle.BLACK,
+                durationMs = 5000L,
+                layers = listOf(baseLayer)
+            )
+        } else {
+            val adjLayer = LayerNode(
+                name = "${preset.name} (Adj)",
+                type = LayerType.NULL_ADJUSTMENT,
+                startTimeMs = 0L,
+                endTimeMs = 5000L,
+                effects = preset.buildEffects?.invoke(0L, 5000L) ?: emptyList()
+            )
+            val heroTitle = LayerNode(
+                name = "Title",
+                type = LayerType.TEXT,
+                startTimeMs = 0L,
+                endTimeMs = 5000L,
+                textData = TextLayerData(
+                    text = preset.name.uppercase(),
+                    fontSize = 54f,
+                    bold = true
+                ),
+                fillStyle = FillStyle(primaryColor = AnimatedColorProperty(0xFFF3F4F8))
+            )
+            val backdropShape = LayerNode(
+                name = "Warm Backdrop",
+                type = LayerType.SHAPE,
+                startTimeMs = 0L,
+                endTimeMs = 5000L,
+                shapePreset = ShapePreset.ROUNDED_RECT,
+                baseWidth = 760f,
+                baseHeight = 760f,
+                fillStyle = FillStyle(primaryColor = AnimatedColorProperty(0xFF1F2430))
+            )
+            Project(
+                name = "${preset.name} Comp",
+                aspectRatio = AspectRatioPreset.RATIO_9_16,
+                resolution = _uiState.value.defaultNewProjectRes,
+                fps = _uiState.value.defaultNewProjectFps,
+                background = BackgroundStyle.BLACK,
+                durationMs = 5000L,
+                layers = listOf(adjLayer, heroTitle, backdropShape)
+            )
+        }
+
+        viewModelScope.launch {
+            repository.saveProject(project)
+            openProject(project)
+            val firstId = project.layers.firstOrNull()?.id
+            if (firstId != null) {
+                _uiState.update {
+                    it.copy(
+                        selectedLayerIds = setOf(firstId),
+                        activeInspectorTab = if (isText && preset.textPresetId != null) InspectorTab.CONTENT else InspectorTab.EFFECTS,
+                        showInspector = true
+                    )
+                }
+            }
+            showSnackbar("Loaded ${preset.name} preset")
+        }
+    }
+
     fun updateEffect(effectId: String, recordUndo: Boolean = false, updater: (EffectInstance) -> EffectInstance) {
         updateSelectedLayer(recordUndo = recordUndo) { layer ->
             layer.copy(effects = layer.effects.map { if (it.id == effectId) updater(it) else it })
@@ -1554,30 +1761,86 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun trimSelectedLayerToPlayhead(trimStart: Boolean) {
         val layer = _uiState.value.primarySelectedLayer ?: return
-        val t = _uiState.value.playheadMs
-        if (trimStart) {
-            if (t >= layer.endTimeMs - 150L) {
-                showSnackbar("Playhead must be before clip end")
-                return
-            }
-            val delta = (t - layer.startTimeMs).coerceAtLeast(0L)
-            updateSelectedLayer { l ->
-                l.copy(
-                    startTimeMs = t,
-                    mediaData = l.mediaData?.let { md ->
-                        md.copy(mediaTrimOffsetMs = (md.mediaTrimOffsetMs + (delta * md.speed).roundToLong()).coerceAtLeast(0L))
-                    }
-                )
-            }
-            showSnackbar("Trimmed clip start to playhead")
-        } else {
-            if (t <= layer.startTimeMs + 150L) {
-                showSnackbar("Playhead must be after clip start")
-                return
-            }
-            updateSelectedLayer { l -> l.copy(endTimeMs = t) }
-            showSnackbar("Trimmed clip end to playhead")
+        if (layer.locked) {
+            showSnackbar("Unlock layer to trim")
+            return
         }
+        val t = _uiState.value.playheadMs
+        val updated = if (trimStart) {
+            com.example.ui.TimelineContextOps.trimLeftToPlayhead(layer, t)
+        } else {
+            com.example.ui.TimelineContextOps.trimRightToPlayhead(layer, t)
+        }
+        if (updated == null) {
+            showSnackbar(if (trimStart) "Move playhead inside layer to trim left" else "Move playhead inside layer to trim right")
+            return
+        }
+        updateSelectedLayer(recordUndo = true) { updated }
+        showSnackbar(if (trimStart) "Trimmed start to playhead" else "Trimmed end to playhead")
+    }
+
+    fun extendSelectedLayerEdgeToPlayhead() {
+        val layer = _uiState.value.primarySelectedLayer ?: return
+        if (layer.locked) {
+            showSnackbar("Unlock layer to extend")
+            return
+        }
+        val t = _uiState.value.playheadMs
+        val result = com.example.ui.TimelineContextOps.extendEdgeToPlayhead(layer, t)
+        if (result == null) {
+            showSnackbar("Move playhead before or after layer to extend")
+            return
+        }
+        val (updated, extendedStart) = result
+        val groupId = _uiState.value.editingGroupId
+        mutateProject(recordUndo = true) { p ->
+            val nextLayers = if (groupId == null) {
+                p.layers.map { if (it.id == layer.id) updated else it }
+            } else {
+                p.layers.map { l ->
+                    if (l.id == groupId && l.type == LayerType.GROUP) {
+                        l.copy(children = l.children.map { if (it.id == layer.id) updated else it })
+                    } else l
+                }
+            }
+            p.copy(
+                durationMs = max(p.durationMs, updated.endTimeMs),
+                layers = nextLayers
+            )
+        }
+        showSnackbar(if (extendedStart) "Extended layer start to playhead" else "Extended layer end to playhead")
+    }
+
+    fun moveSelectedLayerToPlayhead() {
+        val layer = _uiState.value.primarySelectedLayer ?: return
+        if (layer.locked) {
+            showSnackbar("Unlock layer to move")
+            return
+        }
+        val t = _uiState.value.playheadMs
+        val result = com.example.ui.TimelineContextOps.moveLayerToPlayhead(layer, t)
+        if (result == null) {
+            showSnackbar("Layer is already aligned to playhead")
+            return
+        }
+        val (shifted, _) = result
+        val groupId = _uiState.value.editingGroupId
+        mutateProject(recordUndo = true) { p ->
+            val nextLayers = if (groupId == null) {
+                p.layers.map { if (it.id == layer.id) shifted else it }
+            } else {
+                p.layers.map { l ->
+                    if (l.id == groupId && l.type == LayerType.GROUP) {
+                        l.copy(children = l.children.map { if (it.id == layer.id) shifted else it })
+                    } else l
+                }
+            }
+            p.copy(
+                durationMs = max(p.durationMs, shifted.endTimeMs),
+                layers = nextLayers
+            )
+        }
+        showSnackbar("Moved layer to playhead")
     }
 
     fun flipSelectedMedia(horizontal: Boolean) {
@@ -2242,8 +2505,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     fun applyTwixtorSettings(
         speed: Float,
         smooth: Boolean,
-        useRamp: Boolean,
-        velocityCurve: AnimatedProperty
+        motionBlur: Boolean = true,
+        motionBlurAmount: Float = 0.50f,
+        useRamp: Boolean = false,
+        velocityCurve: AnimatedProperty = AnimatedProperty(speed * 100f)
     ) {
         val layer = _uiState.value.primarySelectedLayer
         if (layer == null || layer.type != LayerType.VIDEO || layer.mediaData == null) {
@@ -2252,6 +2517,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
         val md = layer.mediaData
         val clampedSpeed = speed.coerceIn(0.10f, 4.00f)
+        val clampedMbAmount = motionBlurAmount.coerceIn(0f, 1f)
         val rampActive = useRamp && velocityCurve.isAnimated
         val currentDurMs = (layer.endTimeMs - layer.startTimeMs).coerceAtLeast(250L)
         val newDurMs = TwixtorVideoEngine.computeAdjustedDurationMs(
@@ -2275,6 +2541,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         mediaData = curMd.copy(
                             speed = clampedSpeed,
                             twixtorSmooth = smooth,
+                            twixtorMotionBlur = motionBlur,
+                            twixtorMotionBlurAmount = clampedMbAmount,
                             useVelocityCurve = rampActive,
                             velocityCurve = cleanCurve,
                             timeRemapEnabled = false
@@ -2292,7 +2560,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             )
         }
         _uiState.update { it.copy(activeProToolModal = null, showProToolsDrawer = false) }
-        val smoothLabel = if (smooth) "Smooth ON" else "Smooth OFF"
+        val smoothLabel = when {
+            smooth && motionBlur -> "Smooth ON · Motion Blur ${(clampedMbAmount * 100f + 0.5f).toInt()}%"
+            smooth -> "Smooth ON"
+            else -> "Smooth OFF"
+        }
         val speedLabel = if (rampActive) "Speed Ramp (${velocityCurve.keyframes.size} KF)" else "${"%.2f".format(clampedSpeed)}x"
         showSnackbar("Twixtor applied: $speedLabel · $smoothLabel")
         requestPreviewRender()

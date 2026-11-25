@@ -1,6 +1,7 @@
 <resources>
     <string name="app_name">After Effects</string>
     <string name="nav_home">Home</string>
+    <string name="nav_presets">Presets</string>
     <string name="nav_templates">Templates</string>
     <string name="nav_projects">Projects</string>
     <string name="nav_create">Create</string>

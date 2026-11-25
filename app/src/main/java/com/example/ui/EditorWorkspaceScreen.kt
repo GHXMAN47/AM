@@ -104,6 +104,7 @@ fun EditorWorkspaceScreen(
             state.showExportDialog -> if (state.exportState !is com.example.viewmodel.ExportUiState.Running) viewModel.setShowExportDialog(false) else viewModel.cancelExport()
             state.easingTarget != null -> viewModel.closeEasingEditor()
             state.showEffectsBrowser -> viewModel.setShowEffectsBrowser(false)
+            state.showPresetsSheet -> viewModel.setShowPresetsSheet(false)
             state.showReplaceMediaType != null -> viewModel.closeReplaceMediaBrowser()
             state.showAddLayerSheet -> viewModel.setShowAddLayerSheet(false)
             state.showInspector -> viewModel.setShowInspector(false)
@@ -291,6 +292,26 @@ fun EditorWorkspaceScreen(
                             isFullscreenPreview = true
                         }
                     }
+                )
+
+                // 3A. CONTEXT-AWARE TIMELINE TRIM / SPLIT / EXTEND / MOVE ACTION BAR (when layer selected)
+                TimelineContextActionBar(
+                    selectedLayer = if (!state.showInspector) state.primarySelectedLayer else null,
+                    playheadMs = state.playheadMs,
+                    onOpenSettingsOrSpeed = {
+                        val sel = state.primarySelectedLayer
+                        if (sel?.type == LayerType.VIDEO) {
+                            viewModel.openProToolModal(ProToolModal.TWIXTOR)
+                        } else if (sel != null) {
+                            viewModel.setInspectorTab(com.example.viewmodel.InspectorTab.CONTENT)
+                            viewModel.setShowInspector(true)
+                        }
+                    },
+                    onTrimLeftToPlayhead = { viewModel.trimSelectedLayerToPlayhead(trimStart = true) },
+                    onSplitAtPlayhead = { viewModel.splitSelectedAtPlayhead() },
+                    onTrimRightToPlayhead = { viewModel.trimSelectedLayerToPlayhead(trimStart = false) },
+                    onExtendEdgeToPlayhead = { viewModel.extendSelectedLayerEdgeToPlayhead() },
+                    onMoveLayerToPlayhead = { viewModel.moveSelectedLayerToPlayhead() }
                 )
 
                 // 3B. EDIT GROUP BREADCRUMB BAR (when drilling into a Group's child layers)
@@ -506,6 +527,14 @@ fun EditorWorkspaceScreen(
     }
 
     // MODALS & SHEETS
+    if (state.showPresetsSheet) {
+        EditorPresetsBottomSheet(
+            targetLayer = state.primarySelectedLayer,
+            onDismiss = { viewModel.setShowPresetsSheet(false) },
+            onApplyPreset = { preset -> viewModel.applyStudioPreset(preset) }
+        )
+    }
+
     if (state.showAddLayerSheet) {
         AddLayerModalSheet(
             elements = state.elements,
@@ -617,8 +646,8 @@ fun EditorWorkspaceScreen(
             onApplyReverseKf = { scope, rangeOnly, rStart, rEnd ->
                 viewModel.reverseSelectedKeyframes(scope, rangeOnly, rStart, rEnd)
             },
-            onApplyTwixtor = { speed, smooth, useRamp, curve ->
-                viewModel.applyTwixtorSettings(speed, smooth, useRamp, curve)
+            onApplyTwixtor = { speed, smooth, motionBlur, motionBlurAmount, useRamp, curve ->
+                viewModel.applyTwixtorSettings(speed, smooth, motionBlur, motionBlurAmount, useRamp, curve)
             }
         )
     }
