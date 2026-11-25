@@ -57,7 +57,9 @@ object ProDeepGlowRenderer {
         src: Bitmap,
         fx: EffectInstance,
         timeMs: Long,
-        scaleToProject: Float = 1f
+        scaleToProject: Float = 1f,
+        interactiveFastPath: Boolean = false,
+        isExport: Boolean = false
     ): Bitmap {
         val w = src.width
         val h = src.height
@@ -74,6 +76,27 @@ object ProDeepGlowRenderer {
         val tintColor = fx.evalColor("tintColor", 0xFF00E676).toInt()
         val sourceOpacityPct = fx.eval("sourceOpacity", timeMs, 100f).coerceIn(0f, 100f)
         val unmult = fx.evalBool("unmult", timeMs, true)
+
+        if (!isExport && max(w, h) > 180) {
+            return processFastPreview(
+                src = src,
+                w = w,
+                h = h,
+                blendMode = blendMode,
+                radiusParam = radiusParam,
+                scaleToProject = scaleToProject,
+                exposure = exposure,
+                thresholdPct = thresholdPct,
+                aspectRatio = aspectRatio,
+                enableAngle = enableAngle,
+                angleDeg = angleDeg,
+                tintMode = tintMode,
+                tintColorArgb = tintColor,
+                sourceOpacityPct = sourceOpacityPct,
+                unmult = unmult,
+                interactiveFastPath = interactiveFastPath
+            )
+        }
 
         val srcPx = IntArray(w * h)
         src.getPixels(srcPx, 0, w, 0, 0, w, h)
@@ -102,6 +125,110 @@ object ProDeepGlowRenderer {
     }
 
     /**
+     * Real-time preview fast path: computes the multi-scale linear-light glow field at compact
+     * downsampled resolution (160px scrubbing/playback, 240px paused) and composites it over the
+     * full-res source layer using hardware-accelerated Canvas filtering & PorterDuff blending.
+     */
+    private fun processFastPreview(
+        src: Bitmap,
+        w: Int,
+        h: Int,
+        blendMode: Int,
+        radiusParam: Float,
+        scaleToProject: Float,
+        exposure: Float,
+        thresholdPct: Float,
+        aspectRatio: Float,
+        enableAngle: Boolean,
+        angleDeg: Float,
+        tintMode: Int,
+        tintColorArgb: Int,
+        sourceOpacityPct: Float,
+        unmult: Boolean,
+        interactiveFastPath: Boolean
+    ): Bitmap {
+        val maxDim = max(w, h)
+        val previewCap = if (interactiveFastPath) 160 else 240
+        val downScale = (previewCap.toFloat() / maxDim.toFloat()).coerceAtMost(1f)
+        val sw = (w * downScale).roundToInt().coerceAtLeast(16)
+        val sh = (h * downScale).roundToInt().coerceAtLeast(16)
+
+        val smallSrc = Bitmap.createScaledBitmap(src, sw, sh, true)
+        val smallPx = IntArray(sw * sh)
+        smallSrc.getPixels(smallPx, 0, sw, 0, 0, sw, sh)
+        if (smallSrc !== src && !smallSrc.isRecycled) smallSrc.recycle()
+
+        // Extract pure glow layer (sourceOpacity = 0) at compact pyramid grid
+        val glowOnlyPx = processPixels(
+            srcPx = smallPx,
+            w = sw,
+            h = sh,
+            blendMode = 0,
+            radiusParam = radiusParam,
+            scaleToProject = scaleToProject * downScale,
+            exposure = exposure,
+            thresholdPct = thresholdPct,
+            aspectRatio = aspectRatio,
+            enableAngle = enableAngle,
+            angleDeg = angleDeg,
+            tintMode = tintMode,
+            tintColorArgb = tintColorArgb,
+            sourceOpacityPct = 0f,
+            unmult = unmult,
+            maxWorkDimOverride = previewCap,
+            maxMipLevelsOverride = if (interactiveFastPath) 4 else 5,
+            blurPassesOverride = if (interactiveFastPath) 2 else 3
+        )
+
+        val glowBmp = Bitmap.createBitmap(sw, sh, Bitmap.Config.ARGB_8888)
+        glowBmp.setPixels(glowOnlyPx, 0, sw, 0, 0, sw, sh)
+
+        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val canvas = android.graphics.Canvas(out)
+        val dstRect = android.graphics.Rect(0, 0, w, h)
+        val filterPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG or android.graphics.Paint.FILTER_BITMAP_FLAG)
+        val srcAlphaInt = ((sourceOpacityPct / 100f).coerceIn(0f, 1f) * 255f).roundToInt().coerceIn(0, 255)
+        val srcPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG or android.graphics.Paint.FILTER_BITMAP_FLAG).apply {
+            alpha = srcAlphaInt
+        }
+
+        when (blendMode) {
+            1 -> { // Add: behind + source + additive over bloom
+                canvas.drawBitmap(glowBmp, null, dstRect, filterPaint)
+                if (srcAlphaInt > 0) canvas.drawBitmap(src, 0f, 0f, srcPaint)
+                val overPaint = android.graphics.Paint(filterPaint).apply {
+                    alpha = 122
+                    xfermode = android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.ADD)
+                }
+                canvas.drawBitmap(glowBmp, null, dstRect, overPaint)
+            }
+            2 -> { // Normal
+                if (srcAlphaInt > 0) canvas.drawBitmap(src, 0f, 0f, srcPaint)
+                canvas.drawBitmap(glowBmp, null, dstRect, filterPaint)
+            }
+            3 -> { // Lighten
+                if (srcAlphaInt > 0) canvas.drawBitmap(src, 0f, 0f, srcPaint)
+                val lightenPaint = android.graphics.Paint(filterPaint).apply {
+                    xfermode = android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.LIGHTEN)
+                }
+                canvas.drawBitmap(glowBmp, null, dstRect, lightenPaint)
+            }
+            else -> { // Screen (default): behind + source + optical screen over bloom
+                canvas.drawBitmap(glowBmp, null, dstRect, filterPaint)
+                if (srcAlphaInt > 0) canvas.drawBitmap(src, 0f, 0f, srcPaint)
+                val overPaint = android.graphics.Paint(filterPaint).apply {
+                    alpha = 96
+                    xfermode = android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.SCREEN)
+                }
+                canvas.drawBitmap(glowBmp, null, dstRect, overPaint)
+            }
+        }
+
+        if (!glowBmp.isRecycled) glowBmp.recycle()
+        return out
+    }
+
+    /**
      * Pure CPU ARGB pixel pipeline (Dispatchers.Default safe, zero Android native dependencies,
      * directly unit-testable on JVM).
      */
@@ -120,7 +247,10 @@ object ProDeepGlowRenderer {
         tintMode: Int,
         tintColorArgb: Int,
         sourceOpacityPct: Float,
-        unmult: Boolean
+        unmult: Boolean,
+        maxWorkDimOverride: Int? = null,
+        maxMipLevelsOverride: Int = MAX_MIP_LEVELS,
+        blurPassesOverride: Int = 3
     ): IntArray {
         val totalPx = w * h
         val srcOpacity = (sourceOpacityPct / 100f).coerceIn(0f, 1f)
@@ -164,7 +294,7 @@ object ProDeepGlowRenderer {
         }
 
         // Step 1: High-Precision Working Grid preserving fine letter stroke silhouette
-        val maxWorkDim = if (max(w, h) >= 1200) 512 else 400
+        val maxWorkDim = maxWorkDimOverride ?: if (max(w, h) >= 1200) 512 else 400
         val workScale = if (max(w, h) > maxWorkDim) maxWorkDim.toFloat() / max(w, h) else 1f
         val bw = (w * workScale).roundToInt().coerceAtLeast(16)
         val bh = (h * workScale).roundToInt().coerceAtLeast(16)
@@ -293,11 +423,13 @@ object ProDeepGlowRenderer {
         val rxMul = sqrt(aspectRatio)
         val ryMul = 1f / rxMul
 
-        val levelWidths = IntArray(MAX_MIP_LEVELS)
-        val levelHeights = IntArray(MAX_MIP_LEVELS)
-        val pyrR = arrayOfNulls<FloatArray>(MAX_MIP_LEVELS)
-        val pyrG = arrayOfNulls<FloatArray>(MAX_MIP_LEVELS)
-        val pyrB = arrayOfNulls<FloatArray>(MAX_MIP_LEVELS)
+        val mipLimit = maxMipLevelsOverride.coerceIn(2, MAX_MIP_LEVELS)
+        val blurPasses = blurPassesOverride.coerceIn(1, 3)
+        val levelWidths = IntArray(mipLimit)
+        val levelHeights = IntArray(mipLimit)
+        val pyrR = arrayOfNulls<FloatArray>(mipLimit)
+        val pyrG = arrayOfNulls<FloatArray>(mipLimit)
+        val pyrB = arrayOfNulls<FloatArray>(mipLimit)
 
         var curW = gw
         var curH = gh
@@ -306,7 +438,7 @@ object ProDeepGlowRenderer {
         var downB = l0B
         var actualLevels = 0
 
-        for (k in 0 until MAX_MIP_LEVELS) {
+        for (k in 0 until mipLimit) {
             if (k > 0) {
                 val nextW = (curW + 1) / 2
                 val nextH = (curH + 1) / 2
@@ -319,7 +451,7 @@ object ProDeepGlowRenderer {
                 curH = nextH
             }
 
-            // Modest separable 3-pass Gaussian kernel per mip octave preserves exact letter/object contours
+            // Modest separable Gaussian kernel per mip octave preserves exact letter/object contours
             val baseK = when (k) {
                 0 -> 1.0f + 0.25f * min(rNorm, 1.2f)
                 1 -> 1.15f + 0.45f * min(rNorm, 1.5f)
@@ -335,7 +467,7 @@ object ProDeepGlowRenderer {
             val bG = downG.copyOf()
             val bB = downB.copyOf()
             val tmp = obtainScratchTmp(curW * curH)
-            repeat(3) {
+            repeat(blurPasses) {
                 boxBlurFloatZeroPad(bR, tmp, curW, curH, rx, ry)
                 boxBlurFloatZeroPad(bG, tmp, curW, curH, rx, ry)
                 boxBlurFloatZeroPad(bB, tmp, curW, curH, rx, ry)

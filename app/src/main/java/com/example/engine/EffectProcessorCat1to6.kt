@@ -60,7 +60,7 @@ object EffectProcessorCat1to6 {
             "replace_color" -> applyReplaceColor(src, fx.colorValue.toInt(), fx.eval("sourceHue", timeMs, 140f), fx.eval("threshold", timeMs, 0.25f))
             "glow" -> applyGlow(src, fx.eval("radius", timeMs, 16f).toInt(), fx.eval("intensity", timeMs, 0.8f), fx.colorValue.toInt())
             "rays" -> applyRays(src, fx.eval("length", timeMs, 0.45f), fx.eval("intensity", timeMs, 0.7f), fx.eval("centerX", timeMs, 0f), fx.eval("centerY", timeMs, -0.3f))
-            "vignette" -> applyVignette(src, fx.eval("size", timeMs, 0.7f), fx.eval("strength", timeMs, 0.65f))
+            "vignette" -> applyVignette(src, fx.eval("size", timeMs, 0.7f), fx.eval("strength", timeMs, 0.65f), fx.eval("cinematicBars", timeMs, 0f))
             "highlight_shadow" -> applyHighlightShadow(src, fx.eval("highlights", timeMs, 0.2f), fx.eval("shadows", timeMs, 0.25f))
             "posterize" -> applyPosterize(src, fx.eval("levels", timeMs, 5f).toInt())
             "threshold" -> applyThreshold(src, fx.eval("cutoff", timeMs, 0.5f))
@@ -339,15 +339,21 @@ object EffectProcessorCat1to6 {
     private fun applySharpen(src: Bitmap, strength: Float): Bitmap {
         val blurred = EffectProcessorCore.fastBoxBlur(src, 2, passes = 1)
         val w = src.width; val h = src.height
-        val sPx = IntArray(w * h); val bPx = IntArray(w * h)
+        val sPx = EffectProcessorCore.obtainScratchIntA(w * h)
+        val bPx = EffectProcessorCore.obtainScratchIntB(w * h)
         src.getPixels(sPx, 0, w, 0, 0, w, h)
         blurred.getPixels(bPx, 0, w, 0, 0, w, h)
-        for (i in sPx.indices) {
+        val count = w * h
+        for (i in 0 until count) {
             val sc = sPx[i]; val bc = bPx[i]
             val a = (sc ushr 24) and 0xFF
-            val r = (((sc ushr 16) and 0xFF) + (((sc ushr 16) and 0xFF) - ((bc ushr 16) and 0xFF)) * strength).toInt().coerceIn(0, 255)
-            val g = (((sc ushr 8) and 0xFF) + (((sc ushr 8) and 0xFF) - ((bc ushr 8) and 0xFF)) * strength).toInt().coerceIn(0, 255)
-            val b = ((sc and 0xFF) + ((sc and 0xFF) - (bc and 0xFF)) * strength).toInt().coerceIn(0, 255)
+            if (a == 0) continue
+            val sr = (sc ushr 16) and 0xFF
+            val sg = (sc ushr 8) and 0xFF
+            val sb = sc and 0xFF
+            val r = FilmicToneMath.clampSharpenOvershoot(sr, (sr - ((bc ushr 16) and 0xFF)) * strength)
+            val g = FilmicToneMath.clampSharpenOvershoot(sg, (sg - ((bc ushr 8) and 0xFF)) * strength)
+            val b = FilmicToneMath.clampSharpenOvershoot(sb, (sb - (bc and 0xFF)) * strength)
             sPx[i] = (a shl 24) or (r shl 16) or (g shl 8) or b
         }
         if (blurred !== src) blurred.recycle()
@@ -368,10 +374,13 @@ object EffectProcessorCat1to6 {
     // ---------- 3. COLOR & LIGHT Implementations ----------
 
     private fun applyExposureGamma(src: Bitmap, exposure: Float, gamma: Float, offset: Float): Bitmap {
-        val mult = 2f.pow(exposure)
-        val invGamma = 1f / gamma.coerceIn(0.15f, 3f)
         val lut = IntArray(256) { i ->
-            val v = ((i / 255f) * mult + offset).coerceIn(0f, 1f).pow(invGamma)
+            val v = FilmicToneMath.applyFilmicExposureAndGamma(
+                value01 = i / 255f,
+                exposureEv = exposure,
+                gamma = gamma,
+                offset = offset
+            )
             (v * 255f).toInt().coerceIn(0, 255)
         }
         return EffectProcessorCore.transformPixels(src) { _, _, _, _, px ->
@@ -494,17 +503,28 @@ object EffectProcessorCat1to6 {
     }
 
     private fun applyGlow(src: Bitmap, radius: Int, intensity: Float, glowColor: Int): Bitmap {
-        val blurred = EffectProcessorCore.fastBoxBlur(src, radius.coerceIn(2, 26), passes = 2)
-        val out = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
+        val w = src.width
+        val h = src.height
+        val safeIntensity = intensity.coerceIn(0f, 1.5f)
+        if (safeIntensity <= 0.01f || radius <= 0) return src.copy(Bitmap.Config.ARGB_8888, false)
+
+        // Fast 1/4-scale pyramid downsample bloom with Screen blend so highlights glow softly without blowing out
+        val dw = (w / 4).coerceAtLeast(16)
+        val dh = (h / 4).coerceAtLeast(16)
+        val down = Bitmap.createScaledBitmap(src, dw, dh, true)
+        val blurred = EffectProcessorCore.fastBoxBlur(down, (radius / 2).coerceIn(2, 18), passes = 2)
+        if (blurred !== down) down.recycle()
+
+        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         val c = Canvas(out)
         c.drawBitmap(src, 0f, 0f, null)
-        val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            xfermode = PorterDuffXfermode(PorterDuff.Mode.ADD)
-            alpha = (intensity.coerceIn(0f, 1.5f) * 180f).toInt().coerceIn(0, 255)
+        val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+            xfermode = PorterDuffXfermode(PorterDuff.Mode.SCREEN)
+            alpha = (safeIntensity * 165f).toInt().coerceIn(0, 235)
             colorFilter = PorterDuffColorFilter(glowColor, PorterDuff.Mode.MULTIPLY)
         }
-        c.drawBitmap(blurred, 0f, 0f, glowPaint)
-        if (blurred !== src) blurred.recycle()
+        c.drawBitmap(blurred, null, Rect(0, 0, w, h), glowPaint)
+        blurred.recycle()
         return out
     }
 
@@ -529,24 +549,70 @@ object EffectProcessorCat1to6 {
         return out
     }
 
-    private fun applyVignette(src: Bitmap, size: Float, strength: Float): Bitmap {
+    private fun applyVignette(src: Bitmap, size: Float, strength: Float, cinematicBars: Float = 0f): Bitmap {
+        val str = strength.coerceIn(0f, 1f)
+        if (str <= 0.005f) return src.copy(Bitmap.Config.ARGB_8888, false)
         val out = src.copy(Bitmap.Config.ARGB_8888, true)
         val c = Canvas(out)
-        val rad = max(src.width, src.height) * size.coerceIn(0.2f, 1.4f) * 0.7f
-        val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            shader = RadialGradient(
-                src.width / 2f, src.height / 2f, rad.coerceAtLeast(10f),
-                intArrayOf(Color.TRANSPARENT, Color.argb((strength.coerceIn(0f, 1f) * 235).toInt(), 0, 0, 0)),
-                floatArrayOf(0.45f, 1f),
-                Shader.TileMode.CLAMP
-            )
+        val w = src.width.toFloat()
+        val h = src.height.toFloat()
+        if (cinematicBars >= 0.5f) {
+            // Soft top & bottom cinematic matte vignette bars + gentle warm-shadow corner roll-off
+            val barAlpha = (str * 195f).toInt().coerceIn(0, 225)
+            val midAlpha = (str * 72f).toInt().coerceIn(0, 120)
+            val topSpan = (h * (0.14f + (1f - size.coerceIn(0.2f, 1.0f)) * 0.16f)).coerceIn(8f, h * 0.42f)
+            val topPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                shader = LinearGradient(
+                    0f, 0f, 0f, topSpan,
+                    intArrayOf(Color.argb(barAlpha, 8, 7, 6), Color.argb(midAlpha, 8, 7, 6), Color.TRANSPARENT),
+                    floatArrayOf(0f, 0.45f, 1f),
+                    Shader.TileMode.CLAMP
+                )
+            }
+            c.drawRect(0f, 0f, w, topSpan, topPaint)
+
+            val botPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                shader = LinearGradient(
+                    0f, h, 0f, h - topSpan,
+                    intArrayOf(Color.argb(barAlpha, 8, 7, 6), Color.argb(midAlpha, 8, 7, 6), Color.TRANSPARENT),
+                    floatArrayOf(0f, 0.45f, 1f),
+                    Shader.TileMode.CLAMP
+                )
+            }
+            c.drawRect(0f, h - topSpan, w, h, botPaint)
         }
-        c.drawRect(0f, 0f, src.width.toFloat(), src.height.toFloat(), p)
+        val rad = max(w, h) * size.coerceIn(0.2f, 1.4f) * 0.72f
+        val radAlpha = ((if (cinematicBars >= 0.5f) str * 0.45f else str) * 230f).toInt().coerceIn(0, 235)
+        if (radAlpha > 2) {
+            val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                shader = RadialGradient(
+                    w / 2f, h / 2f, rad.coerceAtLeast(10f),
+                    intArrayOf(Color.TRANSPARENT, Color.argb(radAlpha, 6, 5, 5)),
+                    floatArrayOf(0.48f, 1f),
+                    Shader.TileMode.CLAMP
+                )
+            }
+            c.drawRect(0f, 0f, w, h, p)
+        }
         return out
     }
 
-    private fun applyHighlightShadow(src: Bitmap, highlights: Float, shadows: Float): Bitmap =
-        applyCurves(src, shadows * 0.45f, 0f, highlights * 0.45f)
+    private fun applyHighlightShadow(src: Bitmap, highlights: Float, shadows: Float): Bitmap {
+        val hi = highlights.coerceIn(-1f, 1f)
+        val sh = shadows.coerceIn(-1f, 1f)
+        return EffectProcessorCore.transformPixels(src) { _, _, _, _, px ->
+            val a = (px ushr 24) and 0xFF
+            if (a == 0) return@transformPixels px
+            val r = ((px ushr 16) and 0xFF) / 255f
+            val g = ((px ushr 8) and 0xFF) / 255f
+            val b = (px and 0xFF) / 255f
+            val lum = 0.2126f * r + 0.7152f * g + 0.0722f * b
+            val nr = FilmicToneMath.applyFilmicHighlightsShadows(r, lum, hi, sh)
+            val ng = FilmicToneMath.applyFilmicHighlightsShadows(g, lum, hi, sh)
+            val nb = FilmicToneMath.applyFilmicHighlightsShadows(b, lum, hi, sh)
+            (a shl 24) or ((nr * 255f).toInt().coerceIn(0, 255) shl 16) or ((ng * 255f).toInt().coerceIn(0, 255) shl 8) or (nb * 255f).toInt().coerceIn(0, 255)
+        }
+    }
 
     private fun applyPosterize(src: Bitmap, levels: Int): Bitmap {
         val lv = levels.coerceIn(2, 16)

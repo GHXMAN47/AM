@@ -19,6 +19,7 @@ import androidx.compose.material3.Snackbar
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -26,8 +27,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.engine.ExportForegroundService
 import com.example.model.Project
 import com.example.ui.CreateProjectScreen
 import com.example.ui.DashboardHostScreen
@@ -43,10 +48,18 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
+data class PendingExportReopen(
+    val projectId: String?,
+    val eventId: Long = System.nanoTime()
+)
+
 class MainActivity : ComponentActivity() {
 
     private val _incomingXmlUri = MutableStateFlow<Uri?>(null)
     val incomingXmlUri: StateFlow<Uri?> = _incomingXmlUri.asStateFlow()
+
+    private val _openExportRequest = MutableStateFlow<PendingExportReopen?>(null)
+    val openExportRequest: StateFlow<PendingExportReopen?> = _openExportRequest.asStateFlow()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -59,7 +72,9 @@ class MainActivity : ComponentActivity() {
             AfterEffectsStudioTheme {
                 AfterEffectsAppRoot(
                     incomingXmlUriFlow = incomingXmlUri,
-                    onConsumeIncomingXmlUri = { _incomingXmlUri.value = null }
+                    onConsumeIncomingXmlUri = { _incomingXmlUri.value = null },
+                    openExportRequestFlow = openExportRequest,
+                    onConsumeOpenExportRequest = { _openExportRequest.value = null }
                 )
             }
         }
@@ -73,6 +88,11 @@ class MainActivity : ComponentActivity() {
 
     private fun handleIncomingIntent(intent: Intent?) {
         if (intent == null) return
+        if (intent.getBooleanExtra(ExportForegroundService.EXTRA_OPEN_EXPORT, false)) {
+            val projId = intent.getStringExtra(ExportForegroundService.EXTRA_EXPORT_PROJECT_ID)
+            _openExportRequest.value = PendingExportReopen(projectId = projId)
+            intent.removeExtra(ExportForegroundService.EXTRA_OPEN_EXPORT)
+        }
         val uri: Uri? = when (intent.action) {
             Intent.ACTION_VIEW -> intent.data
             Intent.ACTION_SEND -> {
@@ -95,11 +115,15 @@ class MainActivity : ComponentActivity() {
 fun AfterEffectsAppRoot(
     incomingXmlUriFlow: StateFlow<Uri?>,
     onConsumeIncomingXmlUri: () -> Unit,
+    openExportRequestFlow: StateFlow<PendingExportReopen?> = MutableStateFlow(null),
+    onConsumeOpenExportRequest: () -> Unit = {},
     viewModel: StudioViewModel = viewModel()
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val pendingIncomingXml by incomingXmlUriFlow.collectAsStateWithLifecycle()
+    val pendingOpenExport by openExportRequestFlow.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
     var pendingXmlExportProject by remember { mutableStateOf<Project?>(null) }
 
@@ -107,6 +131,24 @@ fun AfterEffectsAppRoot(
         val uri = pendingIncomingXml ?: return@LaunchedEffect
         viewModel.importProjectPackageFromUri(uri)
         onConsumeIncomingXmlUri()
+    }
+
+    // Reopen Export screen when user taps the ongoing or completed export notification
+    LaunchedEffect(pendingOpenExport) {
+        val req = pendingOpenExport ?: return@LaunchedEffect
+        viewModel.syncAndOpenExportScreen(projectIdHint = req.projectId, onlyIfActiveOrUnseen = false)
+        onConsumeOpenExportRequest()
+    }
+
+    // Sync Export screen automatically when returning to the app while exporting or after background completion
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                viewModel.syncAndOpenExportScreen(onlyIfActiveOrUnseen = true)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     LaunchedEffect(state.snackbarMessage) {

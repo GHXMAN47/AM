@@ -160,13 +160,13 @@ class MediaCache(private val context: Context) {
             return seqBmp
         }
 
-        // 2. Fallback to MediaMetadataRetriever OPTION_CLOSEST (never keyframe-only primary)
+        // 2. Fallback to MediaMetadataRetriever OPTION_CLOSEST (never keyframe-snapping SYNC options)
         val timeUs = (bucketMs * 1000L).coerceIn(0L, safeMaxMs * 1000L)
         val raw = decodeFrameWithPooledRetriever(
             uriString = uriString,
             timeUs = timeUs,
             primaryOption = MediaMetadataRetriever.OPTION_CLOSEST,
-            fallbackOption = MediaMetadataRetriever.OPTION_PREVIOUS_SYNC
+            fallbackOption = MediaMetadataRetriever.OPTION_CLOSEST
         ) ?: return previewLastValidFrames[uriString]?.takeIf { !it.isRecycled }
 
         val normalized = normalizeVideoFrame(raw, info, clampedMax)
@@ -206,7 +206,7 @@ class MediaCache(private val context: Context) {
             uriString = uriString,
             timeUs = timeUs,
             primaryOption = MediaMetadataRetriever.OPTION_CLOSEST,
-            fallbackOption = MediaMetadataRetriever.OPTION_PREVIOUS_SYNC
+            fallbackOption = MediaMetadataRetriever.OPTION_CLOSEST
         ) ?: return previewLastValidFrames[uriString]?.takeIf { !it.isRecycled }
 
         val normalized = normalizeVideoFrame(raw, info, clampedMax)
@@ -267,22 +267,20 @@ class MediaCache(private val context: Context) {
                         )
                     }
 
-                    // Exact continuous floating-point sub-frame blend factor alpha in [0, 1]
-                    val spanUs = (validB.ptsUs - slotA.ptsUs).toDouble()
-                    val alpha = if (spanUs > 100.0) {
-                        ((clampedTargetUs - slotA.ptsUs.toDouble()) / spanUs).toFloat().coerceIn(0f, 1f)
-                    } else {
-                        val frameDurUs = decoder.frameDurationUs.coerceAtLeast(1_000.0)
-                        val exactFrame = clampedTargetUs / frameDurUs
-                        (exactFrame - floor(exactFrame)).toFloat().coerceIn(0f, 1f)
-                    }
+                    // Exact continuous floating-point sub-frame blend factor alpha = (target - ptsA) / (ptsB - ptsA) in [0, 1]
+                    val alpha = SequentialVideoDecoder.computeBracketAlpha(
+                        targetSourceTimeUs = clampedTargetUs,
+                        ptsAUs = slotA.ptsUs,
+                        ptsBUs = validB.ptsUs,
+                        fallbackFrameDurUs = decoder.frameDurationUs
+                    )
 
-                    if (alpha < 0.004f && !motionBlurEnabled) {
+                    if (alpha <= 0.0005f && !motionBlurEnabled) {
                         return@withBracketingSlots SequentialVideoDecoder.copyPixelsToPooledBitmap(
                             slotA.pixels, slotA.width, slotA.height
                         )
                     }
-                    if (alpha > 0.996f && !motionBlurEnabled) {
+                    if (alpha >= 0.9995f && !motionBlurEnabled) {
                         return@withBracketingSlots SequentialVideoDecoder.copyPixelsToPooledBitmap(
                             validB.pixels, validB.width, validB.height
                         )
@@ -535,7 +533,6 @@ class MediaCache(private val context: Context) {
                     decoded = retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST)
                         ?: retriever.getFrameAtTime((timeUs - 33_000L).coerceAtLeast(0L), MediaMetadataRetriever.OPTION_CLOSEST)
                         ?: retriever.getFrameAtTime((timeUs - 90_000L).coerceAtLeast(0L), MediaMetadataRetriever.OPTION_CLOSEST)
-                        ?: retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_PREVIOUS_SYNC)
                         ?: retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST)
                     if (decoded != null) break
                 } catch (_: Throwable) {
@@ -859,9 +856,8 @@ class MediaCache(private val context: Context) {
                 try {
                     val retriever = getOrOpenRetrieverLocked(uriString, uri)
                     val frame = retriever.getFrameAtTime(timeUs, primaryOption)
-                        ?: retriever.getFrameAtTime(timeUs, fallbackOption)
-                        ?: retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_PREVIOUS_SYNC)
-                        ?: retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                        ?: retriever.getFrameAtTime((timeUs - 33_000L).coerceAtLeast(0L), fallbackOption)
+                        ?: retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST)
                         ?: retriever.getFrameAtTime(0L)
                     if (frame != null) return frame
                 } catch (_: Throwable) {

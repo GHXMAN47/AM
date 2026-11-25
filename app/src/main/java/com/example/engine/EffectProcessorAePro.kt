@@ -36,7 +36,14 @@ object EffectProcessorAePro {
                 interactiveFastPath = interactiveFastPath,
                 isExport = isExport
             )
-            "ae_deep_glow" -> ProDeepGlowRenderer.process(src, fx, timeMs, scaleToProject)
+            "ae_deep_glow" -> ProDeepGlowRenderer.process(
+                src = src,
+                fx = fx,
+                timeMs = timeMs,
+                scaleToProject = scaleToProject,
+                interactiveFastPath = interactiveFastPath,
+                isExport = isExport
+            )
             "ae_drop_shadow" -> processDropShadow(src, fx, timeMs, scaleToProject)
             "ae_bevel_alpha" -> processBevelAlpha(src, fx, timeMs, scaleToProject)
             "ae_saber" -> processSaber(src, fx, timeMs, scaleToProject)
@@ -45,7 +52,14 @@ object EffectProcessorAePro {
             "ae_tritone" -> processTritone(src, fx, timeMs)
             "ae_turbulent_displace" -> processTurbulentDisplace(src, fx, timeMs, scaleToProject)
             in ProceduralTexturesRenderer.SUPPORTED_IDS -> ProceduralTexturesRenderer.process(src, fx, timeMs, scaleToProject)
-            else -> EffectProcessorLooksSapphire.process(src, fx, timeMs, scaleToProject)
+            else -> EffectProcessorLooksSapphire.process(
+                src = src,
+                fx = fx,
+                timeMs = timeMs,
+                scaleToProject = scaleToProject,
+                interactiveFastPath = interactiveFastPath,
+                isExport = isExport
+            )
         }
     }
 

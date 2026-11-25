@@ -126,6 +126,14 @@ class RenderEngine(
         canvasH: Int
     ): String {
         val qScale = (scaleToProject * 1000f).roundToInt()
+        val hasTimeDepText = layer.textData?.animators?.any { it.enabled } == true
+        val hasTimeDepFx = layer.effects.any { fx ->
+            fx.enabled && (
+                fx.params.values.any { it.keyframes.isNotEmpty() } ||
+                    fx.definitionId in TIME_DEPENDENT_EFFECT_IDS
+                )
+        }
+        val effectiveTimeBucket = if (hasTimeDepText || hasTimeDepFx) timeMs else -1L
         val contentHash = arrayOf(
             layer.type,
             layer.baseWidth,
@@ -141,7 +149,7 @@ class RenderEngine(
             layer.children,
             layer.effects
         ).contentHashCode()
-        return "${layer.id}_${timeMs}_${qScale}_${canvasW}x${canvasH}_$contentHash"
+        return "${layer.id}_${effectiveTimeBucket}_${qScale}_${canvasW}x${canvasH}_$contentHash"
     }
 
     private fun renderLayerIntoCanvas(
@@ -171,13 +179,18 @@ class RenderEngine(
         val hasDeepGlow = layer.effects.any { it.enabled && it.definitionId == "ae_deep_glow" }
         val useFullFrameTextExplosion = hasTextExplosion && layer.type == LayerType.TEXT
         val useFullFrameDeepGlow = hasDeepGlow && !hasCopyBg && layer.type != LayerType.GROUP
-        val dgPad = if (hasDeepGlow) (min(canvasW, canvasH) * 0.22f).roundToInt().coerceIn(72, 260) else 0
+        val dgPad = if (hasDeepGlow) {
+            if (isExport) (min(canvasW, canvasH) * 0.22f).roundToInt().coerceIn(72, 260)
+            else (min(canvasW, canvasH) * 0.16f).roundToInt().coerceIn(48, 128)
+        } else 0
         val canUseCache = !isExport && !bypassTopazEnhancer && !hasCopyBg && layer.type != LayerType.VIDEO &&
             proj.dofBlurRadius <= 1.2f && proj.fogFactor <= 0.02f && canvasW <= 1920 && canvasH <= 1920
-        val cacheKey = if (canUseCache) layerContentCacheKey(layer, timeMs, scaleToProject, canvasW, canvasH) else null
+        val cacheKey = if (canUseCache) {
+            layerContentCacheKey(layer, timeMs, scaleToProject, canvasW, canvasH) + "|fast=$interactiveFastPath"
+        } else null
 
         var fromCache = false
-        var layerBmp: Bitmap? = if (interactiveFastPath && cacheKey != null) {
+        var layerBmp: Bitmap? = if (cacheKey != null) {
             synchronized(bakedLayerCacheLock) {
                 bakedLayerCache.get(cacheKey)?.takeIf { !it.isRecycled }
             }?.also { fromCache = true }
@@ -2169,6 +2182,28 @@ class RenderEngine(
             "blink", "fade_in_out",
             "text_transform", "text_spacing", "count_up_down", "randomize_text",
             "ae_twixtor"
+        )
+
+        private val TIME_DEPENDENT_EFFECT_IDS = setOf(
+            ProElectricEdgeSaberRenderer.EFFECT_ID,
+            "ae_saber",
+            "ae_texture_flux",
+            "ae_turbulent_displace",
+            "ae_text_explosion",
+            "oscillate",
+            "auto_shake",
+            "swing",
+            "random_jitter",
+            "pulse_size",
+            "fractal_warp",
+            "wave_warp",
+            "turbulent_displace",
+            "drawing_progress",
+            "procedural_fractal_ridges",
+            "procedural_turbulent_noise",
+            "procedural_electric_plasma",
+            "procedural_cellular_voronoi",
+            "procedural_starfield"
         )
     }
 }

@@ -50,18 +50,24 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.engine.CanvasSmartSnapEngine
 import com.example.engine.RiggingSolver
+import com.example.engine.TimelineNavigationHelper
+import com.example.engine.TimelineSnapEngine
 import com.example.engine.VirtualCamera3D
 import com.example.model.*
 import com.example.ui.theme.*
@@ -69,6 +75,7 @@ import com.example.viewmodel.PreviewQuality
 import com.example.viewmodel.StudioUiState
 import com.example.viewmodel.StudioViewModel
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
@@ -101,9 +108,15 @@ fun EditorWorkspaceScreen(
     BackHandler {
         when {
             isFullscreenPreview -> isFullscreenPreview = false
+            state.editingCcPresetId != null -> viewModel.cancelEditingCcPreset()
             state.activeProToolModal != null -> viewModel.openProToolModal(null)
             state.showProToolsDrawer -> viewModel.setShowProToolsDrawer(false)
-            state.showExportDialog -> if (state.exportState !is com.example.viewmodel.ExportUiState.Running) viewModel.setShowExportDialog(false) else viewModel.cancelExport()
+            state.showExportDialog -> {
+                if (state.exportState is com.example.viewmodel.ExportUiState.Running) {
+                    viewModel.showSnackbar("Export continuing in background")
+                }
+                viewModel.setShowExportDialog(false)
+            }
             state.easingTarget != null -> viewModel.closeEasingEditor()
             state.showEffectsBrowser -> viewModel.setShowEffectsBrowser(false)
             state.showPresetsSheet -> viewModel.setShowPresetsSheet(false)
@@ -373,7 +386,7 @@ fun EditorWorkspaceScreen(
 
                     // Floating Bottom-Right Dark Circular "+" Button with Emerald Green Border
                     androidx.compose.animation.AnimatedVisibility(
-                        visible = !(state.showInspector && state.primarySelectedLayer != null),
+                        visible = !(state.showInspector && state.primarySelectedLayer != null) && state.editingCcPresetId == null,
                         enter = fadeIn(),
                         exit = fadeOut(),
                         modifier = Modifier
@@ -404,7 +417,7 @@ fun EditorWorkspaceScreen(
 
                     // Slide-Up Alight Motion Layer Inspector WITH Always-Visible Docked Mini-Timeline Scrubber Strip
                     androidx.compose.animation.AnimatedVisibility(
-                        visible = state.showInspector && state.primarySelectedLayer != null,
+                        visible = state.showInspector && state.primarySelectedLayer != null && state.editingCcPresetId == null,
                         enter = slideInVertically(initialOffsetY = { it }),
                         exit = slideOutVertically(targetOffsetY = { it }),
                         modifier = Modifier.fillMaxSize()
@@ -439,6 +452,32 @@ fun EditorWorkspaceScreen(
                                     )
                                 }
                             }
+                        }
+                    }
+
+                    // In-Place CC Preset Editor docked below the live Preview Canvas so users see real-time grading changes
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = state.editingCcPresetId != null && state.editingCcParams != null,
+                        enter = slideInVertically(initialOffsetY = { it }),
+                        exit = slideOutVertically(targetOffsetY = { it }),
+                        modifier = Modifier.fillMaxSize()
+                    ) {
+                        val editId = state.editingCcPresetId
+                        val editParams = state.editingCcParams
+                        if (editId != null && editParams != null) {
+                            val presetName = remember(editId, state.ccPresetsRevision) {
+                                StudioPresetLibrary.byCategory(StudioPresetCategory.CC)
+                                    .firstOrNull { it.id == editId }?.name ?: "CC Preset"
+                            }
+                            CcPresetEditorPanel(
+                                presetName = presetName,
+                                params = editParams,
+                                isLivePreviewAvailable = true,
+                                onParamsChange = { updated -> viewModel.updateEditingCcParams(updated) },
+                                onResetDefault = { viewModel.resetEditingCcPreset() },
+                                onSaveAndUpdate = { viewModel.saveEditingCcPreset() },
+                                onCancel = { viewModel.cancelEditingCcPreset() }
+                            )
                         }
                     }
                 }
@@ -587,8 +626,10 @@ fun EditorWorkspaceScreen(
     if (state.showPresetsSheet) {
         EditorPresetsBottomSheet(
             targetLayer = state.primarySelectedLayer,
+            presetsRevision = state.ccPresetsRevision,
             onDismiss = { viewModel.setShowPresetsSheet(false) },
-            onApplyPreset = { preset -> viewModel.applyStudioPreset(preset) }
+            onApplyPreset = { preset -> viewModel.applyStudioPreset(preset) },
+            onEditCcPreset = { preset -> viewModel.startEditingCcPreset(preset.id) }
         )
     }
 
@@ -1342,7 +1383,7 @@ private fun InteractivePreviewViewport(
             val sel = state.primarySelectedLayer
             val isVisibleAtPlayhead = sel != null && sel.visible && sel.isActiveAt(state.playheadMs)
 
-            // Clean Alight Motion Bounding Box & Corner Scale/Rotate Handles ONLY when a layer is selected & unlocked
+            // Clean Alight Motion Bounding Box, Corner Scale/Rotate Handles & Smart Center/Alignment Guide Lines
             if (!state.topazSplitCompareEnabled && sel != null && isVisibleAtPlayhead && !isCanvasLocked && !state.vectorEditMode && sel.type != LayerType.AUDIO && sel.type != LayerType.CAMERA) {
                 SelectedLayerBoundingBoxOverlay(
                     project = project,
@@ -1355,6 +1396,7 @@ private fun InteractivePreviewViewport(
                     onDragStart = { viewModel.beginInteractiveDrag() },
                     onDragEnd = { viewModel.endInteractiveDrag() },
                     onMove = { dx, dy -> viewModel.dragSelectedLayerOnCanvas(dx, dy) },
+                    onSetPosition = { x, y -> viewModel.setSelectedLayerPositionOnCanvas(x, y) },
                     onScale = { delta -> viewModel.scaleSelectedLayerOnCanvas(delta) },
                     onRotate = { deg -> viewModel.rotateSelectedLayerOnCanvas(deg) }
                 )
@@ -1698,9 +1740,12 @@ private fun SelectedLayerBoundingBoxOverlay(
     onDragStart: () -> Unit = {},
     onDragEnd: () -> Unit = {},
     onMove: (Float, Float) -> Unit,
+    onSetPosition: (Float, Float) -> Unit = { _, _ -> },
     onScale: (Float) -> Unit,
     onRotate: (Float) -> Unit
 ) {
+    val haptic = LocalHapticFeedback.current
+    val density = LocalDensity.current
     val scale = vpWPx / project.width.coerceAtLeast(1)
     val layerMap = remember(project.layers) { project.layers.associateBy { it.id } }
     val activeCam = remember(project.layers, playheadMs, useCamera) {
@@ -1717,6 +1762,31 @@ private fun SelectedLayerBoundingBoxOverlay(
     val halfH = (layer.baseHeight * scale * abs(world.scaleY) * proj.perspectiveScale / 2f).coerceAtLeast(24f)
     val rotRad = Math.toRadians(totalRotDeg.toDouble())
 
+    // Precompute bounding rects for all OTHER visible layers at playheadMs for layer-to-layer alignment guides
+    val otherVisibleLayerRects = remember(project.layers, layer.id, playheadMs, vpWPx, vpHPx, activeCam) {
+        project.layers.mapNotNull { other ->
+            if (other.id == layer.id || !other.visible || !other.isActiveAt(playheadMs)) return@mapNotNull null
+            if (other.type == LayerType.AUDIO || other.type == LayerType.CAMERA || other.type == LayerType.NULL_ADJUSTMENT) {
+                return@mapNotNull null
+            }
+            val ow = RiggingSolver.resolveWorldTransform(other, layerMap, playheadMs, computeVelocity = false)
+            val op = VirtualCamera3D.project(ow, activeCam)
+            val ocx = vpWPx / 2f + op.screenX * scale
+            val ocy = vpHPx / 2f + op.screenY * scale
+            val ohw = (other.baseWidth * scale * abs(ow.scaleX) * op.perspectiveScale / 2f).coerceAtLeast(12f)
+            val ohh = (other.baseHeight * scale * abs(ow.scaleY) * op.perspectiveScale / 2f).coerceAtLeast(12f)
+            CanvasSmartSnapEngine.LayerRectPx(
+                layerId = other.id,
+                left = ocx - ohw,
+                centerX = ocx,
+                right = ocx + ohw,
+                top = ocy - ohh,
+                centerY = ocy,
+                bottom = ocy + ohh
+            )
+        }
+    }
+
     fun localToScreen(lx: Float, ly: Float): Offset {
         val rx = (lx * cos(rotRad) - ly * sin(rotRad)).toFloat()
         val ry = (lx * sin(rotRad) + ly * cos(rotRad)).toFloat()
@@ -1732,24 +1802,44 @@ private fun SelectedLayerBoundingBoxOverlay(
     // dragMode: 0 = move, 1 = corner scale, 2 = rotate
     var dragMode by remember { mutableIntStateOf(0) }
     var lastAngle by remember { mutableFloatStateOf(0f) }
+    var isDraggingMove by remember(layer.id) { mutableStateOf(false) }
+    var activeGuides by remember(layer.id) { mutableStateOf<List<CanvasSmartSnapEngine.GuideLine>>(emptyList()) }
+
+    val localPosX = layer.transform.posX.evaluate(playheadMs)
+    val localPosY = layer.transform.posY.evaluate(playheadMs)
 
     val latestCx by rememberUpdatedState(cx)
     val latestCy by rememberUpdatedState(cy)
+    val latestHalfW by rememberUpdatedState(halfW)
+    val latestHalfH by rememberUpdatedState(halfH)
+    val latestScale by rememberUpdatedState(scale)
+    val latestLocalPosX by rememberUpdatedState(localPosX)
+    val latestLocalPosY by rememberUpdatedState(localPosY)
+    val latestNeighbors by rememberUpdatedState(otherVisibleLayerRects)
     val latestCorners by rememberUpdatedState(listOf(topLeft, topRight, bottomRight, bottomLeft))
     val latestRotHandle by rememberUpdatedState(rotHandle)
     val latestStageZoom by rememberUpdatedState(stageZoom)
     val latestVpW by rememberUpdatedState(vpWPx)
+    val latestVpH by rememberUpdatedState(vpHPx)
     val latestProjW by rememberUpdatedState(project.width)
     val latestOnDragStart by rememberUpdatedState(onDragStart)
     val latestOnDragEnd by rememberUpdatedState(onDragEnd)
     val latestOnMove by rememberUpdatedState(onMove)
+    val latestOnSetPosition by rememberUpdatedState(onSetPosition)
     val latestOnScale by rememberUpdatedState(onScale)
     val latestOnRotate by rememberUpdatedState(onRotate)
 
     Canvas(
         modifier = Modifier
             .fillMaxSize()
-            .pointerInput(Unit) {
+            .pointerInput(layer.id) {
+                var rawPosX = 0f
+                var rawPosY = 0f
+                var rawScreenOffsetX = 0f
+                var rawScreenOffsetY = 0f
+                var lastSnapKeyX: String? = null
+                var lastSnapKeyY: String? = null
+
                 detectDragGestures(
                     onDragStart = { start ->
                         latestOnDragStart()
@@ -1764,21 +1854,74 @@ private fun SelectedLayerBoundingBoxOverlay(
                             else -> 0
                         }
                         lastAngle = Math.toDegrees(atan2((start.y - latestCy).toDouble(), (start.x - latestCx).toDouble())).toFloat()
+                        if (dragMode == 0) {
+                            rawPosX = latestLocalPosX
+                            rawPosY = latestLocalPosY
+                            rawScreenOffsetX = latestCx - rawPosX * latestScale
+                            rawScreenOffsetY = latestCy - rawPosY * latestScale
+                            lastSnapKeyX = null
+                            lastSnapKeyY = null
+                            isDraggingMove = true
+                            activeGuides = emptyList()
+                        } else {
+                            isDraggingMove = false
+                            activeGuides = emptyList()
+                        }
                     },
                     onDragEnd = {
                         dragMode = 0
+                        isDraggingMove = false
+                        activeGuides = emptyList()
+                        lastSnapKeyX = null
+                        lastSnapKeyY = null
                         latestOnDragEnd()
                     },
                     onDragCancel = {
                         dragMode = 0
+                        isDraggingMove = false
+                        activeGuides = emptyList()
+                        lastSnapKeyX = null
+                        lastSnapKeyY = null
                         latestOnDragEnd()
                     },
                     onDrag = { change, dragAmount ->
                         change.consume()
                         when (dragMode) {
                             0 -> {
-                                val pxScale = (latestProjW.toFloat() / latestVpW.coerceAtLeast(1f)) / latestStageZoom.coerceAtLeast(0.5f)
-                                latestOnMove(dragAmount.x * pxScale, dragAmount.y * pxScale)
+                                val zoomSafe = latestStageZoom.coerceAtLeast(0.5f)
+                                val pxScale = (latestProjW.toFloat() / latestVpW.coerceAtLeast(1f)) / zoomSafe
+                                rawPosX += dragAmount.x * pxScale
+                                rawPosY += dragAmount.y * pxScale
+
+                                val curScale = latestScale.coerceAtLeast(0.001f)
+                                val rawCx = rawScreenOffsetX + rawPosX * curScale
+                                val rawCy = rawScreenOffsetY + rawPosY * curScale
+                                val snapThresholdPx = with(density) { 8.dp.toPx() } / zoomSafe
+
+                                val outcome = CanvasSmartSnapEngine.evaluateSnap(
+                                    rawCenterX = rawCx,
+                                    rawCenterY = rawCy,
+                                    halfW = latestHalfW,
+                                    halfH = latestHalfH,
+                                    canvasW = latestVpW,
+                                    canvasH = latestVpH,
+                                    otherVisibleLayers = latestNeighbors,
+                                    thresholdPx = snapThresholdPx
+                                )
+
+                                val engagedNewSnap =
+                                    (outcome.snapKeyX != null && outcome.snapKeyX != lastSnapKeyX) ||
+                                        (outcome.snapKeyY != null && outcome.snapKeyY != lastSnapKeyY)
+                                if (engagedNewSnap) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                }
+                                lastSnapKeyX = outcome.snapKeyX
+                                lastSnapKeyY = outcome.snapKeyY
+                                activeGuides = outcome.guides
+
+                                val snappedPosX = rawPosX + (outcome.snappedCenterX - rawCx) / curScale
+                                val snappedPosY = rawPosY + (outcome.snappedCenterY - rawCy) / curScale
+                                latestOnSetPosition(snappedPosX, snappedPosY)
                             }
                             1 -> {
                                 val prevDist = hypot(change.previousPosition.x - latestCx, change.previousPosition.y - latestCy).coerceAtLeast(10f)
@@ -1799,6 +1942,76 @@ private fun SelectedLayerBoundingBoxOverlay(
                 )
             }
     ) {
+        // Smart Center & Alignment Guide Lines — UI-overlay ONLY while actively dragging a layer (never exported!)
+        if (isDraggingMove && activeGuides.isNotEmpty()) {
+            val centerStrokePx = 1.5.dp.toPx()
+            val centerHaloPx = 4.dp.toPx()
+            val alignStrokePx = 1.25.dp.toPx()
+            val tickPx = 4.dp.toPx()
+
+            activeGuides.forEach { guide ->
+                val isCenter = guide.kind == CanvasSmartSnapEngine.GuideKind.CANVAS_CENTER
+                val lineColor = when (guide.kind) {
+                    CanvasSmartSnapEngine.GuideKind.CANVAS_CENTER -> Color(0xFF00F5A0)
+                    CanvasSmartSnapEngine.GuideKind.CANVAS_EDGE -> Color(0xFF38BDF8)
+                    CanvasSmartSnapEngine.GuideKind.LAYER_ALIGN -> Color(0xFFF59E0B)
+                }
+                val start = if (guide.axis == CanvasSmartSnapEngine.GuideAxis.VERTICAL) {
+                    Offset(guide.positionPx, guide.spanStartPx.coerceIn(0f, size.height))
+                } else {
+                    Offset(guide.spanStartPx.coerceIn(0f, size.width), guide.positionPx)
+                }
+                val end = if (guide.axis == CanvasSmartSnapEngine.GuideAxis.VERTICAL) {
+                    Offset(guide.positionPx, guide.spanEndPx.coerceIn(0f, size.height))
+                } else {
+                    Offset(guide.spanEndPx.coerceIn(0f, size.width), guide.positionPx)
+                }
+                if (isCenter) {
+                    drawLine(
+                        color = lineColor.copy(alpha = 0.28f),
+                        start = start,
+                        end = end,
+                        strokeWidth = centerHaloPx
+                    )
+                    drawLine(
+                        color = lineColor,
+                        start = start,
+                        end = end,
+                        strokeWidth = centerStrokePx
+                    )
+                } else {
+                    drawLine(
+                        color = lineColor.copy(alpha = 0.22f),
+                        start = start,
+                        end = end,
+                        strokeWidth = alignStrokePx * 2.4f
+                    )
+                    drawLine(
+                        color = lineColor,
+                        start = start,
+                        end = end,
+                        strokeWidth = alignStrokePx
+                    )
+                    // Crisp alignment end ticks for neighbor/edge snapping
+                    if (guide.axis == CanvasSmartSnapEngine.GuideAxis.VERTICAL) {
+                        drawLine(lineColor, Offset(start.x - tickPx, start.y), Offset(start.x + tickPx, start.y), alignStrokePx)
+                        drawLine(lineColor, Offset(end.x - tickPx, end.y), Offset(end.x + tickPx, end.y), alignStrokePx)
+                    } else {
+                        drawLine(lineColor, Offset(start.x, start.y - tickPx), Offset(start.x, start.y + tickPx), alignStrokePx)
+                        drawLine(lineColor, Offset(end.x, end.y - tickPx), Offset(end.x, end.y + tickPx), alignStrokePx)
+                    }
+                }
+            }
+            // Bright dead-center crosshair intersection badge when BOTH canvas center guides are locked
+            val hasCenterX = activeGuides.any { it.kind == CanvasSmartSnapEngine.GuideKind.CANVAS_CENTER && it.axis == CanvasSmartSnapEngine.GuideAxis.VERTICAL }
+            val hasCenterY = activeGuides.any { it.kind == CanvasSmartSnapEngine.GuideKind.CANVAS_CENTER && it.axis == CanvasSmartSnapEngine.GuideAxis.HORIZONTAL }
+            if (hasCenterX && hasCenterY) {
+                val mid = Offset(size.width * 0.5f, size.height * 0.5f)
+                drawCircle(color = Color(0xFF00F5A0).copy(alpha = 0.30f), radius = 7.dp.toPx(), center = mid)
+                drawCircle(color = Color(0xFF00F5A0), radius = 3.dp.toPx(), center = mid)
+            }
+        }
+
         withTransform({
             translate(cx, cy)
             rotate(totalRotDeg, Offset.Zero)
@@ -1952,6 +2165,7 @@ private fun VectorPathInteractiveOverlay(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun TransportAndContextBar(
     project: Project,
@@ -2009,17 +2223,26 @@ private fun TransportAndContextBar(
                 )
             }
 
-            // 3. Jump to Start
-            IconButton(
-                onClick = {
-                    if (state.isPlaying) viewModel.togglePlayPause()
-                    viewModel.setPlayhead(0L, snapToBookmarks = false)
-                },
-                modifier = Modifier.size(44.dp).testTag("btn_jump_start")
+            // 3. Previous Beat Marker (tap: step to previous Beat Marker / layer edge, long-press: Jump to Start)
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(CircleShape)
+                    .combinedClickable(
+                        onClick = {
+                            viewModel.jumpToPreviousBeatOrEdge()
+                        },
+                        onLongClick = {
+                            if (state.isPlaying) viewModel.togglePlayPause()
+                            viewModel.setPlayhead(0L, snapToBookmarks = false)
+                        }
+                    )
+                    .testTag("btn_jump_start")
             ) {
                 Icon(
                     imageVector = Icons.Filled.SkipPrevious,
-                    contentDescription = "Jump to Start",
+                    contentDescription = "Previous Beat Marker",
                     tint = Color.White,
                     modifier = Modifier.size(22.dp)
                 )
@@ -2038,17 +2261,26 @@ private fun TransportAndContextBar(
                 )
             }
 
-            // 5. Jump to End
-            IconButton(
-                onClick = {
-                    if (state.isPlaying) viewModel.togglePlayPause()
-                    viewModel.setPlayhead(project.effectiveDurationMs, snapToBookmarks = false)
-                },
-                modifier = Modifier.size(44.dp).testTag("btn_jump_end")
+            // 5. Next Beat Marker (tap: step to next Beat Marker / layer edge, long-press: Jump to End)
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(CircleShape)
+                    .combinedClickable(
+                        onClick = {
+                            viewModel.jumpToNextBeatOrEdge()
+                        },
+                        onLongClick = {
+                            if (state.isPlaying) viewModel.togglePlayPause()
+                            viewModel.setPlayhead(project.effectiveDurationMs, snapToBookmarks = false)
+                        }
+                    )
+                    .testTag("btn_jump_end")
             ) {
                 Icon(
                     imageVector = Icons.Filled.SkipNext,
-                    contentDescription = "Jump to End",
+                    contentDescription = "Next Beat Marker",
                     tint = Color.White,
                     modifier = Modifier.size(22.dp)
                 )
@@ -2376,21 +2608,42 @@ private fun MultiLayerTimelinePanel(
     val rulerHeightDp = 34.dp
     val trackRowHeightDp = 46.dp
     val durationMs = project.effectiveDurationMs.coerceAtLeast(ProjectDuration.MIN_PROJECT_DURATION_MS)
-    val pxPerSecondDp = 96.dp
     val density = LocalDensity.current
+    val haptic = LocalHapticFeedback.current
+    val coroutineScope = rememberCoroutineScope()
+
+    // Smooth 2-finger pinch-to-zoom timeline scale (dp per second): overview -> frame-level ticks
+    var pxPerSecondDpFloat by remember(project.id) { mutableFloatStateOf(96f) }
+    val pxPerSecondDp = pxPerSecondDpFloat.dp
     val pxPerSecondPx = with(density) { pxPerSecondDp.toPx() }.coerceAtLeast(1f)
     val pxPerMs = pxPerSecondPx / 1000f
 
     val scrollState = rememberScrollState()
     var isDraggingLayerBar by remember { mutableStateOf(false) }
+    var isPinchingTimeline by remember { mutableStateOf(false) }
+    var isPlayheadSnapped by remember { mutableStateOf(false) }
     val timelineLayers = state.currentTimelineLayers
     val reversedLayers = remember(timelineLayers) { timelineLayers.reversed() }
     val layerNames = remember(timelineLayers) { timelineLayers.associate { it.id to it.name } }
     val showCheckboxes = state.multiSelectMode || state.selectedLayerIds.size >= 2
 
-    // Sync playhead -> scroll position when not actively dragging the timeline
-    LaunchedEffect(state.playheadMs, pxPerMs) {
-        if (!scrollState.isScrollInProgress) {
+    val playheadSnapTargets = remember(timelineLayers, project.bookmarks, durationMs) {
+        TimelineSnapEngine.collectSnapTargets(
+            layers = timelineLayers,
+            bookmarks = project.bookmarks,
+            projectDurationMs = durationMs
+        )
+    }
+    val snapThresholdPx = with(density) { 10.dp.toPx() }
+    val snapThresholdMs = (snapThresholdPx / pxPerMs.coerceAtLeast(0.01f)).toLong().coerceIn(20L, 260L)
+    val latestPlayheadSnapTargets by rememberUpdatedState(playheadSnapTargets)
+    val latestSnapThresholdMs by rememberUpdatedState(snapThresholdMs)
+    val latestPlayheadMs by rememberUpdatedState(state.playheadMs)
+    val latestIsPinching by rememberUpdatedState(isPinchingTimeline)
+
+    // Sync playhead -> scroll position when playing, jumping via >| / |<, or zooming
+    LaunchedEffect(state.playheadMs, state.timelineJumpSeq, pxPerMs) {
+        if (!scrollState.isScrollInProgress && !isPinchingTimeline) {
             val targetPx = (state.playheadMs * pxPerMs).roundToInt()
             if (abs(scrollState.value - targetPx) > 1) {
                 scrollState.scrollTo(targetPx)
@@ -2398,18 +2651,42 @@ private fun MultiLayerTimelinePanel(
         }
     }
 
-    // Sync finger scroll -> playhead scrubbing with fast draft mode & HD upgrade on release
+    // Force-scroll immediately on explicit beat-by-beat Next (>|) / Previous (|<) jumps
+    LaunchedEffect(state.timelineJumpSeq) {
+        if (state.timelineJumpSeq > 0) {
+            val targetPx = (state.playheadMs * pxPerMs).roundToInt()
+            scrollState.scrollTo(targetPx)
+        }
+    }
+
+    // Sync finger scroll -> playhead scrubbing with magnetic edge/beat snapping & subtle haptic feedback
     LaunchedEffect(scrollState, pxPerMs, durationMs) {
+        var lastSnappedTarget: Long? = null
         snapshotFlow { scrollState.value to scrollState.isScrollInProgress }
             .distinctUntilChanged()
             .collect { (scrollPx, dragging) ->
+                if (latestIsPinching) return@collect
                 viewModel.setTimelineScrubbing(dragging)
                 if (dragging) {
-                    val scrubbedMs = (scrollPx / pxPerMs).toLong().coerceIn(0L, durationMs)
+                    val rawScrubMs = (scrollPx / pxPerMs).toLong().coerceIn(0L, durationMs)
+                    val snap = TimelineSnapEngine.snapTimestamp(
+                        rawMs = rawScrubMs,
+                        targets = latestPlayheadSnapTargets,
+                        thresholdMs = latestSnapThresholdMs
+                    )
+                    if (snap.didSnap && snap.matchedTargetMs != lastSnappedTarget) {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    }
+                    lastSnappedTarget = if (snap.didSnap) snap.matchedTargetMs else null
+                    isPlayheadSnapped = snap.didSnap
+                    val finalMs = snap.snappedMs.coerceIn(0L, durationMs)
                     if (viewModel.uiState.value.isPlaying) {
                         viewModel.togglePlayPause()
                     }
-                    viewModel.setPlayhead(scrubbedMs, snapToBookmarks = false)
+                    viewModel.setPlayhead(finalMs, snapToBookmarks = false)
+                } else {
+                    lastSnappedTarget = null
+                    isPlayheadSnapped = false
                 }
             }
     }
@@ -2571,7 +2848,7 @@ private fun MultiLayerTimelinePanel(
             }
         }
 
-        // RIGHT SCROLLABLE TIMELINE VIEWPORT WITH SHARP EMERALD CENTER PLAYHEAD & FLOATING TIMECODE PILL
+        // RIGHT SCROLLABLE TIMELINE VIEWPORT WITH 2-FINGER PINCH-TO-ZOOM, FIXED CENTER PLAYHEAD & CLICKABLE BEAT TIMER
         BoxWithConstraints(
             modifier = Modifier
                 .weight(1f)
@@ -2579,6 +2856,10 @@ private fun MultiLayerTimelinePanel(
                 .background(Color(0xFF0B0B10))
         ) {
             val halfViewportDp = maxWidth / 2f
+            val minPxPerSec = ((maxWidth.value * 0.72f) / (durationMs / 1000f).coerceAtLeast(1f)).coerceIn(10f, 64f)
+            val maxPxPerSec = 640f
+            val latestMinPxPerSec by rememberUpdatedState(minPxPerSec)
+
             val timelineSpanDp = pxPerSecondDp * (durationMs / 1000f)
             // Generous trailing workspace headroom so users can drag/extend clips rightwards effortlessly
             val extraTailSec = 4
@@ -2586,65 +2867,130 @@ private fun MultiLayerTimelinePanel(
             val totalScrollContentDp = halfViewportDp + timelineSpanDp + extraTailDp + halfViewportDp
             val totalRulerSecs = ((durationMs + 999L) / 1000L).toInt().coerceAtLeast(1) + extraTailSec
             val labelStepSec = when {
-                totalRulerSecs <= 120 -> 1
-                totalRulerSecs <= 300 -> 2
-                totalRulerSecs <= 900 -> 5
+                pxPerSecondDpFloat >= 260f -> 1
+                pxPerSecondDpFloat >= 65f -> 1
+                pxPerSecondDpFloat >= 34f -> 2
+                pxPerSecondDpFloat >= 18f -> 5
                 else -> 10
             }
+            val redBoundaryColor = Color(0xFFFF3B4E)
+            val manualRedBeatColor = Color(0xFFFF3B4E)
 
-            Column(
+            // 2-Finger Pinch-to-Zoom overlay handler anchored cleanly to center playhead (zero conflict with 1-finger scroll/trim)
+            Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .horizontalScroll(scrollState, enabled = !isDraggingLayerBar)
-            ) {
-                // Crisp Fine-Tick Time Ruler (dynamic length + adaptive tick density for long projects)
-                Box(
-                    modifier = Modifier
-                        .width(totalScrollContentDp)
-                        .height(rulerHeightDp)
-                        .background(Color(0xFF111119))
-                        .border(0.5.dp, StudioOutlineSubtle)
-                ) {
-                    Canvas(modifier = Modifier.fillMaxSize()) {
-                        val halfPx = with(density) { halfViewportDp.toPx() }
-                        val fineSteps = if (totalRulerSecs <= 180) 10 else 2
-                        for (s in 0..totalRulerSecs) {
-                            val sx = halfPx + s * pxPerSecondPx
-                            val inActiveRange = s * 1000L <= durationMs
-                            drawLine(
-                                color = if (inActiveRange) StudioTextSecondary.copy(alpha = 0.85f) else StudioOutline.copy(alpha = 0.55f),
-                                start = Offset(sx, size.height * 0.42f),
-                                end = Offset(sx, size.height),
-                                strokeWidth = 1.5f
-                            )
-                            if (s < totalRulerSecs) {
-                                for (m in 1 until fineSteps) {
-                                    val mx = sx + (m.toFloat() / fineSteps) * pxPerSecondPx
-                                    val isHalf = m == fineSteps / 2
-                                    drawLine(
-                                        color = if (isHalf) StudioTextSecondary.copy(alpha = if (inActiveRange) 0.55f else 0.25f) else StudioOutline.copy(alpha = if (inActiveRange) 0.85f else 0.35f),
-                                        start = Offset(mx, if (isHalf) size.height * 0.58f else size.height * 0.72f),
-                                        end = Offset(mx, size.height),
-                                        strokeWidth = if (isHalf) 1.2f else 0.9f
-                                    )
+                    .pointerInput(project.id) {
+                        awaitEachGesture {
+                            var anchorMs = latestPlayheadMs
+                            var pinching = false
+                            while (true) {
+                                val event = awaitPointerEvent(PointerEventPass.Initial)
+                                val pressedCount = event.changes.count { it.pressed }
+                                if (pressedCount >= 2) {
+                                    if (!pinching) {
+                                        pinching = true
+                                        isPinchingTimeline = true
+                                        anchorMs = latestPlayheadMs
+                                    }
+                                    val zoom = event.calculateZoom()
+                                    if (abs(zoom - 1f) > 0.002f) {
+                                        event.changes.forEach { it.consume() }
+                                        val nextScale = (pxPerSecondDpFloat * zoom).coerceIn(latestMinPxPerSec, maxPxPerSec)
+                                        if (abs(nextScale - pxPerSecondDpFloat) > 0.05f) {
+                                            pxPerSecondDpFloat = nextScale
+                                            val newPxPerMs = with(density) { nextScale.dp.toPx() } / 1000f
+                                            val anchoredScrollPx = (anchorMs * newPxPerMs).roundToInt().coerceAtLeast(0)
+                                            coroutineScope.launch {
+                                                scrollState.scrollTo(anchoredScrollPx)
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    if (pinching) {
+                                        pinching = false
+                                        isPinchingTimeline = false
+                                        val finalPxPerMs = with(density) { pxPerSecondDpFloat.dp.toPx() } / 1000f
+                                        val anchoredScrollPx = (anchorMs * finalPxPerMs).roundToInt().coerceAtLeast(0)
+                                        coroutineScope.launch {
+                                            scrollState.scrollTo(anchoredScrollPx)
+                                        }
+                                    }
+                                    if (pressedCount == 0) break
                                 }
                             }
                         }
-                        // Dynamic end-of-composition marker line
-                        val endX = halfPx + durationMs * pxPerMs
-                        drawLine(
-                            color = EmeraldAccent.copy(alpha = 0.85f),
-                            start = Offset(endX, 0f),
-                            end = Offset(endX, size.height),
-                            strokeWidth = 2f
-                        )
-                        // Bookmark & Emerald AI Beat Marker pins on ruler
-                        project.bookmarks.forEach { bm ->
-                            val bx = halfPx + bm.timeMs * pxPerMs
-                            if (bm.isAiBeat) {
-                                // Crisp emerald-green diamond Beat Marker pin + vertical tick
-                                val cy = size.height * 0.56f
-                                val r = 5.5f
+                    }
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .horizontalScroll(scrollState, enabled = !isDraggingLayerBar && !isPinchingTimeline)
+                ) {
+                    // Crisp Adaptive Fine-Tick Time Ruler (zooms from whole-project overview down to frame-level ticks)
+                    Box(
+                        modifier = Modifier
+                            .width(totalScrollContentDp)
+                            .height(rulerHeightDp)
+                            .background(Color(0xFF111119))
+                            .border(0.5.dp, StudioOutlineSubtle)
+                    ) {
+                        Canvas(modifier = Modifier.fillMaxSize()) {
+                            val halfPx = with(density) { halfViewportDp.toPx() }
+                            val fineSteps = when {
+                                pxPerSecondDpFloat >= 360f -> project.fps.coerceIn(12, 30)
+                                pxPerSecondDpFloat >= 220f -> 15
+                                pxPerSecondDpFloat >= 70f -> 10
+                                pxPerSecondDpFloat >= 35f -> 4
+                                else -> 2
+                            }
+                            for (s in 0..totalRulerSecs) {
+                                val sx = halfPx + s * pxPerSecondPx
+                                val inActiveRange = s * 1000L <= durationMs
+                                drawLine(
+                                    color = if (inActiveRange) StudioTextSecondary.copy(alpha = 0.85f) else StudioOutline.copy(alpha = 0.55f),
+                                    start = Offset(sx, size.height * 0.42f),
+                                    end = Offset(sx, size.height),
+                                    strokeWidth = 1.5f
+                                )
+                                if (s < totalRulerSecs) {
+                                    for (m in 1 until fineSteps) {
+                                        val mx = sx + (m.toFloat() / fineSteps) * pxPerSecondPx
+                                        val isHalf = fineSteps >= 2 && m == fineSteps / 2
+                                        val isFifth = fineSteps >= 10 && m % (fineSteps / 5).coerceAtLeast(1) == 0
+                                        drawLine(
+                                            color = if (isHalf || isFifth) StudioTextSecondary.copy(alpha = if (inActiveRange) 0.58f else 0.25f)
+                                            else StudioOutline.copy(alpha = if (inActiveRange) 0.85f else 0.35f),
+                                            start = Offset(mx, when {
+                                                isHalf -> size.height * 0.54f
+                                                isFifth -> size.height * 0.64f
+                                                else -> size.height * 0.74f
+                                            }),
+                                            end = Offset(mx, size.height),
+                                            strokeWidth = if (isHalf) 1.25f else 0.9f
+                                        )
+                                    }
+                                }
+                            }
+                            // Bright Red Project End-Boundary Line on ruler
+                            val endX = halfPx + durationMs * pxPerMs
+                            drawRect(
+                                color = Color(0xFF0A0A10).copy(alpha = 0.55f),
+                                topLeft = Offset(endX, 0f),
+                                size = Size((size.width - endX).coerceAtLeast(0f), size.height)
+                            )
+                            drawLine(
+                                color = redBoundaryColor,
+                                start = Offset(endX, 0f),
+                                end = Offset(endX, size.height),
+                                strokeWidth = 2.2.dp.toPx()
+                            )
+                            // Manual Red Beat Markers & Emerald AI Beat Marker pins on ruler
+                            project.bookmarks.forEach { bm ->
+                                val bx = halfPx + bm.timeMs * pxPerMs
+                                val markerColor = if (bm.isAiBeat) EmeraldAccent else manualRedBeatColor
+                                val cy = size.height * 0.58f
+                                val r = if (bm.isAiBeat) 5.5f else 6.0f
                                 val diamond = androidx.compose.ui.graphics.Path().apply {
                                     moveTo(bx, cy - r)
                                     lineTo(bx + r, cy)
@@ -2653,85 +2999,112 @@ private fun MultiLayerTimelinePanel(
                                     close()
                                 }
                                 drawLine(
-                                    color = EmeraldAccent.copy(alpha = 0.85f),
+                                    color = markerColor.copy(alpha = 0.90f),
                                     start = Offset(bx, cy),
                                     end = Offset(bx, size.height),
-                                    strokeWidth = 1.6f
+                                    strokeWidth = 1.7f
                                 )
-                                drawPath(path = diamond, color = EmeraldAccent)
-                            } else {
-                                drawCircle(StudioWarning, radius = 4.5f, center = Offset(bx, size.height * 0.50f))
+                                drawPath(path = diamond, color = markerColor)
                             }
+                        }
+
+                        // Second markers (clean tabular monospace timestamps; sub-second ticks when zoomed in)
+                        var s = 0
+                        while (s <= totalRulerSecs) {
+                            val label = if (s >= 60) "%02d:%02d".format(s / 60, s % 60) else "%02d:00".format(s)
+                            val inActiveRange = s * 1000L <= durationMs
+                            Text(
+                                text = label,
+                                style = StudioTimecodeStyle.copy(
+                                    fontSize = 9.sp,
+                                    fontWeight = FontWeight.Medium
+                                ),
+                                color = if (inActiveRange) StudioTextSecondary.copy(alpha = 0.85f) else StudioTextMuted.copy(alpha = 0.55f),
+                                modifier = Modifier.offset(x = halfViewportDp + pxPerSecondDp * s + 3.dp, y = 2.dp)
+                            )
+                            if (pxPerSecondDpFloat >= 260f && s < totalRulerSecs) {
+                                Text(
+                                    text = ".5s",
+                                    style = StudioTimecodeStyle.copy(fontSize = 8.sp, fontWeight = FontWeight.Normal),
+                                    color = StudioTextMuted.copy(alpha = 0.65f),
+                                    modifier = Modifier.offset(x = halfViewportDp + pxPerSecondDp * (s + 0.5f) + 2.dp, y = 3.dp)
+                                )
+                            }
+                            s += labelStepSec
                         }
                     }
 
-                    // Second markers (clean tabular monospace timestamps; switches to mm:ss past 60s)
-                    var s = 0
-                    while (s <= totalRulerSecs) {
-                        val label = if (s >= 60) "%02d:%02d".format(s / 60, s % 60) else "%02d:00".format(s)
-                        val inActiveRange = s * 1000L <= durationMs
-                        Text(
-                            text = label,
-                            style = StudioTimecodeStyle.copy(
-                                fontSize = 9.sp,
-                                fontWeight = FontWeight.Medium
-                            ),
-                            color = if (inActiveRange) StudioTextSecondary.copy(alpha = 0.85f) else StudioTextMuted.copy(alpha = 0.55f),
-                            modifier = Modifier.offset(x = halfViewportDp + pxPerSecondDp * s + 3.dp, y = 2.dp)
-                        )
-                        s += labelStepSec
-                    }
-                }
-
-                // Stacked Clean Colored Layer Bars + Emerald Beat Marker vertical snap guides
-                Box(
-                    modifier = Modifier
-                        .width(totalScrollContentDp)
-                        .weight(1f)
-                ) {
-                    if (project.bookmarks.any { it.isAiBeat }) {
+                    // Stacked Clean Colored Layer Bars + Red/Green Beat Marker vertical guides + Red Project End-Boundary
+                    Box(
+                        modifier = Modifier
+                            .width(totalScrollContentDp)
+                            .weight(1f)
+                    ) {
                         Canvas(modifier = Modifier.fillMaxSize()) {
                             val halfPx = halfViewportDp.toPx()
+                            // Bright Red Project End-Boundary Line spanning all tracks
+                            val endX = halfPx + durationMs * pxPerMs
+                            drawRect(
+                                color = Color(0xFF07070B).copy(alpha = 0.45f),
+                                topLeft = Offset(endX, 0f),
+                                size = Size((size.width - endX).coerceAtLeast(0f), size.height)
+                            )
+                            drawLine(
+                                color = redBoundaryColor.copy(alpha = 0.90f),
+                                start = Offset(endX, 0f),
+                                end = Offset(endX, size.height),
+                                strokeWidth = 2.dp.toPx()
+                            )
+                            // Vertical guides for BOTH Manual Red Beat Markers & AI Green Beat Markers
                             project.bookmarks.forEach { bm ->
-                                if (bm.isAiBeat) {
-                                    val bx = halfPx + bm.timeMs * pxPerMs
-                                    drawLine(
-                                        color = EmeraldAccent.copy(alpha = 0.24f),
-                                        start = Offset(bx, 0f),
-                                        end = Offset(bx, size.height),
-                                        strokeWidth = 1.3f
-                                    )
-                                }
+                                val bx = halfPx + bm.timeMs * pxPerMs
+                                val guideColor = if (bm.isAiBeat) EmeraldAccent.copy(alpha = 0.24f) else manualRedBeatColor.copy(alpha = 0.30f)
+                                drawLine(
+                                    color = guideColor,
+                                    start = Offset(bx, 0f),
+                                    end = Offset(bx, size.height),
+                                    strokeWidth = 1.35f
+                                )
                             }
                         }
-                    }
-                    if (reversedLayers.isNotEmpty()) {
-                        LazyColumn(
-                            modifier = Modifier.fillMaxSize(),
-                            contentPadding = PaddingValues(bottom = 84.dp)
-                        ) {
-                            items(reversedLayers, key = { it.id }) { layer ->
-                                ScrollableTimelineTrackRow(
-                                    layer = layer,
-                                    parentName = layer.parentId?.let { layerNames[it] },
-                                    selected = layer.id in state.selectedLayerIds,
-                                    halfViewportDp = halfViewportDp,
-                                    pxPerSecondDp = pxPerSecondDp,
-                                    pxPerMs = pxPerMs,
-                                    onSelect = {
-                                        viewModel.selectLayer(layer.id, openInspector = !showCheckboxes)
-                                    },
-                                    onLongPress = {
-                                        viewModel.enterMultiSelectWithLayer(layer.id)
-                                    },
-                                    onLayerDragStateChange = { dragging ->
-                                        isDraggingLayerBar = dragging
-                                    },
-                                    onDragStart = { viewModel.beginInteractiveDrag() },
-                                    onDragEnd = { viewModel.endInteractiveDrag() },
-                                    onShiftTiming = { deltaMs -> viewModel.shiftLayerTiming(layer.id, deltaMs) },
-                                    onTrim = { ns, ne -> viewModel.trimLayer(layer.id, ns, ne) }
-                                )
+                        if (reversedLayers.isNotEmpty()) {
+                            LazyColumn(
+                                modifier = Modifier.fillMaxSize(),
+                                contentPadding = PaddingValues(bottom = 84.dp)
+                            ) {
+                                items(reversedLayers, key = { it.id }) { layer ->
+                                    val layerSnapTargets = remember(timelineLayers, project.bookmarks, durationMs, layer.id) {
+                                        TimelineSnapEngine.collectSnapTargets(
+                                            layers = timelineLayers,
+                                            bookmarks = project.bookmarks,
+                                            projectDurationMs = durationMs,
+                                            excludeLayerId = layer.id
+                                        )
+                                    }
+                                    ScrollableTimelineTrackRow(
+                                        layer = layer,
+                                        parentName = layer.parentId?.let { layerNames[it] },
+                                        selected = layer.id in state.selectedLayerIds,
+                                        halfViewportDp = halfViewportDp,
+                                        pxPerSecondDp = pxPerSecondDp,
+                                        pxPerMs = pxPerMs,
+                                        snapTargets = layerSnapTargets,
+                                        snapThresholdMs = snapThresholdMs,
+                                        onSelect = {
+                                            viewModel.selectLayer(layer.id, openInspector = !showCheckboxes)
+                                        },
+                                        onLongPress = {
+                                            viewModel.enterMultiSelectWithLayer(layer.id)
+                                        },
+                                        onLayerDragStateChange = { dragging ->
+                                            isDraggingLayerBar = dragging
+                                        },
+                                        onDragStart = { viewModel.beginInteractiveDrag() },
+                                        onDragEnd = { viewModel.endInteractiveDrag() },
+                                        onSetTiming = { ns, ne -> viewModel.setLayerTimingDirect(layer.id, ns, ne) },
+                                        onTrim = { ns, ne -> viewModel.trimLayer(layer.id, ns, ne) }
+                                    )
+                                }
                             }
                         }
                     }
@@ -2766,43 +3139,66 @@ private fun MultiLayerTimelinePanel(
                 }
             }
 
-            // SHARP EMERALD GREEN VERTICAL CENTER PLAYHEAD + FLOATING MONOSPACE TIMECODE PILL (00:00:00)
+            // SHARP FIXED CENTER PLAYHEAD + CLICKABLE MONOSPACE TIMECODE PILL (TAP TO ADD / REMOVE RED BEAT MARKER)
+            val isOnBeatMarker = remember(project.bookmarks, state.playheadMs) {
+                project.bookmarks.any { abs(it.timeMs - state.playheadMs) <= TimelineNavigationHelper.MANUAL_MARKER_TOGGLE_TOLERANCE_MS }
+            }
+            val pillBorderColor = when {
+                isOnBeatMarker -> Color(0xFFFF3B4E)
+                isPlayheadSnapped -> Color(0xFF38BDF8)
+                else -> EmeraldAccent
+            }
             Box(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .fillMaxHeight()
-                    .width(92.dp),
+                    .width(104.dp),
                 contentAlignment = Alignment.TopCenter
             ) {
-                // Sharp vertical emerald green center line
+                // Sharp vertical emerald green fixed center line
                 Box(
                     modifier = Modifier
                         .padding(top = 20.dp)
-                        .width(1.75.dp)
+                        .width(if (isPlayheadSnapped) 2.25.dp else 1.75.dp)
                         .fillMaxHeight()
-                        .background(EmeraldAccent)
+                        .background(if (isPlayheadSnapped) Color(0xFF38BDF8) else EmeraldAccent)
                 )
-                // Floating monospace timecode pill (00:00:00)
+                // Clickable floating monospace timecode pill (00:00:00) -> Tap adds/removes Red Beat Marker
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Surface(
-                        color = Color(0xFF0A1E15),
+                        onClick = {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            viewModel.toggleRedBeatMarkerAtPlayhead()
+                        },
+                        color = if (isOnBeatMarker) Color(0xFF2B0E16) else Color(0xFF0A1E15),
                         shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(1.dp, EmeraldAccent),
+                        border = BorderStroke(1.2.dp, pillBorderColor),
                         shadowElevation = 6.dp,
                         modifier = Modifier
-                            .padding(top = 3.dp)
+                            .padding(top = 2.dp)
                             .testTag("transport_timecode")
                     ) {
-                        Text(
-                            text = StudioViewModel.formatTimecode(state.playheadMs, project.fps),
-                            style = StudioTimecodeStyle.copy(
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Bold,
-                                letterSpacing = 0.4.sp
-                            ),
-                            color = EmeraldAccent,
-                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(5.dp)
+                                    .clip(CircleShape)
+                                    .background(if (isOnBeatMarker) Color(0xFFFF3B4E) else Color(0xFFFF3B4E).copy(alpha = 0.72f))
+                            )
+                            Text(
+                                text = StudioViewModel.formatTimecode(state.playheadMs, project.fps),
+                                style = StudioTimecodeStyle.copy(
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    letterSpacing = 0.4.sp
+                                ),
+                                color = if (isOnBeatMarker) Color(0xFFFF6B7A) else EmeraldAccent
+                            )
+                        }
                     }
                     Canvas(modifier = Modifier.size(width = 8.dp, height = 4.dp)) {
                         val p = Path().apply {
@@ -2811,7 +3207,7 @@ private fun MultiLayerTimelinePanel(
                             lineTo(size.width / 2f, size.height)
                             close()
                         }
-                        drawPath(p, color = EmeraldAccent)
+                        drawPath(p, color = pillBorderColor)
                     }
                 }
             }
@@ -2828,14 +3224,17 @@ private fun ScrollableTimelineTrackRow(
     halfViewportDp: androidx.compose.ui.unit.Dp,
     pxPerSecondDp: androidx.compose.ui.unit.Dp,
     pxPerMs: Float,
+    snapTargets: List<Long>,
+    snapThresholdMs: Long,
     onSelect: () -> Unit,
     onLongPress: () -> Unit,
     onLayerDragStateChange: (Boolean) -> Unit,
     onDragStart: () -> Unit,
     onDragEnd: () -> Unit,
-    onShiftTiming: (Long) -> Unit,
+    onSetTiming: (Long, Long) -> Unit,
     onTrim: (Long, Long) -> Unit
 ) {
+    val haptic = LocalHapticFeedback.current
     val trackColor = trackColorFor(layer.type)
     val startOffsetDp = halfViewportDp + pxPerSecondDp * (layer.startTimeMs / 1000f)
     val barWidthDp = (pxPerSecondDp * ((layer.endTimeMs - layer.startTimeMs).coerceAtLeast(150L) / 1000f)).coerceAtLeast(48.dp)
@@ -2843,10 +3242,12 @@ private fun ScrollableTimelineTrackRow(
     val latestStartMs by rememberUpdatedState(layer.startTimeMs)
     val latestEndMs by rememberUpdatedState(layer.endTimeMs)
     val latestPxPerMs by rememberUpdatedState(pxPerMs)
+    val latestSnapTargets by rememberUpdatedState(snapTargets)
+    val latestSnapThresholdMs by rememberUpdatedState(snapThresholdMs)
     val latestOnLayerDragStateChange by rememberUpdatedState(onLayerDragStateChange)
     val latestOnDragStart by rememberUpdatedState(onDragStart)
     val latestOnDragEnd by rememberUpdatedState(onDragEnd)
-    val latestOnShiftTiming by rememberUpdatedState(onShiftTiming)
+    val latestOnSetTiming by rememberUpdatedState(onSetTiming)
     val latestOnTrim by rememberUpdatedState(onTrim)
     val latestLocked by rememberUpdatedState(layer.locked)
     var isShifting by remember { mutableStateOf(false) }
@@ -2896,7 +3297,7 @@ private fun ScrollableTimelineTrackRow(
                     .background(trackColor.copy(alpha = if (selected || isShifting) 0.28f else 0.19f))
             )
 
-            // ZONE 1: MIDDLE BAR BODY — Tap to select, Long-Press to multi-select, Horizontal Drag to slide layer left/right (aage-piche)
+            // ZONE 1: MIDDLE BAR BODY — Tap to select, Long-Press to multi-select, Magnetic Horizontal Slide
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -2905,12 +3306,18 @@ private fun ScrollableTimelineTrackRow(
                         onClick = onSelect,
                         onLongClick = onLongPress
                     )
-                    .pointerInput(Unit) {
+                    .pointerInput(layer.id) {
+                        var rawStartMs = 0L
+                        var clipDurMs = 0L
                         var accumPx = 0f
+                        var lastSnapTarget: Long? = null
                         detectHorizontalDragGestures(
                             onDragStart = {
                                 if (!latestLocked) {
+                                    rawStartMs = latestStartMs
+                                    clipDurMs = (latestEndMs - latestStartMs).coerceAtLeast(150L)
                                     accumPx = 0f
+                                    lastSnapTarget = null
                                     isShifting = true
                                     latestOnLayerDragStateChange(true)
                                     latestOnDragStart()
@@ -2918,6 +3325,7 @@ private fun ScrollableTimelineTrackRow(
                             },
                             onDragEnd = {
                                 accumPx = 0f
+                                lastSnapTarget = null
                                 if (isShifting) {
                                     isShifting = false
                                     latestOnLayerDragStateChange(false)
@@ -2926,6 +3334,7 @@ private fun ScrollableTimelineTrackRow(
                             },
                             onDragCancel = {
                                 accumPx = 0f
+                                lastSnapTarget = null
                                 if (isShifting) {
                                     isShifting = false
                                     latestOnLayerDragStateChange(false)
@@ -2937,11 +3346,18 @@ private fun ScrollableTimelineTrackRow(
                                     change.consume()
                                     val ppm = latestPxPerMs.coerceAtLeast(0.01f)
                                     accumPx += dragAmount
-                                    val deltaMs = (accumPx / ppm).toLong()
-                                    if (deltaMs != 0L) {
-                                        accumPx -= deltaMs * ppm
-                                        latestOnShiftTiming(deltaMs)
+                                    val candidateRawStart = (rawStartMs + (accumPx / ppm).toLong()).coerceAtLeast(0L)
+                                    val snap = TimelineSnapEngine.snapLayerShift(
+                                        rawStartMs = candidateRawStart,
+                                        clipDurationMs = clipDurMs,
+                                        targets = latestSnapTargets,
+                                        thresholdMs = latestSnapThresholdMs
+                                    )
+                                    if (snap.didSnap && snap.matchedTargetMs != lastSnapTarget) {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                     }
+                                    lastSnapTarget = if (snap.didSnap) snap.matchedTargetMs else null
+                                    latestOnSetTiming(snap.snappedMs, snap.snappedMs + clipDurMs)
                                 }
                             }
                         )
@@ -3082,29 +3498,35 @@ private fun ScrollableTimelineTrackRow(
                 }
             }
 
-            // ZONE 2: LEFT TRIM HANDLE — Crisp 4dp Color-Coded Accent Strip + Independent Horizontal Trim Drag
+            // ZONE 2: LEFT TRIM HANDLE — Crisp 4dp Color-Coded Accent Strip + Magnetic Horizontal Trim Drag
             Box(
                 modifier = Modifier
                     .align(Alignment.CenterStart)
                     .width(trimHandleW)
                     .fillMaxHeight()
-                    .pointerInput(Unit) {
+                    .pointerInput(layer.id) {
+                        var baseStartMs = 0L
                         var accumPx = 0f
+                        var lastSnapTarget: Long? = null
                         detectHorizontalDragGestures(
                             onDragStart = {
                                 if (!latestLocked) {
+                                    baseStartMs = latestStartMs
                                     accumPx = 0f
+                                    lastSnapTarget = null
                                     latestOnLayerDragStateChange(true)
                                     latestOnDragStart()
                                 }
                             },
                             onDragEnd = {
                                 accumPx = 0f
+                                lastSnapTarget = null
                                 latestOnLayerDragStateChange(false)
                                 latestOnDragEnd()
                             },
                             onDragCancel = {
                                 accumPx = 0f
+                                lastSnapTarget = null
                                 latestOnLayerDragStateChange(false)
                                 latestOnDragEnd()
                             },
@@ -3113,11 +3535,17 @@ private fun ScrollableTimelineTrackRow(
                                     change.consume()
                                     val ppm = latestPxPerMs.coerceAtLeast(0.01f)
                                     accumPx += dragAmount
-                                    val deltaMs = (accumPx / ppm).toLong()
-                                    if (deltaMs != 0L) {
-                                        accumPx -= deltaMs * ppm
-                                        latestOnTrim(latestStartMs + deltaMs, latestEndMs)
+                                    val rawStart = (baseStartMs + (accumPx / ppm).toLong()).coerceAtLeast(0L)
+                                    val snap = TimelineSnapEngine.snapTimestamp(
+                                        rawMs = rawStart,
+                                        targets = latestSnapTargets,
+                                        thresholdMs = latestSnapThresholdMs
+                                    )
+                                    if (snap.didSnap && snap.matchedTargetMs != lastSnapTarget) {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                     }
+                                    lastSnapTarget = if (snap.didSnap) snap.matchedTargetMs else null
+                                    latestOnTrim(snap.snappedMs, latestEndMs)
                                 }
                             }
                         )
@@ -3133,29 +3561,35 @@ private fun ScrollableTimelineTrackRow(
                 )
             }
 
-            // ZONE 3: RIGHT TRIM HANDLE — Independent Horizontal Trim Drag
+            // ZONE 3: RIGHT TRIM HANDLE — Independent Magnetic Horizontal Trim Drag
             Box(
                 modifier = Modifier
                     .align(Alignment.CenterEnd)
                     .width(trimHandleW)
                     .fillMaxHeight()
-                    .pointerInput(Unit) {
+                    .pointerInput(layer.id) {
+                        var baseEndMs = 0L
                         var accumPx = 0f
+                        var lastSnapTarget: Long? = null
                         detectHorizontalDragGestures(
                             onDragStart = {
                                 if (!latestLocked) {
+                                    baseEndMs = latestEndMs
                                     accumPx = 0f
+                                    lastSnapTarget = null
                                     latestOnLayerDragStateChange(true)
                                     latestOnDragStart()
                                 }
                             },
                             onDragEnd = {
                                 accumPx = 0f
+                                lastSnapTarget = null
                                 latestOnLayerDragStateChange(false)
                                 latestOnDragEnd()
                             },
                             onDragCancel = {
                                 accumPx = 0f
+                                lastSnapTarget = null
                                 latestOnLayerDragStateChange(false)
                                 latestOnDragEnd()
                             },
@@ -3164,11 +3598,17 @@ private fun ScrollableTimelineTrackRow(
                                     change.consume()
                                     val ppm = latestPxPerMs.coerceAtLeast(0.01f)
                                     accumPx += dragAmount
-                                    val deltaMs = (accumPx / ppm).toLong()
-                                    if (deltaMs != 0L) {
-                                        accumPx -= deltaMs * ppm
-                                        latestOnTrim(latestStartMs, latestEndMs + deltaMs)
+                                    val rawEnd = (baseEndMs + (accumPx / ppm).toLong()).coerceAtLeast(latestStartMs + 150L)
+                                    val snap = TimelineSnapEngine.snapTimestamp(
+                                        rawMs = rawEnd,
+                                        targets = latestSnapTargets,
+                                        thresholdMs = latestSnapThresholdMs
+                                    )
+                                    if (snap.didSnap && snap.matchedTargetMs != lastSnapTarget) {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                     }
+                                    lastSnapTarget = if (snap.didSnap) snap.matchedTargetMs else null
+                                    latestOnTrim(latestStartMs, snap.snappedMs)
                                 }
                             }
                         )

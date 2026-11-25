@@ -41,9 +41,42 @@ enum class DashboardTab {
 }
 
 enum class PreviewQuality(val label: String, val shortLabel: String, val maxLongEdge: Int) {
-    AUTO("Auto", "AUTO", 1920),
-    FULL_HD("Full HD", "HD", 1920),
-    BALANCED("Balanced", "BAL", 1080)
+    AUTO("Auto", "Auto", 540),
+    QUARTER("1/4", "1/4", 360),
+    HALF("1/2", "1/2", 540),
+    FULL("Full", "Full", 1080);
+
+    companion object {
+        /**
+         * Resolves preview canvas dimensions based on user-selected [PreviewQuality] and playback state.
+         * Never alters final MP4 export resolution ([ResolutionPreset]).
+         */
+        fun resolvePreviewDimensions(
+            projWidth: Int,
+            projHeight: Int,
+            quality: PreviewQuality,
+            isPlaying: Boolean,
+            isFastDraft: Boolean
+        ): Pair<Int, Int> {
+            val safeW = projWidth.coerceAtLeast(16)
+            val safeH = projHeight.coerceAtLeast(16)
+            val projMax = max(safeW, safeH)
+            val targetMaxEdge = when (quality) {
+                AUTO -> when {
+                    isFastDraft -> 480
+                    isPlaying -> 540
+                    else -> min(projMax, 720)
+                }
+                QUARTER -> min(projMax, 360)
+                HALF -> min(projMax, 540)
+                FULL -> min(projMax, 1080)
+            }.coerceAtLeast(240)
+            val scale = (targetMaxEdge.toFloat() / projMax.toFloat()).coerceAtMost(1f)
+            val pw = (safeW * scale).roundToInt().coerceIn(180, 1920)
+            val ph = (safeH * scale).roundToInt().coerceIn(180, 1920)
+            return pw to ph
+        }
+    }
 }
 
 enum class InspectorTab(val label: String) {
@@ -51,6 +84,7 @@ enum class InspectorTab(val label: String) {
     COLOR_FILL("Color & Fill"),
     BORDER_SHADOW("Border & Glow"),
     BLENDING("Blending"),
+    TEXT_ANIMATOR("Text Animator"),
     EFFECTS("Effects"),
     CONTENT("Edit")
 }
@@ -102,6 +136,7 @@ data class StudioUiState(
     val selectedLayerIds: Set<String> = emptySet(),
     val activeInspectorTab: InspectorTab = InspectorTab.TRANSFORM,
     val showInspector: Boolean = false,
+    val textInspectorShowHub: Boolean = true,
     val showAddLayerSheet: Boolean = false,
     val showEffectsBrowser: Boolean = false,
     val showPresetsSheet: Boolean = false,
@@ -142,7 +177,12 @@ data class StudioUiState(
     val hardwareAccelEnabled: Boolean = true,
     val showGridGuides: Boolean = false,
     val autoSaveEnabled: Boolean = true,
-    val snackbarMessage: String? = null
+    val snackbarMessage: String? = null,
+    val editingCcPresetId: String? = null,
+    val editingCcParams: CcPresetParams? = null,
+    val ccPresetsRevision: Int = StudioPresetLibrary.revision,
+    val timelineJumpSeq: Long = 0L,
+    val lastBeatFeedbackSeq: Long = 0L
 ) {
     val nextDefaultProjectName: String
         get() = ProjectNaming.nextSequentialProjectName(projects.map { it.name })
@@ -172,7 +212,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     private val exportEngine = ExportEngine(application, renderEngine)
     private val audioSync = AudioSyncController(application)
 
-    private val _uiState = MutableStateFlow(StudioUiState(availableFonts = fontManager.listAllFonts()))
+    private val _uiState = MutableStateFlow(
+        StudioUiState(
+            availableFonts = fontManager.listAllFonts(),
+            exportState = ExportRepository.exportState.value
+        )
+    )
     val uiState: StateFlow<StudioUiState> = _uiState.asStateFlow()
 
     private val undoStack = ArrayDeque<Project>()
@@ -190,15 +235,19 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     private var renderRequestSeq = 0L
     @Volatile
     private var precisePlayheadUs = 0L
-    private var exportJob: Job? = null
     private var saveDebounceJob: Job? = null
     private var thumbnailJob: Job? = null
     private var preDragProjectSnapshot: Project? = null
     private var viewportWidthPx: Int = 1080
     private var viewportHeightPx: Int = 1920
     private var viewportZoom: Float = 1f
+    private var previewBufferA: Bitmap? = null
+    private var previewBufferB: Bitmap? = null
+    private var usePreviewBufferA: Boolean = true
 
     init {
+        StudioPresetLibrary.init(application)
+        _uiState.update { it.copy(ccPresetsRevision = StudioPresetLibrary.revision) }
         viewModelScope.launch {
             repository.ensureStarterData()
         }
@@ -212,14 +261,46 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 _uiState.update { it.copy(elements = list) }
             }
         }
+        // Mirror singleton ExportRepository state so UI always stays synced with ExportForegroundService
+        // across app minimization, screen lock, notification tap, or ViewModel recreation.
+        viewModelScope.launch {
+            var previousState: ExportUiState = ExportRepository.exportState.value
+            ExportRepository.exportState.collect { nextExportState ->
+                _uiState.update { current ->
+                    current.copy(
+                        exportState = nextExportState,
+                        isSavingToGallery = if (nextExportState is ExportUiState.Running) false else current.isSavingToGallery
+                    )
+                }
+                if (previousState is ExportUiState.Running && nextExportState is ExportUiState.Success) {
+                    val active = _uiState.value.activeProject
+                    val exportedProj = ExportRepository.activeProject.value
+                    if (!nextExportState.result.format.isAudio && active != null && exportedProj?.id == active.id) {
+                        captureCurrentFrameAsThumbnail(showToast = false)
+                    }
+                }
+                previousState = nextExportState
+            }
+        }
         // Conflated off-main-thread preview render pipeline on Dispatchers.Default:
-        // - During live playback: NEVER cancels an in-flight frame on vsync tick (eliminates playback
-        //   starvation & micro-stutter), always rendering the latest conflated playhead immediately.
-        // - During scrubbing/dragging while paused: aborts stale frames immediately for snappy feedback.
+        // - Uses PreviewQuality proxy resolution (Auto/1/4/1/2/Full) to keep playback & scrubbing snappy
+        // - Double-buffers reusable ARGB_8888 Bitmaps (A/B) to eliminate per-frame GC stalls
+        // - Aborts stale paused/scrubbing renders immediately; never starves live playback ticks
         viewModelScope.launch(Dispatchers.Default) {
             renderRequests.collect { reqSeq ->
                 val st = _uiState.value
-                val proj = st.activeProject ?: return@collect
+                val baseProj = st.activeProject ?: return@collect
+                val liveCcId = st.editingCcPresetId
+                val liveCcParams = st.editingCcParams
+                val proj = if (liveCcId != null && liveCcParams != null) {
+                    buildLiveCcPreviewProject(
+                        project = baseProj,
+                        selectedLayerId = st.primarySelectedLayer?.id,
+                        presetId = liveCcId,
+                        params = liveCcParams
+                    )
+                } else baseProj
+
                 val t = st.playheadMs
                 val rawUs = precisePlayheadUs
                 val tUs = if (abs((rawUs / 1000L) - t) <= 1L) rawUs else t * 1000L
@@ -228,23 +309,22 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 val scrubbing = st.isScrubbing
                 val useCamera = st.cameraPreviewEnabled
                 val quality = st.previewQuality
-                val vpLongEdge = (max(viewportWidthPx, viewportHeightPx) * viewportZoom.coerceIn(1f, 1.85f)).toInt()
 
-                val projMax = max(proj.width, proj.height).coerceAtLeast(720)
                 val isFastDraft = interacting || scrubbing
-                val isHighQuality = quality == PreviewQuality.AUTO || quality == PreviewQuality.FULL_HD
-                val targetMaxEdge = when {
-                    isFastDraft -> if (isHighQuality) 540 else 440
-                    playing -> if (isHighQuality) 720 else 560
-                    else -> {
-                        val minCrisp = if (isHighQuality) 1280 else 900
-                        vpLongEdge.coerceIn(minCrisp, min(quality.maxLongEdge, max(projMax, 1080)))
-                    }
-                }
-                val scale = targetMaxEdge.toFloat() / projMax
-                val pw = (proj.width * scale).toInt().coerceIn(240, 1920)
-                val ph = (proj.height * scale).toInt().coerceIn(240, 1920)
+                val (pw, ph) = PreviewQuality.resolvePreviewDimensions(
+                    projWidth = proj.width,
+                    projHeight = proj.height,
+                    quality = quality,
+                    isPlaying = playing,
+                    isFastDraft = isFastDraft
+                )
                 val ctx = currentCoroutineContext()
+
+                val currentShown = _uiState.value.previewBitmap
+                val candidateReuse = if (usePreviewBufferA) previewBufferA else previewBufferB
+                val reusableTarget = candidateReuse?.takeIf {
+                    !it.isRecycled && it !== currentShown && it.width == pw && it.height == ph
+                }
 
                 val bmp = runCatching {
                     renderEngine.renderFrame(
@@ -256,12 +336,15 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         useCamera = useCamera,
                         interactiveFastPath = isFastDraft || playing,
                         shouldCancel = { !ctx.isActive || (!playing && reqSeq != renderRequestSeq) },
-                        timeUs = tUs
+                        timeUs = tUs,
+                        reusableTargetBitmap = reusableTarget
                     )
                 }.getOrNull() ?: return@collect
 
                 if (!ctx.isActive || (!playing && reqSeq != renderRequestSeq)) {
-                    if (!bmp.isRecycled) bmp.recycle()
+                    if (bmp !== previewBufferA && bmp !== previewBufferB && !bmp.isRecycled) {
+                        bmp.recycle()
+                    }
                     return@collect
                 }
                 val origBmp = if (_uiState.value.topazSplitCompareEnabled) {
@@ -283,10 +366,29 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     null
                 }
                 if (!ctx.isActive || (!playing && reqSeq != renderRequestSeq)) {
-                    if (!bmp.isRecycled) bmp.recycle()
+                    if (bmp !== previewBufferA && bmp !== previewBufferB && !bmp.isRecycled) {
+                        bmp.recycle()
+                    }
                     if (origBmp != null && !origBmp.isRecycled) origBmp.recycle()
                     return@collect
                 }
+
+                // Store into active double-buffer slot and flip for next frame
+                if (usePreviewBufferA) {
+                    val old = previewBufferA
+                    if (old != null && old !== bmp && old !== currentShown && !old.isRecycled) {
+                        old.recycle()
+                    }
+                    previewBufferA = bmp
+                } else {
+                    val old = previewBufferB
+                    if (old != null && old !== bmp && old !== currentShown && !old.isRecycled) {
+                        old.recycle()
+                    }
+                    previewBufferB = bmp
+                }
+                usePreviewBufferA = !usePreviewBufferA
+
                 val scopeData = if (_uiState.value.showVectorscope) {
                     runCatching { ProToolsEngine.computeVectorscope(bmp) }.getOrNull()
                 } else {
@@ -301,6 +403,33 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 }
             }
         }
+    }
+
+    private fun buildLiveCcPreviewProject(
+        project: Project,
+        selectedLayerId: String?,
+        presetId: String,
+        params: CcPresetParams
+    ): Project {
+        val visualTarget = project.layers.firstOrNull {
+            it.id == selectedLayerId && it.type != LayerType.AUDIO && it.type != LayerType.CAMERA && it.type != LayerType.NULL_ADJUSTMENT
+        } ?: project.layers.firstOrNull {
+            it.type == LayerType.VIDEO || it.type == LayerType.IMAGE || it.type == LayerType.SHAPE || it.type == LayerType.TEXT
+        } ?: return project
+        val previewStack = StudioPresetLibrary.buildCcEffectStack(presetId, params)
+        val ccEffectIds = setOf(
+            "ae_magic_bullet_looks", "ae_looks_colorista", "ae_looks_hue_sat", "ae_looks_ca",
+            "ae_looks_haze_flare", "ae_looks_edge_softness", "ae_hue_saturation",
+            "ae_s_sharpen", "ae_bcc_unsharp_mask", "ae_s_glow", "vignette"
+        )
+        return project.copy(
+            layers = project.layers.map { layer ->
+                if (layer.id == visualTarget.id) {
+                    val kept = layer.effects.filterNot { it.definitionId in ccEffectIds }
+                    layer.copy(effects = kept + previewStack)
+                } else layer
+            }
+        )
     }
 
     // ==================== NAVIGATION ====================
@@ -347,7 +476,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 showPresetsSheet = false,
                 showReplaceMediaType = null,
                 showExportDialog = false,
-                exportState = ExportUiState.Idle,
+                exportState = ExportRepository.exportState.value,
                 vectorEditMode = false,
                 easingTarget = null,
                 topazSplitCompareEnabled = false,
@@ -436,7 +565,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 multiSelectMode = false,
                 showInspector = false,
                 showExportDialog = false,
-                exportState = ExportUiState.Idle,
+                exportState = ExportRepository.exportState.value,
                 vectorEditMode = false,
                 xmlImportBanner = importBanner,
                 canUndo = false,
@@ -841,28 +970,137 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun toggleBookmarkAtPlayhead() {
+        toggleRedBeatMarkerAtPlayhead()
+    }
+
+    /**
+     * Tapping the timeline timer (00:00:00) adds a bright Red Beat Marker at the current playhead,
+     * or removes an existing beat marker within 20ms tolerance.
+     */
+    fun toggleRedBeatMarkerAtPlayhead() {
         val t = _uiState.value.playheadMs
+        var added = false
         mutateProject { p ->
-            val existing = p.bookmarks.firstOrNull { abs(it.timeMs - t) < 80L }
-            if (existing != null) {
-                showSnackbar("Bookmark removed")
-                p.copy(bookmarks = p.bookmarks.filterNot { it.id == existing.id })
-            } else {
-                showSnackbar("Bookmark dropped at ${formatTimecode(t, p.fps)}")
-                p.copy(bookmarks = (p.bookmarks + Bookmark(timeMs = t, label = "Beat ${p.bookmarks.size + 1}")).sortedBy { it.timeMs })
-            }
+            val result = TimelineNavigationHelper.toggleRedBeatMarker(
+                bookmarks = p.bookmarks,
+                playheadMs = t,
+                toleranceMs = 20L
+            )
+            added = result.added
+            p.copy(bookmarks = result.updatedBookmarks)
         }
+        _uiState.update { it.copy(lastBeatFeedbackSeq = it.lastBeatFeedbackSeq + 1L) }
+        val fps = _uiState.value.activeProject?.fps ?: 60
+        showSnackbar(
+            if (added) "Red beat marker at ${formatTimecode(t, fps)}"
+            else "Beat marker removed"
+        )
     }
 
     fun jumpBookmark(forward: Boolean) {
+        if (forward) jumpToNextBeatOrEdge() else jumpToPreviousBeatOrEdge()
+    }
+
+    /**
+     * Transport Next (>|) button: jumps sequentially to the smallest beat marker > playhead + 15ms,
+     * falling back to the next layer start/end edge or project end if no beat marker follows.
+     */
+    fun jumpToNextBeatOrEdge() {
         val proj = _uiState.value.activeProject ?: return
         val t = _uiState.value.playheadMs
-        val target = if (forward) {
-            proj.bookmarks.map { it.timeMs }.filter { it > t + 30L }.minOrNull()
-        } else {
-            proj.bookmarks.map { it.timeMs }.filter { it < t - 30L }.maxOrNull()
+        val target = TimelineNavigationHelper.nextBeatOrEdgeMs(
+            playheadMs = t,
+            bookmarks = proj.bookmarks,
+            layers = _uiState.value.currentTimelineLayers,
+            projectDurationMs = proj.effectiveDurationMs
+        )
+        precisePlayheadUs = target * 1000L
+        _uiState.update {
+            it.copy(
+                isPlaying = false,
+                playheadMs = target,
+                timelineJumpSeq = it.timelineJumpSeq + 1L
+            )
         }
-        if (target != null) setPlayhead(target, snapToBookmarks = false)
+        audioSync.sync(proj.layers, target, false)
+        requestPreviewRender()
+    }
+
+    /**
+     * Transport Previous (|<) button: jumps sequentially to the largest beat marker < playhead - 15ms,
+     * falling back to the previous layer start/end edge or 00:00:00 if no beat marker precedes.
+     */
+    fun jumpToPreviousBeatOrEdge() {
+        val proj = _uiState.value.activeProject ?: return
+        val t = _uiState.value.playheadMs
+        val target = TimelineNavigationHelper.previousBeatOrEdgeMs(
+            playheadMs = t,
+            bookmarks = proj.bookmarks,
+            layers = _uiState.value.currentTimelineLayers
+        )
+        precisePlayheadUs = target * 1000L
+        _uiState.update {
+            it.copy(
+                isPlaying = false,
+                playheadMs = target,
+                timelineJumpSeq = it.timelineJumpSeq + 1L
+            )
+        }
+        audioSync.sync(proj.layers, target, false)
+        requestPreviewRender()
+    }
+
+    // ==================== IN-PLACE CC PRESET EDITOR ====================
+
+    fun startEditingCcPreset(presetId: String) {
+        val params = StudioPresetLibrary.getCcParams(presetId)
+        _uiState.update {
+            it.copy(
+                showPresetsSheet = false,
+                showInspector = false,
+                editingCcPresetId = presetId,
+                editingCcParams = params
+            )
+        }
+        requestPreviewRender()
+    }
+
+    fun updateEditingCcParams(params: CcPresetParams) {
+        _uiState.update { it.copy(editingCcParams = params.clamped()) }
+        requestPreviewRender()
+    }
+
+    fun resetEditingCcPreset() {
+        val id = _uiState.value.editingCcPresetId ?: return
+        val def = StudioPresetLibrary.defaultCcParams(id)
+        _uiState.update { it.copy(editingCcParams = def) }
+        requestPreviewRender()
+    }
+
+    fun saveEditingCcPreset() {
+        val id = _uiState.value.editingCcPresetId ?: return
+        val params = _uiState.value.editingCcParams ?: return
+        StudioPresetLibrary.updateCcPresetInPlace(id, params)
+        val presetName = StudioPresetLibrary.findById(id)?.name ?: "CC Preset"
+        _uiState.update {
+            it.copy(
+                editingCcPresetId = null,
+                editingCcParams = null,
+                ccPresetsRevision = StudioPresetLibrary.revision
+            )
+        }
+        showSnackbar("Updated \"$presetName\" in-place")
+        requestPreviewRender()
+    }
+
+    fun cancelEditingCcPreset() {
+        _uiState.update {
+            it.copy(
+                editingCcPresetId = null,
+                editingCcParams = null
+            )
+        }
+        requestPreviewRender()
     }
 
     // ==================== SELECTION & LAYER CRUD ====================
@@ -910,10 +1148,13 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 setOf(layerId)
             }
             val stillMulti = st.multiSelectMode && nextSet.isNotEmpty()
+            val selectedLayer = st.currentTimelineLayers.firstOrNull { it.id == nextSet.firstOrNull() }
+            val switchedLayer = nextSet != st.selectedLayerIds
             st.copy(
                 multiSelectMode = stillMulti,
                 selectedLayerIds = nextSet,
                 showInspector = if (openInspector && !stillMulti && nextSet.size == 1) true else st.showInspector && nextSet.size == 1,
+                textInspectorShowHub = if (selectedLayer?.type == LayerType.TEXT && (switchedLayer || !st.showInspector)) true else st.textInspectorShowHub,
                 vectorEditMode = if (nextSet.size != 1) false else st.vectorEditMode,
                 showQuickFontStrip = false
             )
@@ -925,6 +1166,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             it.copy(
                 selectedLayerIds = emptySet(),
                 showInspector = false,
+                textInspectorShowHub = true,
                 vectorEditMode = false,
                 multiSelectMode = false,
                 showQuickFontStrip = false
@@ -965,18 +1207,172 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update {
             it.copy(
                 showInspector = show,
+                textInspectorShowHub = if (show && it.primarySelectedLayer?.type == LayerType.TEXT) true else it.textInspectorShowHub,
                 showQuickFontStrip = if (!show) false else it.showQuickFontStrip
             )
         }
     }
 
     fun setInspectorTab(tab: InspectorTab) {
-        _uiState.update { it.copy(activeInspectorTab = tab, showInspector = true) }
+        _uiState.update { it.copy(activeInspectorTab = tab, showInspector = true, textInspectorShowHub = false) }
+    }
+
+    fun openTextInspectorPanel(tab: InspectorTab) {
+        _uiState.update {
+            it.copy(
+                activeInspectorTab = tab,
+                showInspector = true,
+                textInspectorShowHub = false,
+                showQuickFontStrip = false
+            )
+        }
+    }
+
+    fun returnToTextEditHub() {
+        _uiState.update {
+            it.copy(
+                textInspectorShowHub = true,
+                showQuickFontStrip = false
+            )
+        }
+    }
+
+    /**
+     * Scales the selected layer's clip duration and all attached Transform, Effect, and Text Animator
+     * keyframes proportionally by [speedFactor] (e.g., 2.0f = twice as fast / half duration, 0.5f = half speed / double duration).
+     */
+    fun scaleSelectedLayerSpeed(speedFactor: Float) {
+        val factor = speedFactor.coerceIn(0.25f, 4.0f)
+        val layer = _uiState.value.primarySelectedLayer ?: return
+        val start = layer.startTimeMs
+        val oldDur = (layer.endTimeMs - start).coerceAtLeast(150L)
+        val newDur = (oldDur / factor).roundToLong().coerceIn(200L, 600_000L)
+        fun scaleTime(t: Long): Long = start + ((t - start) / factor).roundToLong()
+        fun scaleProp(p: AnimatedProperty): AnimatedProperty =
+            if (p.keyframes.isEmpty()) p else p.copy(keyframes = p.keyframes.map { it.copy(timeMs = scaleTime(it.timeMs)) }.sortedBy { it.timeMs })
+
+        updateSelectedLayer(recordUndo = true) { l ->
+            val t = l.transform
+            val nextTransform = t.copy(
+                posX = scaleProp(t.posX),
+                posY = scaleProp(t.posY),
+                posZ = scaleProp(t.posZ),
+                scaleX = scaleProp(t.scaleX),
+                scaleY = scaleProp(t.scaleY),
+                rotation = scaleProp(t.rotation),
+                skewX = scaleProp(t.skewX),
+                skewY = scaleProp(t.skewY),
+                opacity = scaleProp(t.opacity)
+            )
+            val nextTextData = l.textData?.let { td ->
+                td.copy(
+                    animators = td.animators.map { anim ->
+                        val rs = anim.rangeSelector
+                        anim.copy(
+                            rangeSelector = rs.copy(
+                                start = scaleProp(rs.start),
+                                end = scaleProp(rs.end),
+                                offset = scaleProp(rs.offset),
+                                easeHigh = scaleProp(rs.easeHigh),
+                                easeLow = scaleProp(rs.easeLow),
+                                randomSeed = scaleProp(rs.randomSeed)
+                            ),
+                            anchorX = scaleProp(anim.anchorX),
+                            anchorY = scaleProp(anim.anchorY),
+                            anchorZ = scaleProp(anim.anchorZ),
+                            posX = scaleProp(anim.posX),
+                            posY = scaleProp(anim.posY),
+                            posZ = scaleProp(anim.posZ),
+                            scaleX = scaleProp(anim.scaleX),
+                            scaleY = scaleProp(anim.scaleY),
+                            scaleZ = scaleProp(anim.scaleZ),
+                            skew = scaleProp(anim.skew),
+                            skewAxis = scaleProp(anim.skewAxis),
+                            rotX = scaleProp(anim.rotX),
+                            rotY = scaleProp(anim.rotY),
+                            rotZ = scaleProp(anim.rotZ),
+                            opacity = scaleProp(anim.opacity),
+                            tracking = scaleProp(anim.tracking),
+                            blur = scaleProp(anim.blur),
+                            blurY = scaleProp(anim.blurY),
+                            strokeWidth = scaleProp(anim.strokeWidth),
+                            characterOffset = scaleProp(anim.characterOffset),
+                            characterValue = scaleProp(anim.characterValue)
+                        )
+                    }
+                )
+            }
+            val nextEffects = l.effects.map { fx ->
+                fx.copy(params = fx.params.mapValues { (_, prop) -> scaleProp(prop) })
+            }
+            l.copy(
+                endTimeMs = start + newDur,
+                transform = nextTransform,
+                textData = nextTextData,
+                effects = nextEffects
+            )
+        }
+        showSnackbar("Scaled timing ${"%.2g".format(factor)}x (${"%.1f".format(newDur / 1000f)}s)")
     }
 
     fun setShowAddLayerSheet(show: Boolean) = _uiState.update { it.copy(showAddLayerSheet = show) }
     fun setShowEffectsBrowser(show: Boolean) = _uiState.update { it.copy(showEffectsBrowser = show) }
-    fun setShowExportDialog(show: Boolean) = _uiState.update { it.copy(showExportDialog = show, exportState = if (!show) ExportUiState.Idle else it.exportState) }
+    fun setShowExportDialog(show: Boolean) {
+        if (show) {
+            val repoState = ExportRepository.exportState.value
+            if (repoState is ExportUiState.Success) {
+                ExportRepository.markCompletionSeen()
+            }
+            _uiState.update { it.copy(showExportDialog = true, exportState = repoState) }
+        } else {
+            if (!ExportRepository.isRunning) {
+                ExportRepository.resetIdleIfNotRunning()
+            } else {
+                showSnackbar("Export continuing in background")
+            }
+            _uiState.update {
+                it.copy(
+                    showExportDialog = false,
+                    exportState = ExportRepository.exportState.value
+                )
+            }
+        }
+    }
+
+    /**
+     * Seamlessly syncs and opens the Export screen when reopening the app from the
+     * launcher or tapping the live/completed background export notification.
+     */
+    fun syncAndOpenExportScreen(projectIdHint: String? = null, onlyIfActiveOrUnseen: Boolean = false) {
+        val repoState = ExportRepository.exportState.value
+        val hasUnseen = ExportRepository.hasUnseenCompletion.value
+        if (onlyIfActiveOrUnseen && repoState !is ExportUiState.Running && !hasUnseen) {
+            return
+        }
+        if (repoState is ExportUiState.Idle) return
+
+        val state = _uiState.value
+        val targetId = projectIdHint ?: ExportRepository.activeProject.value?.id
+        val resolvedProject = when {
+            state.activeProject != null && (targetId == null || state.activeProject.id == targetId) -> state.activeProject
+            targetId != null -> state.projects.firstOrNull { it.id == targetId } ?: ExportRepository.activeProject.value ?: state.activeProject
+            else -> ExportRepository.activeProject.value ?: state.activeProject
+        } ?: return
+
+        if (repoState is ExportUiState.Success) {
+            ExportRepository.markCompletionSeen()
+        }
+
+        _uiState.update {
+            it.copy(
+                destination = StudioDestination.EDITOR,
+                activeProject = resolvedProject.withSyncedDuration(),
+                isPlaying = false,
+                showExportDialog = true,
+                exportState = repoState
+            )
+        }
+    }
     fun setShowProjectSettings(show: Boolean) = _uiState.update { it.copy(showProjectSettings = show) }
     fun setShowVectorDrawDialog(show: Boolean) = _uiState.update { it.copy(showVectorDrawDialog = show) }
 
@@ -1014,6 +1410,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             textData = TextLayerData(text = initialText, fontSize = 74f)
         )
         insertLayer(layer)
+        _uiState.update {
+            it.copy(
+                showInspector = true,
+                textInspectorShowHub = true
+            )
+        }
     }
 
     fun addVectorPathLayer(points: List<VectorPoint> = VectorPathData.defaultStarWavePath(), closed: Boolean = false) {
@@ -1249,6 +1651,27 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 p.layers.map { l ->
                     if (l.id == groupId && l.type == LayerType.GROUP) {
                         l.copy(children = l.children.map { if (it.id == layerId) it.copy(startTimeMs = newStart, endTimeMs = newEnd) else it })
+                    } else l
+                }
+            }
+            p.copy(layers = updatedLayers)
+        }
+    }
+
+    fun setLayerTimingDirect(layerId: String, newStartMs: Long, newEndMs: Long) {
+        val target = _uiState.value.currentTimelineLayers.firstOrNull { it.id == layerId } ?: return
+        if (target.locked) return
+        val clampedStart = newStartMs.coerceAtLeast(0L)
+        val clampedEnd = newEndMs.coerceAtLeast(clampedStart + 120L)
+        if (clampedStart == target.startTimeMs && clampedEnd == target.endTimeMs) return
+        val groupId = _uiState.value.editingGroupId
+        mutateProject(recordUndo = false) { p ->
+            val updatedLayers = if (groupId == null) {
+                p.layers.map { if (it.id == layerId) it.copy(startTimeMs = clampedStart, endTimeMs = clampedEnd) else it }
+            } else {
+                p.layers.map { l ->
+                    if (l.id == groupId && l.type == LayerType.GROUP) {
+                        l.copy(children = l.children.map { if (it.id == layerId) it.copy(startTimeMs = clampedStart, endTimeMs = clampedEnd) else it })
                     } else l
                 }
             }
@@ -1558,6 +1981,24 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    /**
+     * Sets the selected layer's exact project-space position (used by preview canvas Smart Center
+     * & Alignment Guide Line magnetic snapping so dragging past a guide remains smooth and drift-free).
+     */
+    fun setSelectedLayerPositionOnCanvas(targetX: Float, targetY: Float) {
+        val sel = _uiState.value.primarySelectedLayer ?: return
+        if (sel.locked) return
+        val t = _uiState.value.playheadMs
+        updateSelectedLayer(recordUndo = false) { l ->
+            l.copy(
+                transform = l.transform.copy(
+                    posX = l.transform.posX.setValueAt(t, targetX),
+                    posY = l.transform.posY.setValueAt(t, targetY)
+                )
+            )
+        }
+    }
+
     fun scaleSelectedLayerOnCanvas(scaleDelta: Float) {
         val sel = _uiState.value.primarySelectedLayer ?: return
         if (sel.locked) return
@@ -1642,7 +2083,14 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         updateSelectedLayer { layer ->
             layer.copy(effects = layer.effects + instance)
         }
-        _uiState.update { it.copy(showEffectsBrowser = false, activeInspectorTab = InspectorTab.EFFECTS, showInspector = true) }
+        _uiState.update {
+            it.copy(
+                showEffectsBrowser = false,
+                activeInspectorTab = InspectorTab.EFFECTS,
+                showInspector = true,
+                textInspectorShowHub = false
+            )
+        }
         showSnackbar("Added ${definition.name}")
     }
 
@@ -1683,8 +2131,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             _uiState.update {
                 it.copy(
                     showPresetsSheet = false,
-                    activeInspectorTab = InspectorTab.CONTENT,
-                    showInspector = true
+                    activeInspectorTab = InspectorTab.TEXT_ANIMATOR,
+                    showInspector = true,
+                    textInspectorShowHub = false
                 )
             }
             showSnackbar("Applied ${preset.name} to ${target.name}")
@@ -1703,7 +2152,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             it.copy(
                 showPresetsSheet = false,
                 activeInspectorTab = InspectorTab.EFFECTS,
-                showInspector = true
+                showInspector = true,
+                textInspectorShowHub = false
             )
         }
         showSnackbar("Applied ${preset.name} (${newEffects.size} ${if (newEffects.size == 1) "effect" else "effects"})")
@@ -1799,8 +2249,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 _uiState.update {
                     it.copy(
                         selectedLayerIds = setOf(firstId),
-                        activeInspectorTab = if (isText && preset.textPresetId != null) InspectorTab.CONTENT else InspectorTab.EFFECTS,
-                        showInspector = true
+                        activeInspectorTab = if (isText && preset.textPresetId != null) InspectorTab.TEXT_ANIMATOR else InspectorTab.EFFECTS,
+                        showInspector = true,
+                        textInspectorShowHub = false
                     )
                 }
             }
@@ -2404,125 +2855,28 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         audioBitrateKbps: Int = 192
     ) {
         val project = (_uiState.value.activeProject ?: return).withSyncedDuration()
-        exportJob?.cancel()
-        val isAudio = format.isAudio
-        val hasTwixtorSmooth = !isAudio && format == ExportFormat.MP4_VIDEO && TwixtorVideoEngine.hasActiveTwixtorSmoothClip(project)
-        val effectiveFps = if (hasTwixtorSmooth) maxOf(fps, 60).coerceIn(12, 60) else fps.coerceIn(12, 60)
-        val estFrames = when (format) {
-            ExportFormat.STILL_FRAME -> 1
-            ExportFormat.ANIMATED_GIF -> ((project.durationMs / 1000.0) * fps.coerceIn(8, 20)).toInt().coerceIn(1, 150)
-            ExportFormat.PNG_SEQUENCE -> ((project.durationMs / 1000.0) * fps).toInt().coerceAtLeast(1)
-            ExportFormat.MP4_VIDEO -> ((project.durationMs / 1000.0) * effectiveFps).toInt().coerceAtLeast(1)
-            ExportFormat.AUDIO_M4A,
-            ExportFormat.AUDIO_WAV -> ((project.durationMs / 100L).toInt()).coerceAtLeast(10)
-        }
-        val (rawW, rawH) = project.aspectRatio.resolveDimensions(resolution)
-        val fileName = ExportEngine.defaultExportFileName(project.name, format)
-        val modeTitle = if (isAudio) "Exporting Audio" else "Exporting Video"
-        val specsRes = "${rawW}×${rawH} (${resolution.label})"
-        val specsFps = if (format == ExportFormat.ANIMATED_GIF) "${fps.coerceIn(8, 20)} fps" else "$effectiveFps fps"
-        val specsBitrate = if (isAudio) {
-            if (format == ExportFormat.AUDIO_WAV) {
-                "${(audioSampleRate * 2 * 16) / 1000} kbps PCM"
-            } else {
-                "$audioBitrateKbps kbps"
-            }
-        } else {
-            "%.1f Mbps".format(ExportEngine.estimateBitrateMbps(resolution, effectiveFps, quality))
-        }
-        val specsCodec = when (format) {
-            ExportFormat.MP4_VIDEO -> "H.264 AVC"
-            ExportFormat.ANIMATED_GIF -> "GIF89a LZW"
-            ExportFormat.PNG_SEQUENCE -> "RGBA PNG ZIP"
-            ExportFormat.STILL_FRAME -> "RGBA PNG"
-            ExportFormat.AUDIO_M4A -> "AAC-LC (M4A)"
-            ExportFormat.AUDIO_WAV -> "16-bit PCM (WAV)"
-        }
-        val durSecs = (project.durationMs / 1000L).coerceAtLeast(0L)
-        val specsDuration = "%02d:%02d".format(durSecs / 60L, durSecs % 60L)
-        val specsSampleRate = if (audioSampleRate == 48_000) "48.0 kHz" else "44.1 kHz"
-
-        val baseRunning = ExportUiState.Running(
-            progress = 0f,
-            currentFrame = 0,
-            totalFrames = estFrames,
-            message = if (isAudio) "Preparing audio mixer..." else "Preparing renderer...",
-            modeTitle = modeTitle,
-            fileName = fileName,
-            isAudioMode = isAudio,
-            previewBitmap = null,
-            timecodeMs = 0L,
-            elapsedMs = 0L,
-            fpsSpeed = 0f,
-            remainingMs = 0L,
-            specsResolution = specsRes,
-            specsFps = specsFps,
-            specsBitrate = specsBitrate,
-            specsCodec = specsCodec,
-            specsDuration = specsDuration,
-            specsAudioFormat = format.label,
-            specsSampleRate = specsSampleRate,
-            specsChannels = "Stereo (2.0)"
+        val request = ExportRepository.createRequest(
+            project = project,
+            format = format,
+            resolution = resolution,
+            fps = fps,
+            quality = quality,
+            currentTimeMs = _uiState.value.playheadMs,
+            audioSampleRate = audioSampleRate,
+            audioBitrateKbps = audioBitrateKbps
         )
-
         _uiState.update {
             it.copy(
                 isPlaying = false,
-                exportState = baseRunning
+                showExportDialog = true,
+                exportState = request.initialRunningState
             )
         }
-        exportJob = viewModelScope.launch {
-            var lastLiveBmp: Bitmap? = null
-            try {
-                val result = exportEngine.export(
-                    project = project,
-                    format = format,
-                    resolution = resolution,
-                    fps = fps,
-                    quality = quality,
-                    currentTimeMs = _uiState.value.playheadMs,
-                    audioSampleRate = audioSampleRate,
-                    audioBitrateKbps = audioBitrateKbps,
-                    onProgressUpdate = { upd ->
-                        val nextBmp = upd.previewBitmap ?: lastLiveBmp
-                        if (upd.previewBitmap != null) {
-                            lastLiveBmp = upd.previewBitmap
-                        }
-                        _uiState.update { state ->
-                            val cur = (state.exportState as? ExportUiState.Running) ?: baseRunning
-                            state.copy(
-                                exportState = cur.copy(
-                                    progress = upd.progress.coerceIn(0f, 1f),
-                                    currentFrame = upd.currentFrame,
-                                    totalFrames = upd.totalFrames,
-                                    message = upd.message,
-                                    previewBitmap = nextBmp,
-                                    timecodeMs = upd.timecodeMs,
-                                    elapsedMs = upd.elapsedMs,
-                                    fpsSpeed = upd.fpsSpeed,
-                                    remainingMs = upd.remainingMs
-                                )
-                            )
-                        }
-                    }
-                )
-                _uiState.update { it.copy(exportState = ExportUiState.Success(result)) }
-                if (!isAudio) {
-                    captureCurrentFrameAsThumbnail(showToast = false)
-                }
-            } catch (_: kotlinx.coroutines.CancellationException) {
-                _uiState.update { it.copy(exportState = ExportUiState.Idle, isSavingToGallery = false) }
-            } catch (err: Throwable) {
-                _uiState.update {
-                    it.copy(exportState = ExportUiState.Error(err.message ?: "Export failed"))
-                }
-            }
-        }
+        ExportRepository.enqueueExport(getApplication(), request)
     }
 
     fun cancelExport() {
-        exportJob?.cancel()
-        exportJob = null
+        ExportRepository.cancelExport(getApplication())
         _uiState.update { it.copy(exportState = ExportUiState.Idle, isSavingToGallery = false) }
         showSnackbar("Export cancelled")
     }
@@ -2538,6 +2892,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             runCatching {
                 exportEngine.saveToGallery(success.result)
             }.onSuccess { saved ->
+                ExportRepository.updateExportResult(saved)
                 _uiState.update {
                     it.copy(
                         exportState = ExportUiState.Success(saved),
@@ -2564,6 +2919,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             runCatching {
                 exportEngine.saveToGallery(success.result)
             }.onSuccess { saved ->
+                ExportRepository.updateExportResult(saved)
                 _uiState.update {
                     it.copy(
                         exportState = ExportUiState.Success(saved),
@@ -3399,12 +3755,13 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun togglePreviewQuality() {
         val next = when (_uiState.value.previewQuality) {
-            PreviewQuality.AUTO -> PreviewQuality.FULL_HD
-            PreviewQuality.FULL_HD -> PreviewQuality.BALANCED
-            PreviewQuality.BALANCED -> PreviewQuality.AUTO
+            PreviewQuality.AUTO -> PreviewQuality.QUARTER
+            PreviewQuality.QUARTER -> PreviewQuality.HALF
+            PreviewQuality.HALF -> PreviewQuality.FULL
+            PreviewQuality.FULL -> PreviewQuality.AUTO
         }
         _uiState.update { it.copy(previewQuality = next) }
-        showSnackbar("Preview Quality: ${next.label} (${next.maxLongEdge}p)")
+        showSnackbar("Preview Proxy: ${next.label}")
         requestPreviewRender()
     }
 
@@ -3437,6 +3794,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         thumbnailJob?.cancel()
         audioSync.releaseAll()
         renderEngine.clearRenderCache()
+        previewBufferA?.let { if (!it.isRecycled) it.recycle() }
+        previewBufferB?.let { if (!it.isRecycled) it.recycle() }
+        previewBufferA = null
+        previewBufferB = null
         OfflineAiCutoutEngine.release()
         TopazAiEnhancerEngine.release()
         OfflineAiFaceTrackEngine.release()

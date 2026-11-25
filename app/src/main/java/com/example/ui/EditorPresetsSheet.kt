@@ -27,6 +27,7 @@ import androidx.compose.material.icons.filled.ColorLens
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.TextFields
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Vibration
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -50,8 +51,10 @@ import com.example.ui.theme.*
 @Composable
 fun EditorPresetsBottomSheet(
     targetLayer: LayerNode?,
+    presetsRevision: Int = StudioPresetLibrary.revision,
     onDismiss: () -> Unit,
-    onApplyPreset: (StudioPresetItem) -> Unit
+    onApplyPreset: (StudioPresetItem) -> Unit,
+    onEditCcPreset: ((StudioPresetItem) -> Unit)? = null
 ) {
     val defaultCategory = remember(targetLayer?.type) {
         if (targetLayer?.type == LayerType.TEXT) StudioPresetCategory.TEXT_ANIMATOR
@@ -215,7 +218,7 @@ fun EditorPresetsBottomSheet(
                 label = "preset_category_content",
                 modifier = Modifier.weight(1f)
             ) { category ->
-                val presets = remember(category) { StudioPresetLibrary.byCategory(category) }
+                val presets = remember(category, presetsRevision) { StudioPresetLibrary.byCategory(category) }
                 val isTextMismatch = category == StudioPresetCategory.TEXT_ANIMATOR &&
                     targetLayer != null &&
                     targetLayer.type != LayerType.TEXT
@@ -251,7 +254,10 @@ fun EditorPresetsBottomSheet(
                                 expandedPresetId = if (expandedPresetId == preset.id) null else preset.id
                             },
                             actionLabel = "Apply",
-                            onAction = { onApplyPreset(preset) }
+                            onAction = { onApplyPreset(preset) },
+                            onEdit = if (preset.category == StudioPresetCategory.CC && onEditCcPreset != null) {
+                                { onEditCcPreset(preset) }
+                            } else null
                         )
                     }
                 }
@@ -267,6 +273,7 @@ fun StudioPresetCard(
     onToggleExpand: () -> Unit,
     actionLabel: String,
     onAction: () -> Unit,
+    onEdit: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val accent = Color(preset.accentHex)
@@ -347,28 +354,59 @@ fun StudioPresetCard(
 
                 Spacer(Modifier.width(8.dp))
 
-                Button(
-                    onClick = onAction,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = EmeraldAccent,
-                        contentColor = StudioBackground
-                    ),
-                    shape = RoundedCornerShape(10.dp),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-                    modifier = Modifier
-                        .heightIn(min = 42.dp)
-                        .testTag("btn_apply_preset_${preset.id}")
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(
-                        imageVector = Icons.Filled.Check,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(Modifier.width(4.dp))
-                    Text(
-                        text = actionLabel,
-                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold)
-                    )
+                    if (onEdit != null) {
+                        OutlinedButton(
+                            onClick = onEdit,
+                            border = BorderStroke(1.dp, EmeraldAccent.copy(alpha = 0.65f)),
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                containerColor = EmeraldAccentContainer.copy(alpha = 0.35f),
+                                contentColor = EmeraldAccent
+                            ),
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                            modifier = Modifier
+                                .heightIn(min = 42.dp)
+                                .testTag("btn_edit_preset_${preset.id}")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Tune,
+                                contentDescription = "Edit preset",
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                text = "Edit",
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold)
+                            )
+                        }
+                    }
+                    Button(
+                        onClick = onAction,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = EmeraldAccent,
+                            contentColor = StudioBackground
+                        ),
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                        modifier = Modifier
+                            .heightIn(min = 42.dp)
+                            .testTag("btn_apply_preset_${preset.id}")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Check,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            text = actionLabel,
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold)
+                        )
+                    }
                 }
             }
 

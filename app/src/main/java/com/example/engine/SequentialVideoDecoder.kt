@@ -10,11 +10,13 @@ import android.graphics.Rect
 import android.media.Image
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
+import android.media.MediaCodecList
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.net.Uri
 import java.nio.ByteBuffer
 import kotlin.math.abs
+import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
 
@@ -28,20 +30,24 @@ enum class RingSeekAction {
 }
 
 /**
- * Frame-accurate sequential video decoder built on MediaExtractor + MediaCodec with a
- * fixed 3-frame ring buffer (previous, current, next) and pre-allocated YUV/ARGB scratch pools.
+ * Frame-accurate sequential video decoder built strictly on MediaExtractor + MediaCodec with a
+ * sliding 3-frame ring buffer (previous, current, next) and pre-allocated YUV/ARGB scratch pools.
  *
- * Eliminates playback & export stutter:
- * - Zero repeated seeking: consecutive interpolated 60fps sub-frames inside [prev, curr, next]
- *   reuse already-decoded pixel arrays & bitmaps in memory with zero MediaExtractor.seekTo calls.
- * - Zero steady-state GC churn: the 3 ring slots reuse their pre-allocated IntArrays & Bitmaps
- *   in place as new sequential frames arrive, and bulk-copy YUV planes via reusable ByteArrays.
- * - Direct rotation in the YUV->ARGB pass: avoids allocating temporary rotated Bitmaps on portrait video.
- * - Zero black end frames: strictly clamps end-of-clip requests and holds the last valid decoded frame.
- * - Supports 480p fast preview proxy AND full 720p / 1080p / 4K (3840px) export resolution.
+ * Eliminates Twixtor slow-motion stutter, I-frame snapping freezes, and duplicate frame holds:
+ * - NEVER uses SEEK_TO_PREVIOUS_SYNC or OPTION_CLOSEST_SYNC keyframe snapping to return a frame.
+ * - Decodes frames strictly sequentially from the stream into the sliding buffer with exact
+ *   monotonic presentation timestamps (ptsA <= targetSourceTimeUs < ptsB), normalizing stream
+ *   PTS origin from frame 0 so sub-frame alpha = (target - ptsA) / (ptsB - ptsA) advances
+ *   smoothly on every 60fps output step.
+ * - Hardware + software MediaCodec fallback in [open] guarantees sequential decoding works across
+ *   OEM devices without silently degrading to keyframe-snapping MediaMetadataRetriever.
+ * - Zero steady-state GC churn and strict bitmap/buffer cleanup prevent OOM on 1080p/4K clips.
  */
 class SequentialVideoDecoder private constructor(
-    private val extractor: MediaExtractor,
+    private val context: Context,
+    private val uri: Uri,
+    private val videoTrackIndex: Int,
+    private var extractor: MediaExtractor,
     private val codec: MediaCodec,
     val durationMs: Long,
     val sourceFps: Float,
@@ -123,15 +129,15 @@ class SequentialVideoDecoder private constructor(
     private var ringStart = 0
     private var ringCount = 0
 
-    // Backup slot holding the most recent valid frame across seeks or EOS (guarantees zero black frames)
+    // Backup slot holding the most recent valid frame across rewinds or EOS (guarantees zero black frames)
     private val backupLastValidSlot = RingSlot()
 
+    private var streamPrimedFromStart = false
     private var inputEos = false
     private var outputEos = false
     private var released = false
     private var lastDecodedPtsUs = -1L
     private var ptsOriginUs = -1L
-    private var lastSeekWasZero = true
     private var nextDecodedFrameCounter = 0L
     private var measuredFrameStepUs = (1_000_000.0 / sourceFps.coerceIn(10f, 120f))
 
@@ -161,9 +167,9 @@ class SequentialVideoDecoder private constructor(
         get() = maxValidTimeUs / 1000.0
 
     /**
-     * Zero-copy borrowed access to the exact bracketing ring slots (slotA <= targetTimeUs <= slotB).
-     * Consecutive 60fps sub-frames between the same pair hit the 3-frame ring buffer directly with
-     * ZERO seeks, ZERO MediaCodec calls, ZERO bitmap allocations, and ZERO pixel copies!
+     * Zero-copy borrowed access to the exact bracketing ring slots (slotA.ptsUs <= targetTimeUs < slotB.ptsUs).
+     * Consecutive 60fps sub-frames between the same pair hit the sliding ring buffer directly with
+     * ZERO seeks, ZERO MediaCodec calls, ZERO bitmap allocations, and ZERO pixel copies.
      */
     @Synchronized
     fun <T> withBracketingSlots(
@@ -176,7 +182,7 @@ class SequentialVideoDecoder private constructor(
     }
 
     /**
-     * Returns the exact bracketing pair (Frame A <= targetTimeMs <= Frame B) for optical-flow
+     * Returns the exact bracketing pair (Frame A <= targetTimeMs < Frame B) for optical-flow
      * interpolation, or holds the last valid decoded frame when at/past end-of-clip.
      * Returned Bitmaps are owned by the ring buffer — callers MUST NOT recycle them.
      */
@@ -230,7 +236,7 @@ class SequentialVideoDecoder private constructor(
         runCatching { extractor.release() }
     }
 
-    // ==================== 3-FRAME RING BUFFER MANAGEMENT ====================
+    // ==================== 3-FRAME SLIDING BUFFER MANAGEMENT ====================
 
     private fun slotAt(logicalIdx: Int): RingSlot = ring[(ringStart + logicalIdx) % RING_CAPACITY]
 
@@ -245,15 +251,14 @@ class SequentialVideoDecoder private constructor(
 
     private fun acquireNextWriteSlot(): RingSlot {
         return if (ringCount < RING_CAPACITY) {
-            val slot = ring[(ringStart + ringCount) % RING_CAPACITY]
-            slot
+            ring[(ringStart + ringCount) % RING_CAPACITY]
         } else {
-            // Reuse the oldest slot's pre-allocated Bitmap & IntArray in place (zero allocation!)
+            // Reuse the oldest slot's pre-allocated Bitmap & IntArray in place (zero allocation)
             ring[ringStart]
         }
     }
 
-    private fun commitWriteSlot(slot: RingSlot) {
+    private fun commitWriteSlot() {
         if (ringCount < RING_CAPACITY) {
             ringCount++
         } else {
@@ -265,7 +270,7 @@ class SequentialVideoDecoder private constructor(
         val safeMaxUs = max(0L, durationUs - frameDurationUs.toLong())
         val clampedUs = targetTimeUs.coerceIn(0L, safeMaxUs)
 
-        // 1. Fast path: check if target is already inside our 3-frame ring buffer (ZERO seeks, ZERO decode!)
+        // 1. Fast path: target is already inside our sliding decoded frame buffer (ZERO decode, ZERO seek!)
         findBracketInRingLocked(clampedUs)?.let { return it }
 
         val oldestPts = oldestRingSlot()?.ptsUs ?: -1L
@@ -280,25 +285,27 @@ class SequentialVideoDecoder private constructor(
         )
 
         if (action == RingSeekAction.SEEK_REQUIRED) {
-            seekAndPrimeLocked(clampedUs, safeMaxUs)
-        }
-
-        // 2. Sequentially decode forward into the 3-frame ring until newest.ptsUs > clampedUs
-        //    so we always have a strict [a.ptsUs, b.ptsUs) bracket unless stream reached EOS.
-        var safetySteps = 0
-        while (!outputEos && safetySteps < MAX_DECODE_STEPS_PER_CALL) {
-            val tailPts = newestRingSlot()?.ptsUs
-            if (tailPts != null && tailPts > clampedUs && ringCount >= 2) {
-                break
+            if (!streamPrimedFromStart && ringCount == 0 && !outputEos) {
+                // Brand-new decoder already positioned at frame 0: decode sequentially forward with ZERO seekTo!
+                streamPrimedFromStart = true
+                advanceSequentiallyToTargetLocked(clampedUs, safeMaxUs)
+            } else if (ringCount > 0 && clampedUs > newestPts && !outputEos) {
+                // Forward jump ahead of current ring: decode sequentially forward (skipping YUV->RGB far before target)
+                // without ever using SEEK_TO_PREVIOUS_SYNC!
+                advanceSequentiallyToTargetLocked(clampedUs, safeMaxUs)
+            } else {
+                // Backward scrub (target < oldestPts): rewind cleanly to track start and decode sequentially
+                // frame-by-frame to exact [ptsA, ptsB] without snapping to any I-frame.
+                rewindToTrackStartLocked()
+                advanceSequentiallyToTargetLocked(clampedUs, safeMaxUs)
             }
-            val decoded = decodeNextFrameLocked()
-            safetySteps++
-            if (decoded == null && outputEos) break
+        } else if (action == RingSeekAction.ADVANCE_SEQUENTIAL) {
+            advanceSequentiallyToTargetLocked(clampedUs, safeMaxUs)
         }
 
         findBracketInRingLocked(clampedUs)?.let { return it }
 
-        // 3. End-of-clip or single-frame guarantee: strictly hold last valid frame (NEVER black!)
+        // End-of-clip or single-frame guarantee: strictly hold last valid frame (NEVER black!)
         val fallback = newestValidSlot() ?: return null
         return fallback to null
     }
@@ -308,17 +315,22 @@ class SequentialVideoDecoder private constructor(
         if (ringCount == 1) {
             val only = slotAt(0)
             if (!only.valid) return null
-            // Only return a single frame when we are at EOS; otherwise let caller decode the next frame
+            // Only return a single frame when we are at EOS; otherwise decode next frame for [A, B]
             return if (outputEos) only to null else null
         }
 
         val first = slotAt(0)
         if (first.valid && targetUs < first.ptsUs) {
-            val second = slotAt(1).takeIf { it.valid && it.ptsUs > first.ptsUs }
-            return first to second
+            // Only match before first slot if first slot is at the very beginning of the stream;
+            // otherwise caller must rewind so we never hold a wrong frame!
+            if (first.ptsUs <= 2_000L) {
+                val second = slotAt(1).takeIf { it.valid && it.ptsUs > first.ptsUs }
+                return first to second
+            }
+            return null
         }
 
-        // Strict half-open [a.ptsUs, b.ptsUs) matching prevents snapping slow-mo sub-frames to frame B
+        // Strict half-open [a.ptsUs, b.ptsUs) matching guarantees continuous alpha = (target - ptsA) / (ptsB - ptsA)
         for (i in 0 until ringCount - 1) {
             val a = slotAt(i)
             val b = slotAt(i + 1)
@@ -334,57 +346,77 @@ class SequentialVideoDecoder private constructor(
         return null
     }
 
-    private fun seekAndPrimeLocked(targetUs: Long, safeMaxUs: Long) {
-        // Preserve the last valid frame in backup slot before invalidating ring slots (keeps pre-allocated buffers!)
+    /**
+     * Rewinds MediaExtractor cleanly to frame 0 of the video track by recreating the extractor
+     * handle (no SEEK_TO_PREVIOUS_SYNC keyframe snapping!) and flushing MediaCodec cleanly.
+     */
+    private fun rewindToTrackStartLocked() {
         newestRingSlot()?.takeIf { it.valid }?.let { backupLastValidSlot.copyFrom(it) }
         for (slot in ring) slot.invalidateKeepBuffers()
         ringStart = 0
         ringCount = 0
 
-        val origin = if (ptsOriginUs > 0L) ptsOriginUs else 0L
-        val seekUs = (targetUs.coerceAtLeast(0L) + origin).coerceAtLeast(0L)
-        lastSeekWasZero = targetUs == 0L
-        runCatching {
-            codec.flush()
-            extractor.seekTo(seekUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+        val freshExtractor = runCatching {
+            MediaExtractor().apply {
+                setDataSource(context, uri, null)
+                selectTrack(videoTrackIndex)
+            }
+        }.getOrNull()
+
+        if (freshExtractor != null) {
+            runCatching { extractor.release() }
+            extractor = freshExtractor
+        } else {
+            // Emergency fallback: rewind to stream start (0L) using NEXT_SYNC (never PREVIOUS_SYNC)
+            runCatching { extractor.seekTo(0L, MediaExtractor.SEEK_TO_NEXT_SYNC) }
         }
+        runCatching { codec.flush() }
+        streamPrimedFromStart = true
         inputEos = false
         outputEos = false
         lastDecodedPtsUs = -1L
+        ptsOriginUs = -1L
+    }
 
-        // Near end-of-clip, never skip YUV->RGB conversion (audio track can be longer than video track)
+    /**
+     * Decodes frames strictly sequentially through MediaCodec until the sliding buffer holds
+     * exact bracketing frames (slotA.ptsUs <= targetUs < slotB.ptsUs) or reaches stream EOS.
+     *
+     * For frames far before [targetUs], YUV->ARGB conversion is skipped while MediaCodec still
+     * decodes every compressed frame in sequence at >1000fps, ensuring zero I-frame snapping
+     * and zero frozen duplicate frames on long GOPs or trimmed clips.
+     */
+    private fun advanceSequentiallyToTargetLocked(targetUs: Long, safeMaxUs: Long) {
         val nearEnd = targetUs >= max(0L, safeMaxUs - (frameDurationUs * 4.0).toLong())
-        val fastSkipBeforeUs = if (nearEnd || targetUs == 0L) {
+        val skipConvertBeforeUs = if (nearEnd || targetUs <= (frameDurationUs * 3.0).toLong()) {
             -1L
         } else {
-            (targetUs - (frameDurationUs * 2.5).toLong()).coerceAtLeast(0L)
+            (targetUs - (frameDurationUs * 3.0).toLong()).coerceAtLeast(0L)
         }
 
-        var steps = 0
-        while (!outputEos && steps < MAX_SEEK_PREROLL_FRAMES) {
-            val keepConversion = fastSkipBeforeUs < 0L || lastDecodedPtsUs >= fastSkipBeforeUs
-            val decoded = decodeNextFrameLocked(skipConversionBeforeUs = if (keepConversion) -1L else fastSkipBeforeUs)
-            steps++
-            if (decoded != null && decoded.ptsUs > targetUs && ringCount >= 2) {
+        var decodedFrames = 0
+        while (!outputEos && decodedFrames < MAX_SEQUENTIAL_PREROLL_FRAMES) {
+            val tailPts = newestRingSlot()?.ptsUs
+            if (tailPts != null && tailPts > targetUs && ringCount >= 2) {
                 break
             }
-            if (outputEos) break
+            val needFullConvert = skipConvertBeforeUs < 0L || lastDecodedPtsUs >= skipConvertBeforeUs
+            val slot = decodeNextFrameLocked(
+                skipConversionBeforeUs = if (needFullConvert) -1L else skipConvertBeforeUs
+            )
+            decodedFrames++
+            if (slot != null && slot.ptsUs > targetUs && ringCount >= 2) {
+                break
+            }
+            if (slot == null && outputEos) break
         }
 
-        // Recovery guarantee: if a seek near the end hit EOS with zero frames decoded, rewind earlier
-        // with conversion skipping disabled so the true final valid frame is always captured.
-        if (ringCount == 0 && outputEos) {
-            val recoverySeekUs = max(0L, seekUs - 2_000_000L)
-            lastSeekWasZero = recoverySeekUs == 0L
-            runCatching {
-                codec.flush()
-                extractor.seekTo(recoverySeekUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
-            }
-            inputEos = false
-            outputEos = false
-            lastDecodedPtsUs = -1L
+        // Recovery guarantee if stream reached EOS before conversion window (e.g., audio track longer than video):
+        // rewind to start with conversion enabled on tail frames so last valid video frame is always captured.
+        if (ringCount == 0 && outputEos && !backupLastValidSlot.valid) {
+            rewindToTrackStartLocked()
             var recoverySteps = 0
-            while (!outputEos && recoverySteps < MAX_SEEK_PREROLL_FRAMES) {
+            while (!outputEos && recoverySteps < MAX_SEQUENTIAL_PREROLL_FRAMES) {
                 decodeNextFrameLocked(skipConversionBeforeUs = -1L)
                 recoverySteps++
             }
@@ -395,7 +427,7 @@ class SequentialVideoDecoder private constructor(
         if (outputEos || released) return null
         var noProgressIterations = 0
 
-        while (!outputEos && noProgressIterations < 120) {
+        while (!outputEos && noProgressIterations < 200) {
             // 1. Feed compressed sample to MediaCodec
             if (!inputEos) {
                 val inIdx = runCatching { codec.dequeueInputBuffer(4_000L) }.getOrDefault(-1)
@@ -415,7 +447,7 @@ class SequentialVideoDecoder private constructor(
                 }
             }
 
-            // 2. Drain decoded output frame
+            // 2. Drain decoded output frame (MediaCodec emits frames in presentation order)
             val outIdx = runCatching { codec.dequeueOutputBuffer(bufferInfo, 8_000L) }
                 .getOrDefault(MediaCodec.INFO_TRY_AGAIN_LATER)
             when {
@@ -423,20 +455,32 @@ class SequentialVideoDecoder private constructor(
                     noProgressIterations++
                 }
                 outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                    // Format updated — continue draining
+                    // Format updated — continue draining immediately
                 }
                 outIdx >= 0 -> {
                     noProgressIterations = 0
                     val isEos = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
                     val rawPtsUs = bufferInfo.presentationTimeUs.coerceAtLeast(0L)
-                    // IMPORTANT: Never drop the last valid decoded frame when BUFFER_FLAG_END_OF_STREAM is set!
+                    // Never drop the last valid decoded frame when BUFFER_FLAG_END_OF_STREAM is set!
                     val hasData = bufferInfo.size > 0
                     if (hasData && ptsOriginUs < 0L) {
-                        ptsOriginUs = if (lastSeekWasZero && rawPtsUs in 0L..500_000L) rawPtsUs else 0L
+                        // Normalize stream origin from the very first decoded video frame so frame 0 == 0us
+                        ptsOriginUs = if (rawPtsUs in 0L..1_000_000L) rawPtsUs else 0L
                     }
-                    val ptsUs = (rawPtsUs - ptsOriginUs.coerceAtLeast(0L)).coerceAtLeast(0L)
+                    var ptsUs = (rawPtsUs - ptsOriginUs.coerceAtLeast(0L)).coerceAtLeast(0L)
+
+                    // Guarantee strictly monotonic PTS even on VFR/quirky muxers so ptsB > ptsA always holds
+                    if (hasData && lastDecodedPtsUs >= 0L && ptsUs <= lastDecodedPtsUs) {
+                        ptsUs = lastDecodedPtsUs + max(1_000L, measuredFrameStepUs.toLong())
+                    }
 
                     if (hasData && skipConversionBeforeUs > 0L && ptsUs < skipConversionBeforeUs && !isEos) {
+                        if (lastDecodedPtsUs >= 0L && ptsUs > lastDecodedPtsUs) {
+                            val deltaUs = (ptsUs - lastDecodedPtsUs).toDouble()
+                            if (deltaUs in 6_000.0..100_000.0) {
+                                measuredFrameStepUs = measuredFrameStepUs * 0.7 + deltaUs * 0.3
+                            }
+                        }
                         lastDecodedPtsUs = ptsUs
                         codec.releaseOutputBuffer(outIdx, false)
                         continue
@@ -457,7 +501,7 @@ class SequentialVideoDecoder private constructor(
                             targetSlot.ptsUs = ptsUs
                             targetSlot.frameNumber = nextDecodedFrameCounter++
                             targetSlot.valid = true
-                            commitWriteSlot(targetSlot)
+                            commitWriteSlot()
                             filledSlot = targetSlot
                         }
                     }
@@ -673,14 +717,34 @@ class SequentialVideoDecoder private constructor(
     }
 
     companion object {
-        const val RING_CAPACITY = 3 // Fixed 3-frame ring buffer: prev, curr, next
+        const val RING_CAPACITY = 3 // Sliding 3-frame ring buffer: prev, curr, next
         private const val MAX_SEQUENTIAL_ADVANCE_US = 2_500_000L
-        private const val MAX_DECODE_STEPS_PER_CALL = 90
-        private const val MAX_SEEK_PREROLL_FRAMES = 220
+        private const val MAX_SEQUENTIAL_PREROLL_FRAMES = 12_000
+
+        /**
+         * Pure-logic sub-frame interpolation factor:
+         *   alpha = (targetSourceTimeUs - ptsAUs) / (ptsBUs - ptsAUs) in [0.0, 1.0].
+         * Guarantees continuous sub-frame pacing across every 60fps output frame with zero duplicate holds.
+         */
+        fun computeBracketAlpha(
+            targetSourceTimeUs: Double,
+            ptsAUs: Long,
+            ptsBUs: Long,
+            fallbackFrameDurUs: Double = 33_333.33
+        ): Float {
+            val spanUs = (ptsBUs - ptsAUs).toDouble()
+            return if (spanUs > 100.0) {
+                ((targetSourceTimeUs - ptsAUs.toDouble()) / spanUs).toFloat().coerceIn(0f, 1f)
+            } else {
+                val safeFrameDur = fallbackFrameDurUs.coerceAtLeast(1_000.0)
+                val exactFrame = targetSourceTimeUs.coerceAtLeast(0.0) / safeFrameDur
+                (exactFrame - floor(exactFrame)).toFloat().coerceIn(0f, 1f)
+            }
+        }
 
         /**
          * Pure-logic ring buffer lookup decision so consecutive sub-frames within [prev, curr, next]
-         * NEVER trigger MediaExtractor.seekTo(), and sequential forward playback advances in place.
+         * NEVER rewind/seek, and sequential forward playback advances cleanly in place.
          */
         fun decideRingAction(
             targetUs: Long,
@@ -709,6 +773,61 @@ class SequentialVideoDecoder private constructor(
             }
         }
 
+        /**
+         * Opens a reliable byte-buffer/YUV420 MediaCodec decoder for [mime], trying the default
+         * hardware decoder (both native format and flexible YUV420) and falling back to all
+         * registered decoders (including Android software c2.android/OMX.google decoders) so
+         * sequential decoding never silently fails on picky OEM hardware codecs.
+         */
+        private fun openConfiguredDecoder(
+            mime: String,
+            extractor: MediaExtractor,
+            trackIndex: Int
+        ): MediaCodec? {
+            fun tryConfigure(createFn: () -> MediaCodec, forceFlexibleYuv: Boolean): MediaCodec? {
+                var c: MediaCodec? = null
+                return try {
+                    c = createFn()
+                    val fmt = extractor.getTrackFormat(trackIndex)
+                    if (forceFlexibleYuv) {
+                        fmt.setInteger(
+                            MediaFormat.KEY_COLOR_FORMAT,
+                            MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible
+                        )
+                    }
+                    c.configure(fmt, null, null, 0)
+                    c.start()
+                    c
+                } catch (_: Throwable) {
+                    runCatching { c?.release() }
+                    null
+                }
+            }
+
+            // 1. Default system decoder with native YUV output (most compatible across Exynos/MediaTek/Qualcomm)
+            tryConfigure({ MediaCodec.createDecoderByType(mime) }, forceFlexibleYuv = false)?.let { return it }
+            // 2. Default system decoder with explicit COLOR_FormatYUV420Flexible
+            tryConfigure({ MediaCodec.createDecoderByType(mime) }, forceFlexibleYuv = true)?.let { return it }
+
+            // 3. Explicit codec list fallback (preferring reliable software decoders if HW decoder rejected ByteBuffer mode)
+            val candidates = runCatching {
+                MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+                    .filter { info ->
+                        !info.isEncoder && info.supportedTypes.any { it.equals(mime, ignoreCase = true) }
+                    }
+                    .sortedBy { info ->
+                        val n = info.name.lowercase()
+                        if (n.startsWith("c2.android.") || n.startsWith("omx.google.")) 0 else 1
+                    }
+            }.getOrDefault(emptyList())
+
+            for (info in candidates) {
+                tryConfigure({ MediaCodec.createByCodecName(info.name) }, forceFlexibleYuv = false)?.let { return it }
+                tryConfigure({ MediaCodec.createByCodecName(info.name) }, forceFlexibleYuv = true)?.let { return it }
+            }
+            return null
+        }
+
         fun open(
             context: Context,
             uriString: String,
@@ -717,10 +836,11 @@ class SequentialVideoDecoder private constructor(
             fallbackRotationDeg: Int = 0
         ): SequentialVideoDecoder? {
             val uri = runCatching { Uri.parse(uriString) }.getOrNull() ?: return null
+            val appContext = context.applicationContext
             val extractor = MediaExtractor()
             var codec: MediaCodec? = null
             return try {
-                extractor.setDataSource(context, uri, null)
+                extractor.setDataSource(appContext, uri, null)
                 var videoTrackIdx = -1
                 var videoFormat: MediaFormat? = null
                 for (i in 0 until extractor.trackCount) {
@@ -737,13 +857,10 @@ class SequentialVideoDecoder private constructor(
                     return null
                 }
                 extractor.selectTrack(videoTrackIdx)
-                val mime = videoFormat.getString(MediaFormat.KEY_MIME) ?: return null
-
-                // Request flexible YUV420 output so getOutputImage() works across Android devices
-                videoFormat.setInteger(
-                    MediaFormat.KEY_COLOR_FORMAT,
-                    MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible
-                )
+                val mime = videoFormat.getString(MediaFormat.KEY_MIME) ?: run {
+                    extractor.release()
+                    return null
+                }
 
                 val durationUs = if (videoFormat.containsKey(MediaFormat.KEY_DURATION)) {
                     videoFormat.getLong(MediaFormat.KEY_DURATION)
@@ -771,11 +888,15 @@ class SequentialVideoDecoder private constructor(
                     else -> 0
                 }
 
-                codec = MediaCodec.createDecoderByType(mime)
-                codec.configure(videoFormat, null, null, 0)
-                codec.start()
+                codec = openConfiguredDecoder(mime, extractor, videoTrackIdx) ?: run {
+                    extractor.release()
+                    return null
+                }
 
                 SequentialVideoDecoder(
+                    context = appContext,
+                    uri = uri,
+                    videoTrackIndex = videoTrackIdx,
                     extractor = extractor,
                     codec = codec,
                     durationMs = durationMs,

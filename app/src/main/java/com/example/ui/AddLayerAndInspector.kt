@@ -1,12 +1,14 @@
 package com.example.ui
 
 import android.net.Uri
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.*
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -55,6 +57,133 @@ fun DockedLayerInspector(
     onReplaceVideo: () -> Unit = {},
     onReplaceImage: () -> Unit = {}
 ) {
+    // Dedicated 3-Row Dark-Matte Text Layer Edit Panel & Seamless Sub-Panel Navigation
+    if (layer.type == LayerType.TEXT) {
+        if (state.textInspectorShowHub) {
+            TextLayerEditHubPanel(
+                layer = layer,
+                state = state,
+                viewModel = viewModel
+            )
+            return
+        }
+
+        BackHandler {
+            viewModel.returnToTextEditHub()
+        }
+
+        val subTitle = when (state.activeInspectorTab) {
+            InspectorTab.COLOR_FILL -> "Color & Fill"
+            InspectorTab.BORDER_SHADOW -> "Border & Shadow"
+            InspectorTab.BLENDING -> "Blending & Opacity"
+            InspectorTab.TEXT_ANIMATOR -> "Text Animator"
+            InspectorTab.TRANSFORM -> "Move & Transform"
+            InspectorTab.CONTENT -> "Edit Text"
+            InspectorTab.EFFECTS -> if (layer.effects.isEmpty()) "Effects" else "Effects (${layer.effects.size})"
+        }
+
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(StudioPanel)
+                .border(0.5.dp, StudioOutline)
+        ) {
+            // Crisp Dark-Matte Sub-Panel Header with Back to 3-Row Text Edit Hub
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(StudioPanelElevated)
+                    .padding(horizontal = 6.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    IconButton(
+                        onClick = { viewModel.returnToTextEditHub() },
+                        modifier = Modifier.size(40.dp).testTag("btn_text_subpanel_back")
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = "Back to Text Edit Panel",
+                            tint = EmeraldAccent,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                    Text(
+                        text = subTitle,
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                        color = StudioTextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    if (state.activeInspectorTab == InspectorTab.EFFECTS) {
+                        Surface(
+                            color = EmeraldAccentContainer,
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, EmeraldAccent.copy(alpha = 0.6f)),
+                            modifier = Modifier
+                                .heightIn(min = 34.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { viewModel.setShowPresetsSheet(true) }
+                                .testTag("inspector_btn_presets")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(Icons.Filled.AutoAwesome, contentDescription = null, tint = EmeraldAccent, modifier = Modifier.size(14.dp))
+                                Text("Presets", style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold), color = EmeraldAccent)
+                            }
+                        }
+                    }
+
+                    IconButton(
+                        onClick = { viewModel.setShowInspector(false) },
+                        modifier = Modifier.size(36.dp).testTag("btn_close_inspector")
+                    ) {
+                        Icon(Icons.Filled.KeyboardArrowDown, contentDescription = "Close inspector", tint = EmeraldAccent)
+                    }
+                }
+            }
+
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                when (state.activeInspectorTab) {
+                    InspectorTab.TRANSFORM -> TransformAndRiggingSection(project, layer, state.playheadMs, viewModel)
+                    InspectorTab.COLOR_FILL -> ColorAndFillSection(layer, state.playheadMs, viewModel)
+                    InspectorTab.BORDER_SHADOW -> BorderShadowGlowSection(layer, state.playheadMs, viewModel)
+                    InspectorTab.BLENDING -> BlendingAndOpacitySection(layer, state.playheadMs, viewModel)
+                    InspectorTab.TEXT_ANIMATOR -> TextAnimatorInspectorSection(
+                        layer = layer,
+                        td = layer.textData ?: TextLayerData(),
+                        playheadMs = state.playheadMs,
+                        viewModel = viewModel
+                    )
+                    InspectorTab.EFFECTS -> EffectsStackSection(layer, state.playheadMs, viewModel)
+                    InspectorTab.CONTENT -> ContextContentSection(layer, state, viewModel, onPickFont, onReplaceVideo, onReplaceImage)
+                }
+            }
+        }
+        return
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -266,6 +395,7 @@ fun DockedLayerInspector(
                     InspectorTab.COLOR_FILL -> Icons.Outlined.Palette
                     InspectorTab.BORDER_SHADOW -> Icons.Outlined.BorderStyle
                     InspectorTab.BLENDING -> Icons.Outlined.Opacity
+                    InspectorTab.TEXT_ANIMATOR -> Icons.Outlined.Animation
                     InspectorTab.TRANSFORM -> Icons.Outlined.OpenWith
                     InspectorTab.EFFECTS -> Icons.Outlined.AutoFixHigh
                     InspectorTab.CONTENT -> if (layer.type == LayerType.TEXT) Icons.Outlined.Title else Icons.Outlined.Tune
@@ -274,6 +404,7 @@ fun DockedLayerInspector(
                     InspectorTab.COLOR_FILL -> "Color & Fill"
                     InspectorTab.BORDER_SHADOW -> "Border & Shadow"
                     InspectorTab.BLENDING -> "Blending & Opacity"
+                    InspectorTab.TEXT_ANIMATOR -> "Text Animator"
                     InspectorTab.TRANSFORM -> "Move & Transform"
                     InspectorTab.EFFECTS -> if (layer.effects.isEmpty()) "Effects" else "Effects (${layer.effects.size})"
                     InspectorTab.CONTENT -> when (layer.type) {
@@ -369,6 +500,12 @@ fun DockedLayerInspector(
                 InspectorTab.COLOR_FILL -> ColorAndFillSection(layer, state.playheadMs, viewModel)
                 InspectorTab.BORDER_SHADOW -> BorderShadowGlowSection(layer, state.playheadMs, viewModel)
                 InspectorTab.BLENDING -> BlendingAndOpacitySection(layer, state.playheadMs, viewModel)
+                InspectorTab.TEXT_ANIMATOR -> TextAnimatorInspectorSection(
+                    layer = layer,
+                    td = layer.textData ?: TextLayerData(),
+                    playheadMs = state.playheadMs,
+                    viewModel = viewModel
+                )
                 InspectorTab.EFFECTS -> EffectsStackSection(layer, state.playheadMs, viewModel)
                 InspectorTab.CONTENT -> ContextContentSection(layer, state, viewModel, onPickFont, onReplaceVideo, onReplaceImage)
             }
@@ -1445,13 +1582,41 @@ private fun ContextContentSection(
                 }
             }
 
-            // Adobe After Effects Per-Character / Per-Word 3D Text Animator Stack
-            TextAnimatorInspectorSection(
-                layer = layer,
-                td = td,
-                playheadMs = state.playheadMs,
-                viewModel = viewModel
-            )
+            // Direct shortcut to the dedicated Text Animator panel (no duplicate controls)
+            Surface(
+                color = StudioPanelElevated,
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, EmeraldAccent.copy(alpha = 0.45f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable { viewModel.openTextInspectorPanel(InspectorTab.TEXT_ANIMATOR) }
+                    .testTag("edit_text_open_animator_shortcut")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Icon(Icons.Outlined.Animation, contentDescription = null, tint = EmeraldAccent, modifier = Modifier.size(18.dp))
+                        Column {
+                            Text(
+                                text = "Text Animator (${td.animators.size} active)",
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                color = StudioTextPrimary
+                            )
+                            Text(
+                                text = "Per-character 3D, Range Selectors & Presets",
+                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                color = StudioTextSecondary
+                            )
+                        }
+                    }
+                    Icon(Icons.Filled.ChevronRight, contentDescription = "Open Text Animator", tint = EmeraldAccent)
+                }
+            }
         }
 
         LayerType.VECTOR_PATH -> {

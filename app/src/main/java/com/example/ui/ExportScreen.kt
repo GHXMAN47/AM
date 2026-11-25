@@ -1,11 +1,17 @@
 package com.example.ui
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
 import android.media.MediaPlayer
 import android.net.Uri
+import android.os.Build
 import android.widget.VideoView
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -109,11 +115,49 @@ fun ProExportFullScreen(
 
     val activeFormat = if (isAudioTab) selectedAudioFormat else selectedVideoFormat
 
-    BackHandler {
-        when (exportState) {
-            is ExportUiState.Running -> onCancelExport()
-            else -> onClose()
+    // Runtime POST_NOTIFICATIONS permission flow for Android 13+ (API 33+)
+    var pendingExportStart by remember { mutableStateOf(false) }
+    var askedNotificationPermission by remember { mutableStateOf(false) }
+    val launchActualExport: () -> Unit = {
+        onStartExport(
+            activeFormat,
+            selectedResolution,
+            selectedFps,
+            quality,
+            audioSampleRate,
+            audioBitrateKbps
+        )
+    }
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { _ ->
+        askedNotificationPermission = true
+        if (pendingExportStart) {
+            pendingExportStart = false
+            launchActualExport()
         }
+    }
+    val requestPermissionsAndStartExport: () -> Unit = {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !askedNotificationPermission) {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (granted) {
+                launchActualExport()
+            } else {
+                pendingExportStart = true
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        } else {
+            launchActualExport()
+        }
+    }
+
+    BackHandler {
+        // Pressing Back keeps a running background export alive and returns to the editor cleanly;
+        // explicit Cancel (in modal or notification) aborts rendering.
+        onClose()
     }
 
     Box(
@@ -191,16 +235,7 @@ fun ProExportFullScreen(
                         audioBitrateKbps = audioBitrateKbps,
                         onSelectAudioBitrate = { audioBitrateKbps = it },
                         errorMessage = (exportState as? ExportUiState.Error)?.message,
-                        onStartExport = {
-                            onStartExport(
-                                activeFormat,
-                                selectedResolution,
-                                selectedFps,
-                                quality,
-                                audioSampleRate,
-                                audioBitrateKbps
-                            )
-                        },
+                        onStartExport = requestPermissionsAndStartExport,
                         onExportXmlPackage = onExportXmlPackage,
                         onShareXmlPackage = onShareXmlPackage,
                         onExportJsonPackage = onExportJsonPackage
@@ -980,11 +1015,11 @@ private fun ProDarkExportProgressModal(
                     duration = running.specsDuration
                 )
 
-                // Yellow Warning Triangle Notice
+                // Background Export Active Notice (Foreground Service + Partial WakeLock)
                 Surface(
-                    color = ExportWarningYellow.copy(alpha = 0.08f),
+                    color = EmeraldAccent.copy(alpha = 0.09f),
                     shape = RoundedCornerShape(12.dp),
-                    border = BorderStroke(1.dp, ExportWarningYellow.copy(alpha = 0.25f)),
+                    border = BorderStroke(1.dp, EmeraldAccent.copy(alpha = 0.30f)),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Row(
@@ -993,15 +1028,15 @@ private fun ProDarkExportProgressModal(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Icon(
-                            imageVector = Icons.Filled.WarningAmber,
-                            contentDescription = "Warning",
-                            tint = ExportWarningYellow,
+                            imageVector = Icons.Filled.Bolt,
+                            contentDescription = "Background export active",
+                            tint = EmeraldAccent,
                             modifier = Modifier.size(18.dp)
                         )
                         Text(
-                            text = "Please do not leave the app or lock your screen while export is in progress.",
+                            text = "Background export active — you can minimize the app or lock your screen safely.",
                             style = MaterialTheme.typography.labelSmall.copy(lineHeight = 15.sp),
-                            color = ExportWarningYellow.copy(alpha = 0.92f)
+                            color = StudioTextPrimary.copy(alpha = 0.92f)
                         )
                     }
                 }

@@ -14,22 +14,50 @@ import kotlin.math.*
  */
 object EffectProcessorCore {
 
+    private val scratchIntA = ThreadLocal<IntArray>()
+    private val scratchIntB = ThreadLocal<IntArray>()
+
+    @PublishedApi
+    internal fun obtainScratchIntA(minSize: Int): IntArray {
+        val cur = scratchIntA.get()
+        if (cur != null && cur.size >= minSize) return cur
+        return IntArray(minSize).also { scratchIntA.set(it) }
+    }
+
+    @PublishedApi
+    internal fun obtainScratchIntB(minSize: Int): IntArray {
+        val cur = scratchIntB.get()
+        if (cur != null && cur.size >= minSize) return cur
+        return IntArray(minSize).also { scratchIntB.set(it) }
+    }
+
     fun fastBoxBlur(src: Bitmap, radiusInput: Int, passes: Int = 2): Bitmap {
-        val radius = radiusInput.coerceIn(0, 28)
+        val radius = radiusInput.coerceIn(0, 36)
         if (radius <= 0) return src
         val w = src.width
         val h = src.height
         if (w < 2 || h < 2) return src
 
-        // Downscale if large for real-time responsiveness
-        val workScale = if (max(w, h) > 360) 0.5f else 1f
+        // Adaptive pyramid downsampling (1/4 or 1/2 scale) for silky real-time blur without full-res loops
+        val maxDim = max(w, h)
+        val workScale = when {
+            maxDim > 640 && radius >= 8 -> 0.25f
+            maxDim > 320 && radius >= 4 -> 0.5f
+            maxDim > 480 -> 0.5f
+            else -> 1f
+        }
         val ww = (w * workScale).toInt().coerceAtLeast(2)
         val wh = (h * workScale).toInt().coerceAtLeast(2)
-        val work = if (workScale < 0.99f) Bitmap.createScaledBitmap(src, ww, wh, true) else src.copy(Bitmap.Config.ARGB_8888, true)
+        val work = if (workScale < 0.99f) {
+            Bitmap.createScaledBitmap(src, ww, wh, true)
+        } else {
+            src.copy(Bitmap.Config.ARGB_8888, true)
+        }
         val r = (radius * workScale).toInt().coerceIn(1, 22)
 
-        val pixels = IntArray(ww * wh)
-        val temp = IntArray(ww * wh)
+        val count = ww * wh
+        val pixels = obtainScratchIntA(count)
+        val temp = obtainScratchIntB(count)
         work.getPixels(pixels, 0, ww, 0, 0, ww, wh)
 
         repeat(passes.coerceIn(1, 3)) {
@@ -160,7 +188,7 @@ object EffectProcessorCore {
     inline fun transformPixels(src: Bitmap, crossinline fn: (x: Int, y: Int, w: Int, h: Int, pixel: Int) -> Int): Bitmap {
         val w = src.width
         val h = src.height
-        val px = IntArray(w * h)
+        val px = obtainScratchIntA(w * h)
         src.getPixels(px, 0, w, 0, 0, w, h)
         for (y in 0 until h) {
             val row = y * w

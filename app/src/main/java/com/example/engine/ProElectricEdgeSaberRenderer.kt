@@ -644,31 +644,45 @@ object ProElectricEdgeSaberRenderer {
         val flickerSpeed = fx.eval("flickerSpeed", timeMs, preset.flickerSpeed).coerceIn(0f, 30f)
         val compositeMode = fx.evalInt("compositeMode", timeMs, 0).coerceIn(0, 2)
 
-        // Adaptive working resolution: ultra-snappy during scrubbing, crisp in playback, full high-precision on export
+        // Adaptive working resolution: ultra-snappy during scrubbing/preview, full high-precision on export
         val maxWorkEdge = when {
             isExport -> 960
-            interactiveFastPath -> 280
-            else -> 460
+            interactiveFastPath -> 184
+            else -> 272
         }
         val maxDim = max(w, h)
         val workScale = if (maxDim > maxWorkEdge) maxWorkEdge.toFloat() / maxDim.toFloat() else 1f
         val bw = (w * workScale).toInt().coerceAtLeast(24)
         val bh = (h * workScale).toInt().coerceAtLeast(24)
 
-        val srcPxFull = IntArray(w * h)
-        src.getPixels(srcPxFull, 0, w, 0, 0, w, h)
-
-        // Extract normalized alpha channel at working resolution
+        // Extract normalized alpha channel at working resolution without allocating full-res pixel buffer in preview
         val alphaSmall = FloatArray(bw * bh)
         var nonEmptyCount = 0
-        for (y in 0 until bh) {
-            val sy = ((y + 0.5f) / workScale).toInt().coerceIn(0, h - 1)
-            val rowS = sy * w
-            val rowB = y * bw
-            for (x in 0 until bw) {
-                val sx = ((x + 0.5f) / workScale).toInt().coerceIn(0, w - 1)
-                val a = ((srcPxFull[rowS + sx] ushr 24) and 0xFF) / 255f
-                alphaSmall[rowB + x] = a
+        val srcPxFull: IntArray?
+        if (isExport) {
+            val full = IntArray(w * h)
+            src.getPixels(full, 0, w, 0, 0, w, h)
+            srcPxFull = full
+            for (y in 0 until bh) {
+                val sy = ((y + 0.5f) / workScale).toInt().coerceIn(0, h - 1)
+                val rowS = sy * w
+                val rowB = y * bw
+                for (x in 0 until bw) {
+                    val sx = ((x + 0.5f) / workScale).toInt().coerceIn(0, w - 1)
+                    val a = ((full[rowS + sx] ushr 24) and 0xFF) / 255f
+                    alphaSmall[rowB + x] = a
+                    if (a > 0.2f) nonEmptyCount++
+                }
+            }
+        } else {
+            srcPxFull = null
+            val smallSrc = if (bw != w || bh != h) Bitmap.createScaledBitmap(src, bw, bh, true) else src
+            val smallPx = IntArray(bw * bh)
+            smallSrc.getPixels(smallPx, 0, bw, 0, 0, bw, bh)
+            if (smallSrc !== src && !smallSrc.isRecycled) smallSrc.recycle()
+            for (i in smallPx.indices) {
+                val a = ((smallPx[i] ushr 24) and 0xFF) / 255f
+                alphaSmall[i] = a
                 if (a > 0.2f) nonEmptyCount++
             }
         }
@@ -691,8 +705,8 @@ object ProElectricEdgeSaberRenderer {
             w = bw,
             h = bh,
             threshold = 0.28f,
-            maxLoops = if (interactiveFastPath) 32 else 72,
-            maxPointsPerLoop = if (isExport) 520 else if (interactiveFastPath) 200 else 340
+            maxLoops = if (interactiveFastPath) 28 else 64,
+            maxPointsPerLoop = if (isExport) 520 else if (interactiveFastPath) 160 else 260
         )
 
         val dispScale = (scaleToProject * workScale).coerceIn(0.25f, 2.5f)
@@ -764,9 +778,6 @@ object ProElectricEdgeSaberRenderer {
             }
         } else {
             // Ultra-thin hairline fallback (Sobel gradient edge tracing) so 1px strokes never disappear
-            val loT = min(startOffset, endOffset)
-            val hiT = max(startOffset, endOffset)
-            val span = (hiT - loT).coerceAtLeast(0.001f)
             val cx = bw * 0.5f
             val cy = bh * 0.5f
             for (y in 1 until bh - 1) {
@@ -803,10 +814,10 @@ object ProElectricEdgeSaberRenderer {
         val r3 = ((16.0f + coreSize * 3.4f) * spreadScale).toInt().coerceIn(3, 54)
         repeat(blurPasses) { boxBlurFloatChannel(oct3, tmp, bw, bh, r3) }
 
-        val oct4 = if (!interactiveFastPath) {
+        val oct4 = if (isExport || !interactiveFastPath) {
             val buf = oct3.copyOf()
             val r4 = ((34.0f + coreSize * 6.0f) * spreadScale).toInt().coerceIn(5, 86)
-            repeat(2) { boxBlurFloatChannel(buf, tmp, bw, bh, r4) }
+            repeat(if (isExport) 2 else 1) { boxBlurFloatChannel(buf, tmp, bw, bh, r4) }
             buf
         } else null
 
@@ -831,7 +842,99 @@ object ProElectricEdgeSaberRenderer {
         val glowPhase = sec * (noiseSpeed * 0.72f + abs(windSpeed) * 0.85f)
         val glowWarpAmp = glowDistNorm * 16f * scaleToProject * workScale
 
+        // Fast preview path: evaluate HDR glow + noise at bw x bh (15-30x fewer pixels) and hardware-composite onto w x h
+        if (!isExport) {
+            val energyPx = IntArray(bw * bh)
+            val noiseOctaves = if (interactiveFastPath) 1 else 2
+            for (y in 0 until bh) {
+                val fy = y.toFloat()
+                val rowOff = y * bw
+                for (x in 0 until bw) {
+                    val fxCoord = x.toFloat()
+                    val core = coreField[rowOff + x]
+                    val nGlow = if (glowDistNorm > 0.015f) {
+                        val gx = fxCoord * glowNoiseFreq - windDx * glowPhase
+                        val gy = fy * glowNoiseFreq - windDy * glowPhase
+                        if (distortionType == 0) ridgedNoise2D(gx, gy, noiseOctaves)
+                        else fbm2D(gx, gy, noiseOctaves)
+                    } else 0.5f
+
+                    val turbShift = (nGlow - 0.5f) * glowWarpAmp
+                    val perpShiftX = -windDy * turbShift
+                    val perpShiftY = windDx * turbShift
+
+                    val g1 = sampleFloatBilinear(
+                        oct1, bw, bh,
+                        fxCoord - windDx * windAdvectPx * 0.18f + perpShiftX * 0.25f,
+                        fy - windDy * windAdvectPx * 0.18f + perpShiftY * 0.25f
+                    )
+                    val g2 = sampleFloatBilinear(
+                        oct2, bw, bh,
+                        fxCoord - windDx * windAdvectPx * 0.48f + perpShiftX * 0.62f,
+                        fy - windDy * windAdvectPx * 0.48f + perpShiftY * 0.62f
+                    )
+                    val g3 = sampleFloatBilinear(
+                        oct3, bw, bh,
+                        fxCoord - windDx * windAdvectPx * 0.95f + perpShiftX * 1.05f,
+                        fy - windDy * windAdvectPx * 0.95f + perpShiftY * 1.05f
+                    )
+                    val g4 = if (oct4 != null) {
+                        sampleFloatBilinear(
+                            oct4, bw, bh,
+                            fxCoord - windDx * windAdvectPx * 1.55f + perpShiftX * 1.45f,
+                            fy - windDy * windAdvectPx * 1.55f + perpShiftY * 1.45f
+                        )
+                    } else {
+                        g3 * 0.55f
+                    }
+
+                    val hazeMod = lerp(1f, 0.42f + nGlow * 1.28f, glowDistNorm * 0.72f)
+                    val innerBloom = (g1 * 1.55f + g2 * 1.15f) * biasTight
+                    val outerBloom = (g3 * biasMid * 0.85f + g4 * biasWide * 0.72f) * hazeMod
+                    val totalGlow = (innerBloom + outerBloom) * glowIntensity * flickerMult
+                    val hotCore = (core * core * 1.35f + core * 0.95f) * (1.05f + glowIntensity * 0.35f) * flickerMult
+
+                    val hdrR = totalGlow * gR * 1.48f + hotCore * (cR * 1.55f + gR * 0.35f)
+                    val hdrG = totalGlow * gG * 1.48f + hotCore * (cG * 1.55f + gG * 0.35f)
+                    val hdrB = totalGlow * gB * 1.48f + hotCore * (cB * 1.55f + gB * 0.35f)
+
+                    val overExposure = max(0f, (hotCore - 0.65f) * 0.95f)
+                    val energyR = toneMapFilmic(hdrR + overExposure * cR)
+                    val energyG = toneMapFilmic(hdrG + overExposure * cG)
+                    val energyB = toneMapFilmic(hdrB + overExposure * cB)
+                    val energyA = max(energyR, max(energyG, energyB)).coerceIn(0f, 1f)
+                    energyPx[rowOff + x] = packUnpremultiplied(energyA, energyR, energyG, energyB)
+                }
+            }
+
+            val energyBmp = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
+            energyBmp.setPixels(energyPx, 0, bw, 0, 0, bw, bh)
+
+            val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            val canvas = android.graphics.Canvas(out)
+            val dstRect = android.graphics.Rect(0, 0, w, h)
+            val filterPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG or android.graphics.Paint.FILTER_BITMAP_FLAG)
+            when (compositeMode) {
+                1 -> { // Add over source layer
+                    canvas.drawBitmap(src, 0f, 0f, null)
+                    filterPaint.xfermode = android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.ADD)
+                    canvas.drawBitmap(energyBmp, null, dstRect, filterPaint)
+                }
+                2 -> { // Screen over source layer
+                    canvas.drawBitmap(src, 0f, 0f, null)
+                    filterPaint.xfermode = android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.SCREEN)
+                    canvas.drawBitmap(energyBmp, null, dstRect, filterPaint)
+                }
+                else -> { // Transparent pure Saber energy
+                    canvas.drawBitmap(energyBmp, null, dstRect, filterPaint)
+                }
+            }
+            if (!energyBmp.isRecycled) energyBmp.recycle()
+            return out
+        }
+
         val outPx = IntArray(w * h)
+        val fullSrc = srcPxFull!!
 
         for (y in 0 until h) {
             val fy = y * workScale
@@ -849,7 +952,7 @@ object ProElectricEdgeSaberRenderer {
                     if (distortionType == 0) {
                         ridgedNoise2D(gx, gy, 2)
                     } else {
-                        fbm2D(gx, gy, if (interactiveFastPath) 2 else 3)
+                        fbm2D(gx, gy, 3)
                     }
                 } else 0.5f
 
@@ -906,7 +1009,7 @@ object ProElectricEdgeSaberRenderer {
                 val energyB = toneMapFilmic(hdrB + overExposure * cB)
 
                 outPx[rowOff + x] = compositeSaberPixel(
-                    srcArgb = srcPxFull[rowOff + x],
+                    srcArgb = fullSrc[rowOff + x],
                     energyR = energyR,
                     energyG = energyG,
                     energyB = energyB,

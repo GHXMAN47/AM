@@ -1,5 +1,8 @@
 package com.example.model
 
+import android.content.Context
+import android.content.SharedPreferences
+import java.util.Locale
 import java.util.UUID
 
 /**
@@ -9,13 +12,69 @@ import java.util.UUID
  *
  * Categories:
  * 1. Text Animator (per-character 3D & kinetic text presets + Text Explosion presets)
- * 2. CC (Color Correction stacks — led by the exact 13-layer "Crisp Warm HDR" stack)
+ * 2. CC (Color Correction stacks — editable in-place with persistent parameters)
  * 3. Shake (camera/impact shake + mirror-tile stacks)
  */
 enum class StudioPresetCategory(val label: String, val accentHex: Long) {
     TEXT_ANIMATOR("Text Animator", 0xFFA78BFA),
     CC("CC", 0xFF00E676),
     SHAKE("Shake", 0xFF22D3EE)
+}
+
+/**
+ * Editable 10-slider Color Correction parameter model for saved CC presets.
+ * Produces clean filmic highlight roll-off, lifted matte blacks, warm midtones,
+ * anti-halo sharpening, Screen-blended soft bloom, and cinematic top/bottom vignette bars.
+ */
+data class CcPresetParams(
+    val exposure: Float = 0.04f,       // -1.0 .. +1.0 EV
+    val gamma: Float = 1.04f,          // 0.65 .. 1.45 (>1 lifts creamy midtones)
+    val highlights: Float = -28f,      // -80 .. +80 (negative smoothly recovers bright skies/highlights)
+    val shadows: Float = 14f,          // -60 .. +80 (lifts dark detail smoothly)
+    val blacksLift: Float = 0.065f,    // 0.0 .. 0.20 (creamy matte black floor lift)
+    val temperature: Float = 0.24f,    // -1.0 .. +1.0 (warm golden-amber midtones)
+    val saturation: Float = 98f,       // 40 .. 160 (%)
+    val sharpen: Float = 0.22f,        // 0.0 .. 1.0 (anti-halo subtle detail)
+    val glowBloom: Float = 0.28f,      // 0.0 .. 1.0 (Screen-blended soft warm bloom)
+    val vignette: Float = 0.38f        // 0.0 .. 1.0 (soft top/bottom cinematic vignette bars)
+) {
+    fun clamped(): CcPresetParams = copy(
+        exposure = exposure.coerceIn(-1.0f, 1.0f),
+        gamma = gamma.coerceIn(0.65f, 1.45f),
+        highlights = highlights.coerceIn(-80f, 80f),
+        shadows = shadows.coerceIn(-60f, 80f),
+        blacksLift = blacksLift.coerceIn(0f, 0.20f),
+        temperature = temperature.coerceIn(-1.0f, 1.0f),
+        saturation = saturation.coerceIn(40f, 160f),
+        sharpen = sharpen.coerceIn(0f, 1.0f),
+        glowBloom = glowBloom.coerceIn(0f, 1.0f),
+        vignette = vignette.coerceIn(0f, 1.0f)
+    )
+
+    fun serialize(): String = listOf(
+        exposure, gamma, highlights, shadows, blacksLift,
+        temperature, saturation, sharpen, glowBloom, vignette
+    ).joinToString(",") { String.format(Locale.US, "%.4f", it) }
+
+    companion object {
+        fun deserialize(raw: String?): CcPresetParams? {
+            if (raw.isNullOrBlank()) return null
+            val parts = raw.split(",").mapNotNull { it.trim().toFloatOrNull() }
+            if (parts.size < 10) return null
+            return CcPresetParams(
+                exposure = parts[0],
+                gamma = parts[1],
+                highlights = parts[2],
+                shadows = parts[3],
+                blacksLift = parts[4],
+                temperature = parts[5],
+                saturation = parts[6],
+                sharpen = parts[7],
+                glowBloom = parts[8],
+                vignette = parts[9]
+            ).clamped()
+        }
+    }
 }
 
 data class StudioPresetItem(
@@ -33,6 +92,174 @@ data class StudioPresetItem(
 object StudioPresetLibrary {
 
     const val PRESET_CRISP_WARM_HDR_ID = "cc_crisp_warm_hdr"
+    private const val PREFS_NAME = "studio_cc_presets_v1"
+
+    @Volatile
+    private var prefs: SharedPreferences? = null
+
+    @Volatile
+    var revision: Int = 0
+        private set
+
+    private val customCcOverrides = LinkedHashMap<String, CcPresetParams>()
+
+    private data class CcPresetMeta(
+        val id: String,
+        val name: String,
+        val subtitle: String,
+        val badge: String,
+        val accentHex: Long,
+        val bloomTintHex: Long,
+        val shadowTintHex: Long,
+        val highlightTintHex: Long,
+        val shadowWeight: Float,
+        val highlightWeight: Float,
+        val defaultParams: CcPresetParams
+    )
+
+    private val ccPresetCatalog: List<CcPresetMeta> = listOf(
+        // Existing CC Preset #1 — updated directly in-place (NO duplicate!) for smooth warm creamy cinematic matte look
+        CcPresetMeta(
+            id = PRESET_CRISP_WARM_HDR_ID,
+            name = "Crisp Warm HDR",
+            subtitle = "Smooth warm creamy cinematic matte — soft-knee highlights, lifted matte blacks, golden-amber midtones & soft cinema vignette",
+            badge = "PRO CC • EDITABLE",
+            accentHex = 0xFFFFB74D,
+            bloomTintHex = 0xFFFFDFB8L,
+            shadowTintHex = 0xFF8B7E74L,
+            highlightTintHex = 0xFFFFE4C4L,
+            shadowWeight = 8f,
+            highlightWeight = 12f,
+            defaultParams = CcPresetParams(
+                exposure = 0.04f,
+                gamma = 1.04f,
+                highlights = -28f,
+                shadows = 14f,
+                blacksLift = 0.065f,
+                temperature = 0.24f,
+                saturation = 98f,
+                sharpen = 0.22f,
+                glowBloom = 0.28f,
+                vignette = 0.38f
+            )
+        ),
+        CcPresetMeta(
+            id = "cc_teal_orange_cinema",
+            name = "Teal & Orange Cinema",
+            subtitle = "Balanced film contrast with cool shadows, warm golden highlights & soft Screen bloom",
+            badge = "CINEMA • EDITABLE",
+            accentHex = 0xFF22D3EE,
+            bloomTintHex = 0xFFFFD8B0L,
+            shadowTintHex = 0xFF428898L,
+            highlightTintHex = 0xFFFFB985L,
+            shadowWeight = 22f,
+            highlightWeight = 18f,
+            defaultParams = CcPresetParams(
+                exposure = 0.05f,
+                gamma = 1.01f,
+                highlights = -16f,
+                shadows = 8f,
+                blacksLift = 0.035f,
+                temperature = 0.08f,
+                saturation = 106f,
+                sharpen = 0.32f,
+                glowBloom = 0.24f,
+                vignette = 0.28f
+            )
+        ),
+        CcPresetMeta(
+            id = "cc_clean_matte_film",
+            name = "Clean Matte Film",
+            subtitle = "Soft lifted blacks, muted pastel film saturation & gentle cinematic framing",
+            badge = "MATTE • EDITABLE",
+            accentHex = 0xFF00E676,
+            bloomTintHex = 0xFFFFEEDAL,
+            shadowTintHex = 0xFF7E848AL,
+            highlightTintHex = 0xFFFFF2E2L,
+            shadowWeight = 6f,
+            highlightWeight = 6f,
+            defaultParams = CcPresetParams(
+                exposure = 0.02f,
+                gamma = 1.05f,
+                highlights = -22f,
+                shadows = 18f,
+                blacksLift = 0.085f,
+                temperature = 0.10f,
+                saturation = 88f,
+                sharpen = 0.12f,
+                glowBloom = 0.18f,
+                vignette = 0.30f
+            )
+        ),
+        CcPresetMeta(
+            id = "cc_midnight_neon_hdr",
+            name = "Midnight Neon HDR",
+            subtitle = "Rich cool-night contrast with clean highlight roll-off, crisp detail & mint bloom",
+            badge = "NEON • EDITABLE",
+            accentHex = 0xFFA78BFA,
+            bloomTintHex = 0xFFA8FFE0L,
+            shadowTintHex = 0xFF4C5F9AL,
+            highlightTintHex = 0xFFD2F5FFL,
+            shadowWeight = 18f,
+            highlightWeight = 14f,
+            defaultParams = CcPresetParams(
+                exposure = 0.00f,
+                gamma = 0.98f,
+                highlights = -18f,
+                shadows = 10f,
+                blacksLift = 0.025f,
+                temperature = -0.18f,
+                saturation = 112f,
+                sharpen = 0.36f,
+                glowBloom = 0.34f,
+                vignette = 0.32f
+            )
+        )
+    )
+
+    fun init(context: Context) {
+        val sp = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs = sp
+        synchronized(customCcOverrides) {
+            for (meta in ccPresetCatalog) {
+                val saved = CcPresetParams.deserialize(sp.getString(meta.id, null))
+                if (saved != null) {
+                    customCcOverrides[meta.id] = saved
+                }
+            }
+        }
+        revision++
+    }
+
+    fun defaultCcParams(presetId: String): CcPresetParams =
+        ccPresetCatalog.firstOrNull { it.id == presetId }?.defaultParams ?: CcPresetParams()
+
+    fun getCcParams(presetId: String): CcPresetParams = synchronized(customCcOverrides) {
+        customCcOverrides[presetId] ?: defaultCcParams(presetId)
+    }
+
+    /**
+     * Overwrites an existing CC preset directly in-place (never creates a duplicate entry)
+     * and persists the updated parameters immediately.
+     */
+    fun updateCcPresetInPlace(presetId: String, params: CcPresetParams) {
+        val clean = params.clamped()
+        synchronized(customCcOverrides) {
+            customCcOverrides[presetId] = clean
+        }
+        prefs?.edit()?.putString(presetId, clean.serialize())?.apply()
+        revision++
+    }
+
+    fun resetCcPresetToDefault(presetId: String): CcPresetParams {
+        val def = defaultCcParams(presetId)
+        synchronized(customCcOverrides) {
+            customCcOverrides.remove(presetId)
+        }
+        prefs?.edit()?.remove(presetId)?.apply()
+        revision++
+        return def
+    }
 
     private fun fx(
         definitionId: String,
@@ -65,355 +292,166 @@ object StudioPresetLibrary {
     }
 
     /**
-     * Exact 13-Layer "Crisp Warm HDR" CC stack in exact order.
-     * Every single layer and parameter remains 100% editable in the Effects inspector.
+     * Builds the clean filmic CC effect stack for any [CcPresetParams] (used both for applying
+     * presets and for live real-time preview inside the in-place CC Preset Editor).
      */
-    fun buildCrispWarmHdrStack(): List<EffectInstance> = listOf(
-        // 1. Magic Bullet Looks: Strength 21.0
-        fx(
+    fun buildCcEffectStack(presetId: String, params: CcPresetParams = getCcParams(presetId)): List<EffectInstance> {
+        val p = params.clamped()
+        val meta = ccPresetCatalog.firstOrNull { it.id == presetId } ?: ccPresetCatalog.first()
+        val list = mutableListOf<EffectInstance>()
+
+        // 1. Gentle Magic Bullet Looks filmic toe/shoulder polish (zero highlight blow-out)
+        list += fx(
             definitionId = "ae_magic_bullet_looks",
-            overrides = mapOf(
-                "strength" to 21.0f
-            )
-        ),
-        // 2. Looks: Colorista: Strength 100, Exposure 0.00, Saturation 100, Shadows (Lift) R 1.00, G 0.99, B 0.98
-        fx(
+            overrides = mapOf("strength" to 18.0f)
+        )
+
+        // 2. Looks: Colorista — filmic highlight roll-off, creamy matte black lift, warm amber balance, smooth skin tones
+        list += fx(
             definitionId = "ae_looks_colorista",
             overrides = mapOf(
                 "strength" to 100f,
-                "exposure" to 0.00f,
-                "saturation" to 100f,
+                "exposure" to p.exposure,
+                "gamma" to p.gamma,
+                "highlights" to p.highlights,
+                "shadows" to p.shadows,
+                "blacksLift" to p.blacksLift,
+                "temperature" to p.temperature,
+                "saturation" to p.saturation,
+                "contrast" to 4f,
+                "pop" to 6f,
                 "shadowsLiftR" to 1.00f,
-                "shadowsLiftG" to 0.99f,
-                "shadowsLiftB" to 0.98f
-            )
-        ),
-        // 3. Looks: Hue/Saturation: Hue -7.23, Saturation 100, Luma Weights R 0.72, G 0.27, B 0.02
-        fx(
-            definitionId = "ae_looks_hue_sat",
-            overrides = mapOf(
-                "masterHue" to -7.23f,
-                "saturation" to 100f,
-                "lumaWeightR" to 0.72f,
-                "lumaWeightG" to 0.27f,
-                "lumaWeightB" to 0.02f
-            )
-        ),
-        // 4. Looks: Chromatic Aberration: Red/Cyan -0.02, Green/Magenta -0.11, Blue/Yellow -0.07
-        fx(
-            definitionId = "ae_looks_ca",
-            overrides = mapOf(
-                "redCyan" to -0.02f,
-                "greenMagenta" to -0.11f,
-                "blueYellow" to -0.07f
-            )
-        ),
-        // 5. Looks: Haze/Flare: Spillage 42.9, Softness 72.2, Reach 47.4, Exposure 0.10,
-        //    Reflection Exposure -0.30, Reflection ON, Matte Box Size 50.0, Shade 75.0,
-        //    Tint R 1.00, G 0.73, B 0.63
-        fx(
-            definitionId = "ae_looks_haze_flare",
-            overrides = mapOf(
-                "spillage" to 42.9f,
-                "softness" to 72.2f,
-                "reach" to 47.4f,
-                "exposure" to 0.10f,
-                "reflectionExposure" to -0.30f,
-                "reflectionOn" to 1f,
-                "matteBoxSize" to 50.0f,
-                "shade" to 75.0f,
-                "tintR" to 1.00f,
-                "tintG" to 0.73f,
-                "tintB" to 0.63f,
-                "blendMode" to 0f
+                "shadowsLiftG" to 0.995f,
+                "shadowsLiftB" to 0.985f,
+                "shadowsWeight" to meta.shadowWeight,
+                "highlightsWeight" to meta.highlightWeight
             ),
             colorOverrides = mapOf(
-                "flareColor" to 0xFFFFBAA1L
-            )
-        ),
-        // 6. Looks: Edge Softness: Blur Size 3.00, Quality 3, Center X 0.00, Radius 1.03, Spread 0.25, Aspect 1.00
-        fx(
-            definitionId = "ae_looks_edge_softness",
-            overrides = mapOf(
-                "blurAmount" to 3.00f,
-                "quality" to 3f,
-                "centerX" to 0.00f,
-                "radius" to 1.03f,
-                "spread" to 0.25f,
-                "aspectRatio" to 1.00f
-            )
-        ),
-        // 7. AE Hue/Saturation: Master Lightness 0.00, Colorize OFF, Reds Range 315 / 345 / 15.0 / 45.0
-        fx(
-            definitionId = "ae_hue_saturation",
-            overrides = mapOf(
-                "channelRange" to 0f,
-                "masterHue" to 0.00f,
-                "masterSat" to 0.00f,
-                "masterLight" to 0.00f,
-                "colorize" to 0f,
-                "redsRangeMin" to 315f,
-                "redsRangeCoreMin" to 345f,
-                "redsRangeCoreMax" to 15.0f,
-                "redsRangeMax" to 45.0f
-            )
-        ),
-        // 8. S_Sharpen (#1): Amp 0.70, Edge Threshold 0.09, Small Detail Size 6.00, Luma 1.19, Chroma 1.24,
-        //    RGB (R 1.18, G 1.15, B 1.21), Detail Levels (Tiny 1.78, Small 2.06, Medium 1.63, Large 1.67)
-        fx(
-            definitionId = "ae_s_sharpen",
-            overrides = mapOf(
-                "amount" to 0.70f,
-                "threshold" to 0.09f,
-                "width" to 6.00f,
-                "luma" to 1.19f,
-                "chroma" to 1.24f,
-                "rgbR" to 1.18f,
-                "rgbG" to 1.15f,
-                "rgbB" to 1.21f,
-                "detailTiny" to 1.78f,
-                "detailSmall" to 2.06f,
-                "detailMedium" to 1.63f,
-                "detailLarge" to 1.67f,
-                "mixSource" to 0f
-            )
-        ),
-        // 9. BCC Unsharp Mask 3 (#1): Gain 0.15, Radius 12.4, Threshold 0.00, Blur Box, Blend Normal, Mix 1.00
-        fx(
-            definitionId = "ae_bcc_unsharp_mask",
-            overrides = mapOf(
-                "gain" to 0.15f,
-                "radius" to 12.4f,
-                "threshold" to 0.00f,
-                "blurType" to 0f,
-                "blendMode" to 0f,
-                "mix" to 1.00f
-            )
-        ),
-        // 10. S_Sharpen (#2): Amp 0.30, Edge Threshold 0.10, Small Detail Size 1.50,
-        //     Luma/Chroma/RGB 1.00, Detail Levels (Tiny 1.00, Small 2.00, Medium 1.00, Large 2.00)
-        fx(
-            definitionId = "ae_s_sharpen",
-            overrides = mapOf(
-                "amount" to 0.30f,
-                "threshold" to 0.10f,
-                "width" to 1.50f,
-                "luma" to 1.00f,
-                "chroma" to 1.00f,
-                "rgbR" to 1.00f,
-                "rgbG" to 1.00f,
-                "rgbB" to 1.00f,
-                "detailTiny" to 1.00f,
-                "detailSmall" to 2.00f,
-                "detailMedium" to 1.00f,
-                "detailLarge" to 2.00f,
-                "mixSource" to 0f
-            )
-        ),
-        // 11. BCC Unsharp Mask 3 (#2): Gain 0.12, Radius 34.0, Threshold 0.00, Blur Box, Blend Normal, Mix 1.00
-        fx(
-            definitionId = "ae_bcc_unsharp_mask",
-            overrides = mapOf(
-                "gain" to 0.12f,
-                "radius" to 34.0f,
-                "threshold" to 0.00f,
-                "blurType" to 0f,
-                "blendMode" to 0f,
-                "mix" to 1.00f
-            )
-        ),
-        // 12. S_Glow: Brightness 0.93, Warm Peach-Gold (#FFCE9E), Threshold 0.49, Combine Screen,
-        //     Edge Mode Reflect, Width (X 1.00, Y 1.00, R 1.00, G 1.20, B 1.40), Subpixel ON
-        fx(
-            definitionId = "ae_s_glow",
-            overrides = mapOf(
-                "brightness" to 0.93f,
-                "threshold" to 0.49f,
-                "glowWidth" to 68f,
-                "combineMode" to 0f,
-                "edgeMode" to 0f,
-                "widthX" to 1.00f,
-                "widthY" to 1.00f,
-                "widthR" to 1.00f,
-                "widthG" to 1.20f,
-                "widthB" to 1.40f,
-                "subpixel" to 1f,
-                "subGlow" to 0.28f,
-                "mixSource" to 0f
-            ),
-            colorOverrides = mapOf(
-                "glowColor" to 0xFFFFCE9EL
-            )
-        ),
-        // 13. S_Sharpen (#3): Amp 0.70, Edge Threshold 0.09, Small Detail Size 6.00, Luma 1.19, Chroma 1.24,
-        //     RGB (R 1.18, G 1.15, B 1.21), Detail Levels (Tiny 1.78, Small 2.06, Medium 1.63, Large 1.67)
-        fx(
-            definitionId = "ae_s_sharpen",
-            overrides = mapOf(
-                "amount" to 0.70f,
-                "threshold" to 0.09f,
-                "width" to 6.00f,
-                "luma" to 1.19f,
-                "chroma" to 1.24f,
-                "rgbR" to 1.18f,
-                "rgbG" to 1.15f,
-                "rgbB" to 1.21f,
-                "detailTiny" to 1.78f,
-                "detailSmall" to 2.06f,
-                "detailMedium" to 1.63f,
-                "detailLarge" to 1.67f,
-                "mixSource" to 0f
+                "shadowsColor" to meta.shadowTintHex,
+                "highlightsColor" to meta.highlightTintHex
             )
         )
-    )
 
-    val ccPresets: List<StudioPresetItem> = listOf(
-        // Preset #1 — Exact 13-Layer "Crisp Warm HDR"
-        StudioPresetItem(
-            id = PRESET_CRISP_WARM_HDR_ID,
-            name = "Crisp Warm HDR",
-            category = StudioPresetCategory.CC,
-            subtitle = "13-layer MBL + Sapphire S_Sharpen x3 + BCC Unsharp Mask 3 x2 + Warm Peach-Gold S_Glow",
-            badge = "13 LAYERS • PRO CC",
-            accentHex = 0xFFFFB74D,
-            stackSummary = listOf(
-                "1. Magic Bullet Looks (Strength 21.0%)",
-                "2. Looks: Colorista (Str 100, Exp 0.00, Sat 100, Lift 1.00/0.99/0.98)",
-                "3. Looks: Hue/Saturation (Hue -7.23°, Sat 100, Luma 0.72/0.27/0.02)",
-                "4. Looks: Chromatic Aberration (R/C -0.02, G/M -0.11, B/Y -0.07)",
-                "5. Looks: Haze/Flare (Spill 42.9, Soft 72.2, Reach 47.4, Refl ON)",
-                "6. Looks: Edge Softness (Blur 3.00, Q3, Rad 1.03, Spread 0.25)",
-                "7. AE Hue/Saturation (Light 0.00, Colorize OFF, Reds 315/345/15/45)",
-                "8. S_Sharpen #1 (Amp 0.70, Thresh 0.09, Size 6.00, L1.19/C1.24)",
-                "9. BCC Unsharp Mask 3 #1 (Gain 0.15, Rad 12.4, Box, Normal, Mix 1.0)",
-                "10. S_Sharpen #2 (Amp 0.30, Thresh 0.10, Size 1.50, Small 2.0/Large 2.0)",
-                "11. BCC Unsharp Mask 3 #2 (Gain 0.12, Rad 34.0, Box, Normal, Mix 1.0)",
-                "12. S_Glow (Bright 0.93, #FFCE9E, Thresh 0.49, Screen, R1/G1.2/B1.4)",
-                "13. S_Sharpen #3 (Amp 0.70, Thresh 0.09, Size 6.00, L1.19/C1.24)"
-            ),
-            buildEffects = { _, _ -> buildCrispWarmHdrStack() }
-        ),
-        StudioPresetItem(
-            id = "cc_teal_orange_cinema",
-            name = "Teal & Orange Cinema",
-            category = StudioPresetCategory.CC,
-            subtitle = "Crisp Hollywood contrast with cool shadows, warm highlights & subtle optical bloom",
-            badge = "4 LAYERS",
-            accentHex = 0xFF22D3EE,
-            stackSummary = listOf(
-                "1. Looks: Colorista (Contrast +18%, Pop 24%)",
-                "2. Looks: Hue/Saturation (Hue +4°, Sat 108%)",
-                "3. S_Sharpen (Amp 0.55, Size 3.5px)",
-                "4. S_Glow (Bright 0.55, Thresh 0.62)"
-            ),
-            buildEffects = { _, _ ->
-                listOf(
-                    fx(
-                        "ae_looks_colorista",
-                        overrides = mapOf(
-                            "strength" to 85f,
-                            "exposure" to 0.08f,
-                            "saturation" to 108f,
-                            "contrast" to 18f,
-                            "pop" to 24f,
-                            "shadowsWeight" to 26f,
-                            "highlightsWeight" to 22f
-                        ),
-                        colorOverrides = mapOf(
-                            "shadowsColor" to 0xFF428898L,
-                            "highlightsColor" to 0xFFFFB27AL
-                        )
-                    ),
-                    fx(
-                        "ae_looks_hue_sat",
-                        overrides = mapOf("masterHue" to 4f, "saturation" to 108f)
-                    ),
-                    fx(
-                        "ae_s_sharpen",
-                        overrides = mapOf("amount" to 0.55f, "width" to 3.5f, "threshold" to 0.08f)
-                    ),
-                    fx(
-                        "ae_s_glow",
-                        overrides = mapOf("brightness" to 0.55f, "threshold" to 0.62f, "glowWidth" to 52f),
-                        colorOverrides = mapOf("glowColor" to 0xFFFFD4A8L)
-                    )
+        // 3. Single anti-halo S_Sharpen pass (eliminates stacked triple-sharpen white edge halos)
+        if (p.sharpen > 0.01f) {
+            list += fx(
+                definitionId = "ae_s_sharpen",
+                overrides = mapOf(
+                    "amount" to p.sharpen,
+                    "threshold" to 0.09f,
+                    "width" to 2.5f,
+                    "luma" to 1.0f,
+                    "chroma" to 0.35f,
+                    "detailTiny" to 0.90f,
+                    "detailSmall" to 1.00f,
+                    "detailMedium" to 0.65f,
+                    "detailLarge" to 0.35f,
+                    "mixSource" to 0f
                 )
-            }
-        ),
-        StudioPresetItem(
-            id = "cc_clean_matte_film",
-            name = "Clean Matte Film",
-            category = StudioPresetCategory.CC,
-            subtitle = "Soft lifted blacks, muted pastel film saturation & gentle lens edge softness",
-            badge = "3 LAYERS",
-            accentHex = 0xFF00E676,
-            stackSummary = listOf(
-                "1. Magic Bullet Looks (Strength 32%)",
-                "2. Looks: Colorista (Sat 88%, Shadows +18%)",
-                "3. Looks: Edge Softness (Blur 4.5, Radius 0.92)"
-            ),
-            buildEffects = { _, _ ->
-                listOf(
-                    fx("ae_magic_bullet_looks", overrides = mapOf("strength" to 32f)),
-                    fx(
-                        "ae_looks_colorista",
-                        overrides = mapOf(
-                            "strength" to 90f,
-                            "saturation" to 88f,
-                            "shadows" to 18f,
-                            "contrast" to -6f
-                        )
-                    ),
-                    fx(
-                        "ae_looks_edge_softness",
-                        overrides = mapOf("blurAmount" to 4.5f, "radius" to 0.92f, "spread" to 0.35f)
-                    )
+            )
+        }
+
+        // 4. Subtle Screen-blended soft atmospheric bloom (never blows out skies or bright foliage)
+        if (p.glowBloom > 0.01f) {
+            list += fx(
+                definitionId = "ae_s_glow",
+                overrides = mapOf(
+                    "brightness" to (p.glowBloom * 0.85f),
+                    "threshold" to 0.62f,
+                    "glowWidth" to 58f,
+                    "combineMode" to 0f, // Screen
+                    "edgeMode" to 0f,
+                    "widthX" to 1.00f,
+                    "widthY" to 1.00f,
+                    "widthR" to 1.00f,
+                    "widthG" to 1.12f,
+                    "widthB" to 1.24f,
+                    "subpixel" to 1f,
+                    "subGlow" to 0.22f,
+                    "mixSource" to 0f
+                ),
+                colorOverrides = mapOf(
+                    "glowColor" to meta.bloomTintHex
                 )
-            }
-        ),
-        StudioPresetItem(
-            id = "cc_midnight_neon_hdr",
-            name = "Midnight Neon HDR",
-            category = StudioPresetCategory.CC,
-            subtitle = "Deep emerald/violet night contrast with crisp detail sharpen & atmospheric glow",
-            badge = "4 LAYERS",
-            accentHex = 0xFFA78BFA,
-            stackSummary = listOf(
-                "1. Looks: Colorista (Contrast +22%, Sat 116%)",
-                "2. Looks: Chromatic Aberration (R/C 0.35, B/Y -0.30)",
-                "3. S_Sharpen (Amp 0.65, Size 4.5px)",
-                "4. S_Glow (Bright 0.85, Cool Mint #9EFFDC)"
-            ),
-            buildEffects = { _, _ ->
-                listOf(
-                    fx(
-                        "ae_looks_colorista",
-                        overrides = mapOf(
-                            "strength" to 95f,
-                            "contrast" to 22f,
-                            "saturation" to 116f,
-                            "shadowsLiftR" to 0.96f,
-                            "shadowsLiftG" to 0.99f,
-                            "shadowsLiftB" to 1.05f
-                        )
-                    ),
-                    fx(
-                        "ae_looks_ca",
-                        overrides = mapOf("redCyan" to 0.35f, "greenMagenta" to -0.05f, "blueYellow" to -0.30f)
-                    ),
-                    fx(
-                        "ae_s_sharpen",
-                        overrides = mapOf("amount" to 0.65f, "width" to 4.5f, "threshold" to 0.08f)
-                    ),
-                    fx(
-                        "ae_s_glow",
-                        overrides = mapOf("brightness" to 0.85f, "threshold" to 0.52f, "glowWidth" to 72f),
-                        colorOverrides = mapOf("glowColor" to 0xFF9EFFDCL)
-                    )
+            )
+        }
+
+        // 5. Soft top & bottom cinematic matte vignette bars
+        if (p.vignette > 0.01f) {
+            list += fx(
+                definitionId = "vignette",
+                overrides = mapOf(
+                    "strength" to (p.vignette * 0.42f),
+                    "size" to 0.74f,
+                    "feather" to 0.65f,
+                    "cinematicBars" to p.vignette
                 )
-            }
+            )
+        }
+
+        return list
+    }
+
+    /**
+     * Updated "Crisp Warm HDR" CC stack — produces a smooth, warm, creamy cinematic matte grade
+     * directly in-place without blown-out highlights or white sharpening halos.
+     */
+    fun buildCrispWarmHdrStack(): List<EffectInstance> =
+        buildCcEffectStack(PRESET_CRISP_WARM_HDR_ID, getCcParams(PRESET_CRISP_WARM_HDR_ID))
+
+    private fun buildCcStackSummary(params: CcPresetParams): List<String> = buildList {
+        add(
+            String.format(
+                Locale.US,
+                "1. Tone & Matte: Exp %+.2f · Gamma %.2f · Blacks +%.0f%%",
+                params.exposure, params.gamma, params.blacksLift * 100f
+            )
         )
-    )
+        add(
+            String.format(
+                Locale.US,
+                "2. Filmic Roll-Off: Highlights %+.0f · Shadows %+.0f",
+                params.highlights, params.shadows
+            )
+        )
+        add(
+            String.format(
+                Locale.US,
+                "3. Color Balance: Temp %+.0f · Saturation %.0f%%",
+                params.temperature * 100f, params.saturation
+            )
+        )
+        add(
+            String.format(
+                Locale.US,
+                "4. Detail & Bloom: Anti-Halo Sharpen %.0f%% · Screen Bloom %.0f%%",
+                params.sharpen * 100f, params.glowBloom * 100f
+            )
+        )
+        add(
+            String.format(
+                Locale.US,
+                "5. Framing: Soft Top/Bottom Cinema Vignette %.0f%%",
+                params.vignette * 100f
+            )
+        )
+    }
+
+    val ccPresets: List<StudioPresetItem>
+        get() = ccPresetCatalog.map { meta ->
+            val currentParams = getCcParams(meta.id)
+            val isEdited = synchronized(customCcOverrides) { customCcOverrides.containsKey(meta.id) }
+            StudioPresetItem(
+                id = meta.id,
+                name = meta.name,
+                category = StudioPresetCategory.CC,
+                subtitle = meta.subtitle,
+                badge = if (isEdited) "${meta.badge} • CUSTOM" else meta.badge,
+                accentHex = meta.accentHex,
+                stackSummary = buildCcStackSummary(currentParams),
+                buildEffects = { _, _ -> buildCcEffectStack(meta.id, getCcParams(meta.id)) }
+            )
+        }
 
     val shakePresets: List<StudioPresetItem> = listOf(
         StudioPresetItem(

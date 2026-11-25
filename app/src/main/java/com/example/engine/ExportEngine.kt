@@ -13,6 +13,7 @@ import android.media.MediaCodecList
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMuxer
+import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -1064,6 +1065,21 @@ class ExportEngine(
         }
     }
 
+    /**
+     * Removes any zero-byte or temporary mux/staging files left behind if an export is aborted mid-flight.
+     */
+    fun cleanupIncompleteTempFiles() {
+        runCatching {
+            val files = exportCacheDir.listFiles() ?: return
+            for (f in files) {
+                val n = f.name.lowercase()
+                if (n.startsWith("temp_") || n.endsWith(".tmp") || f.length() == 0L) {
+                    f.delete()
+                }
+            }
+        }
+    }
+
     private fun saveToMediaStore(
         fileName: String,
         mimeType: String,
@@ -1087,17 +1103,20 @@ class ExportEngine(
                 resolver.update(uri, values, null, null)
                 uri
             } else {
-                writeFallbackFile(fileName, writer)
+                writeFallbackFile(fileName, mimeType, writer)
             }
         } else {
-            writeFallbackFile(fileName, writer)
+            writeFallbackFile(fileName, mimeType, writer)
         }
     }
 
-    private fun writeFallbackFile(fileName: String, writer: (OutputStream) -> Unit): Uri {
+    private fun writeFallbackFile(fileName: String, mimeType: String, writer: (OutputStream) -> Unit): Uri {
         val dir = File(context.getExternalFilesDir(Environment.DIRECTORY_MOVIES), "AfterEffects").apply { mkdirs() }
         val file = File(dir, fileName)
         file.outputStream().use { writer(it) }
+        runCatching {
+            MediaScannerConnection.scanFile(context, arrayOf(file.absolutePath), arrayOf(mimeType), null)
+        }
         return Uri.fromFile(file)
     }
 

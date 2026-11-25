@@ -809,140 +809,55 @@ class ExampleUnitTest {
   }
 
   @Test
-  fun crispWarmHdrPreset_hasExact13LayerStackAndParameters() {
-    val ccList = com.example.model.StudioPresetLibrary.byCategory(com.example.model.StudioPresetCategory.CC)
-    assertTrue("CC tab must have presets", ccList.isNotEmpty())
-    val preset = ccList.first()
+  fun crispWarmHdrPreset_updatedInPlaceWithSmoothCreamyMatteAndEditableWithoutDuplicates() {
+    val lib = com.example.model.StudioPresetLibrary
+    val id = lib.PRESET_CRISP_WARM_HDR_ID
+    lib.resetCcPresetToDefault(id)
+
+    val ccListBefore = lib.byCategory(com.example.model.StudioPresetCategory.CC)
+    assertTrue("CC tab must have presets", ccListBefore.isNotEmpty())
+    // Verify ZERO duplicates for the existing Crisp Warm HDR preset
+    assertEquals(1, ccListBefore.count { it.id == id })
+    val preset = ccListBefore.first { it.id == id }
     assertEquals("Crisp Warm HDR", preset.name)
-    assertEquals(com.example.model.StudioPresetLibrary.PRESET_CRISP_WARM_HDR_ID, preset.id)
+
+    // Verify smooth warm creamy cinematic matte default grading parameters (no blown whites, lifted matte blacks, soft bloom, soft cinema vignette)
+    val defParams = lib.getCcParams(id)
+    assertTrue("Highlights must pull back softly to prevent bright clipping", defParams.highlights < 0f)
+    assertTrue("Blacks/Lift must create lifted creamy matte blacks", defParams.blacksLift > 0.02f)
+    assertTrue("Temperature must give warm golden-amber midtones", defParams.temperature > 0.1f)
+    assertTrue("Sharpen must stay gentle with zero harsh halos", defParams.sharpen in 0.05f..0.40f)
+    assertTrue("Glow/Bloom must be subtle", defParams.glowBloom in 0.10f..0.45f)
+    assertTrue("Top/Bottom cinematic vignette must be active", defParams.vignette > 0.15f)
 
     val stack = preset.buildEffects!!.invoke(0L, 5000L)
-    assertEquals("Crisp Warm HDR must contain exactly 13 effects in order", 13, stack.size)
-
-    val expectedIds = listOf(
-      "ae_magic_bullet_looks",
-      "ae_looks_colorista",
-      "ae_looks_hue_sat",
-      "ae_looks_ca",
-      "ae_looks_haze_flare",
-      "ae_looks_edge_softness",
-      "ae_hue_saturation",
-      "ae_s_sharpen",
-      "ae_bcc_unsharp_mask",
-      "ae_s_sharpen",
-      "ae_bcc_unsharp_mask",
-      "ae_s_glow",
-      "ae_s_sharpen"
+    assertEquals("Crisp Warm HDR must build the clean 5-pass creamy matte stack", 5, stack.size)
+    assertEquals(
+      listOf("ae_magic_bullet_looks", "ae_looks_colorista", "ae_s_sharpen", "ae_s_glow", "vignette"),
+      stack.map { it.definitionId }
     )
-    assertEquals(expectedIds, stack.map { it.definitionId })
+    assertEquals(defParams.highlights, stack[1].eval("highlights", 0L, 0f), 0.01f)
+    assertEquals(defParams.blacksLift, stack[1].eval("blacksLift", 0L, 0f), 0.001f)
+    assertEquals(0, stack[3].evalInt("combineMode", 0L, -1)) // Screen blend
+    assertTrue("Vignette must activate soft top/bottom cinematic bars", stack[4].eval("cinematicBars", 0L, 0f) > 0.15f)
 
-    // 1. Magic Bullet Looks
-    assertEquals(21.0f, stack[0].eval("strength", 0L, -1f), 0.001f)
+    // Verify in-place Edit & Save / Update Preset overwrites the exact same preset with ZERO duplicates
+    val edited = defParams.copy(exposure = 0.18f, temperature = 0.42f, vignette = 0.55f)
+    lib.updateCcPresetInPlace(id, edited)
+    val ccListAfter = lib.byCategory(com.example.model.StudioPresetCategory.CC)
+    assertEquals("Editing CC preset must NEVER create duplicate entries", ccListBefore.size, ccListAfter.size)
+    assertEquals(1, ccListAfter.count { it.id == id })
+    assertEquals(0.18f, lib.getCcParams(id).exposure, 0.001f)
+    assertEquals(0.42f, lib.getCcParams(id).temperature, 0.001f)
+    assertEquals(0.55f, lib.getCcParams(id).vignette, 0.001f)
 
-    // 2. Looks: Colorista
-    assertEquals(100f, stack[1].eval("strength", 0L, -1f), 0.001f)
-    assertEquals(0.00f, stack[1].eval("exposure", 0L, -1f), 0.001f)
-    assertEquals(100f, stack[1].eval("saturation", 0L, -1f), 0.001f)
-    assertEquals(1.00f, stack[1].eval("shadowsLiftR", 0L, -1f), 0.001f)
-    assertEquals(0.99f, stack[1].eval("shadowsLiftG", 0L, -1f), 0.001f)
-    assertEquals(0.98f, stack[1].eval("shadowsLiftB", 0L, -1f), 0.001f)
-
-    // 3. Looks: Hue/Saturation
-    assertEquals(-7.23f, stack[2].eval("masterHue", 0L, 0f), 0.001f)
-    assertEquals(100f, stack[2].eval("saturation", 0L, -1f), 0.001f)
-    assertEquals(0.72f, stack[2].eval("lumaWeightR", 0L, -1f), 0.001f)
-    assertEquals(0.27f, stack[2].eval("lumaWeightG", 0L, -1f), 0.001f)
-    assertEquals(0.02f, stack[2].eval("lumaWeightB", 0L, -1f), 0.001f)
-
-    // 4. Looks: Chromatic Aberration
-    assertEquals(-0.02f, stack[3].eval("redCyan", 0L, 0f), 0.001f)
-    assertEquals(-0.11f, stack[3].eval("greenMagenta", 0L, 0f), 0.001f)
-    assertEquals(-0.07f, stack[3].eval("blueYellow", 0L, 0f), 0.001f)
-
-    // 5. Looks: Haze/Flare
-    assertEquals(42.9f, stack[4].eval("spillage", 0L, 0f), 0.01f)
-    assertEquals(72.2f, stack[4].eval("softness", 0L, 0f), 0.01f)
-    assertEquals(47.4f, stack[4].eval("reach", 0L, 0f), 0.01f)
-    assertEquals(0.10f, stack[4].eval("exposure", 0L, 0f), 0.001f)
-    assertEquals(-0.30f, stack[4].eval("reflectionExposure", 0L, 0f), 0.001f)
-    assertTrue(stack[4].evalBool("reflectionOn", 0L, false))
-    assertEquals(50.0f, stack[4].eval("matteBoxSize", 0L, 0f), 0.01f)
-    assertEquals(75.0f, stack[4].eval("shade", 0L, 0f), 0.01f)
-    assertEquals(1.00f, stack[4].eval("tintR", 0L, 0f), 0.001f)
-    assertEquals(0.73f, stack[4].eval("tintG", 0L, 0f), 0.001f)
-    assertEquals(0.63f, stack[4].eval("tintB", 0L, 0f), 0.001f)
-
-    // 6. Looks: Edge Softness
-    assertEquals(3.00f, stack[5].eval("blurAmount", 0L, 0f), 0.001f)
-    assertEquals(3f, stack[5].eval("quality", 0L, 0f), 0.001f)
-    assertEquals(0.00f, stack[5].eval("centerX", 0L, -1f), 0.001f)
-    assertEquals(1.03f, stack[5].eval("radius", 0L, 0f), 0.001f)
-    assertEquals(0.25f, stack[5].eval("spread", 0L, 0f), 0.001f)
-    assertEquals(1.00f, stack[5].eval("aspectRatio", 0L, 0f), 0.001f)
-
-    // 7. AE Hue/Saturation
-    assertEquals(0.00f, stack[6].eval("masterLight", 0L, -1f), 0.001f)
-    assertFalse(stack[6].evalBool("colorize", 0L, true))
-    assertEquals(315f, stack[6].eval("redsRangeMin", 0L, 0f), 0.01f)
-    assertEquals(345f, stack[6].eval("redsRangeCoreMin", 0L, 0f), 0.01f)
-    assertEquals(15.0f, stack[6].eval("redsRangeCoreMax", 0L, 0f), 0.01f)
-    assertEquals(45.0f, stack[6].eval("redsRangeMax", 0L, 0f), 0.01f)
-
-    // 8. S_Sharpen (#1) & 13. S_Sharpen (#3)
-    listOf(stack[7], stack[12]).forEach { sh ->
-      assertEquals(0.70f, sh.eval("amount", 0L, 0f), 0.001f)
-      assertEquals(0.09f, sh.eval("threshold", 0L, 0f), 0.001f)
-      assertEquals(6.00f, sh.eval("width", 0L, 0f), 0.001f)
-      assertEquals(1.19f, sh.eval("luma", 0L, 0f), 0.001f)
-      assertEquals(1.24f, sh.eval("chroma", 0L, 0f), 0.001f)
-      assertEquals(1.18f, sh.eval("rgbR", 0L, 0f), 0.001f)
-      assertEquals(1.15f, sh.eval("rgbG", 0L, 0f), 0.001f)
-      assertEquals(1.21f, sh.eval("rgbB", 0L, 0f), 0.001f)
-      assertEquals(1.78f, sh.eval("detailTiny", 0L, 0f), 0.001f)
-      assertEquals(2.06f, sh.eval("detailSmall", 0L, 0f), 0.001f)
-      assertEquals(1.63f, sh.eval("detailMedium", 0L, 0f), 0.001f)
-      assertEquals(1.67f, sh.eval("detailLarge", 0L, 0f), 0.001f)
-    }
-
-    // 9. BCC Unsharp Mask 3 (#1)
-    assertEquals(0.15f, stack[8].eval("gain", 0L, 0f), 0.001f)
-    assertEquals(12.4f, stack[8].eval("radius", 0L, 0f), 0.01f)
-    assertEquals(0.00f, stack[8].eval("threshold", 0L, -1f), 0.001f)
-    assertEquals(0, stack[8].evalInt("blurType", 0L, -1))
-    assertEquals(0, stack[8].evalInt("blendMode", 0L, -1))
-    assertEquals(1.00f, stack[8].eval("mix", 0L, 0f), 0.001f)
-
-    // 10. S_Sharpen (#2)
-    assertEquals(0.30f, stack[9].eval("amount", 0L, 0f), 0.001f)
-    assertEquals(0.10f, stack[9].eval("threshold", 0L, 0f), 0.001f)
-    assertEquals(1.50f, stack[9].eval("width", 0L, 0f), 0.001f)
-    assertEquals(1.00f, stack[9].eval("luma", 0L, 0f), 0.001f)
-    assertEquals(2.00f, stack[9].eval("detailSmall", 0L, 0f), 0.001f)
-    assertEquals(1.00f, stack[9].eval("detailMedium", 0L, 0f), 0.001f)
-    assertEquals(2.00f, stack[9].eval("detailLarge", 0L, 0f), 0.001f)
-
-    // 11. BCC Unsharp Mask 3 (#2)
-    assertEquals(0.12f, stack[10].eval("gain", 0L, 0f), 0.001f)
-    assertEquals(34.0f, stack[10].eval("radius", 0L, 0f), 0.01f)
-    assertEquals(0.00f, stack[10].eval("threshold", 0L, -1f), 0.001f)
-    assertEquals(1.00f, stack[10].eval("mix", 0L, 0f), 0.001f)
-
-    // 12. S_Glow
-    assertEquals(0.93f, stack[11].eval("brightness", 0L, 0f), 0.001f)
-    assertEquals(0xFFFFCE9EL, stack[11].evalColor("glowColor", 0L))
-    assertEquals(0.49f, stack[11].eval("threshold", 0L, 0f), 0.001f)
-    assertEquals(0, stack[11].evalInt("combineMode", 0L, -1))
-    assertEquals(0, stack[11].evalInt("edgeMode", 0L, -1))
-    assertEquals(1.00f, stack[11].eval("widthX", 0L, 0f), 0.001f)
-    assertEquals(1.00f, stack[11].eval("widthY", 0L, 0f), 0.001f)
-    assertEquals(1.00f, stack[11].eval("widthR", 0L, 0f), 0.001f)
-    assertEquals(1.20f, stack[11].eval("widthG", 0L, 0f), 0.001f)
-    assertEquals(1.40f, stack[11].eval("widthB", 0L, 0f), 0.001f)
-    assertTrue(stack[11].evalBool("subpixel", 0L, false))
+    // Restore default so no state leaks across tests
+    lib.resetCcPresetToDefault(id)
+    assertEquals(defParams.exposure, lib.getCcParams(id).exposure, 0.001f)
 
     // Verify all 3 Preset categories and ResolutionPreset constants remain intact
-    assertTrue(com.example.model.StudioPresetLibrary.byCategory(com.example.model.StudioPresetCategory.TEXT_ANIMATOR).isNotEmpty())
-    assertTrue(com.example.model.StudioPresetLibrary.byCategory(com.example.model.StudioPresetCategory.SHAKE).isNotEmpty())
+    assertTrue(lib.byCategory(com.example.model.StudioPresetCategory.TEXT_ANIMATOR).isNotEmpty())
+    assertTrue(lib.byCategory(com.example.model.StudioPresetCategory.SHAKE).isNotEmpty())
     assertEquals(
       listOf(
         com.example.model.ResolutionPreset.RES_720P,
@@ -1848,5 +1763,234 @@ class ExampleUnitTest {
     assertEquals(255, (screenOverDark ushr 24) and 0xFF)
     assertTrue("Screen mode must brighten blue channel smoothly", (screenOverDark and 0xFF) > 220)
   }
+
+  @Test
+  fun backgroundExportRepository_tracksProgressCompletionAndCancellationCleanly() {
+    com.example.engine.ExportRepository.resetForTesting()
+    try {
+      val project = com.example.model.Project(
+        name = "Background Test",
+        aspectRatio = com.example.model.AspectRatioPreset.RATIO_9_16,
+        resolution = com.example.model.ResolutionPreset.RES_1080P,
+        fps = 60,
+        durationMs = 5000L
+      )
+      // Verify all three ResolutionPreset constants remain intact
+      assertEquals(
+        listOf(
+          com.example.model.ResolutionPreset.RES_720P,
+          com.example.model.ResolutionPreset.RES_1080P,
+          com.example.model.ResolutionPreset.RES_4K
+        ),
+        com.example.model.ResolutionPreset.entries
+      )
+
+      // 1. Video request creation & initial state
+      val req = com.example.engine.ExportRepository.createRequest(
+        project = project,
+        format = com.example.engine.ExportFormat.MP4_VIDEO,
+        resolution = com.example.model.ResolutionPreset.RES_1080P,
+        fps = 60,
+        quality = 0.85f
+      )
+      assertEquals("Background Test.mp4", req.initialRunningState.fileName)
+      assertEquals("Exporting Video", req.initialRunningState.modeTitle)
+      assertFalse(req.initialRunningState.isAudioMode)
+
+      // 2. Audio request creation
+      val audioReq = com.example.engine.ExportRepository.createRequest(
+        project = project,
+        format = com.example.engine.ExportFormat.AUDIO_M4A,
+        resolution = com.example.model.ResolutionPreset.RES_1080P,
+        fps = 60,
+        audioSampleRate = 48_000,
+        audioBitrateKbps = 256
+      )
+      assertEquals("Background Test.m4a", audioReq.initialRunningState.fileName)
+      assertEquals("Exporting Audio", audioReq.initialRunningState.modeTitle)
+      assertTrue(audioReq.initialRunningState.isAudioMode)
+      assertEquals("48.0 kHz", audioReq.initialRunningState.specsSampleRate)
+
+      // 3. Cancellation & resetIdleIfNotRunning preserve invariants
+      com.example.engine.ExportRepository.cancelExport(null)
+      assertTrue(com.example.engine.ExportRepository.exportState.value is com.example.viewmodel.ExportUiState.Idle)
+      assertFalse(com.example.engine.ExportRepository.isRunning)
+      assertFalse(com.example.engine.ExportRepository.hasUnseenCompletion.value)
+    } finally {
+      com.example.engine.ExportRepository.resetForTesting()
+    }
+  }
+
+  @Test
+  fun filmicToneMath_softKneePreventsHighlightClippingAndClampsSharpenHalos() {
+    val fm = com.example.engine.FilmicToneMath
+    // Soft-knee highlight shoulder compresses intense skies smoothly below ceiling (never flat 1.0 clip)
+    val soft1 = fm.filmicSoftShoulder(1.0f, knee = 0.72f, ceiling = 0.975f)
+    val soft2 = fm.filmicSoftShoulder(1.8f, knee = 0.72f, ceiling = 0.975f)
+    assertTrue("Filmic shoulder must stay strictly below hard white clip", soft1 < 0.975f && soft2 <= 0.975f)
+    assertTrue("Filmic shoulder must remain monotonic", soft2 > soft1)
+
+    // Matte black lift lifts pure black (0f) to soft matte floor
+    val lifted = fm.applyMatteBlackLift(0f, 0.065f)
+    assertEquals(0.065f, lifted, 0.002f)
+
+    // Anti-halo sharpen clamp stops extreme positive detail deltas on bright sky boundaries from blowing to 255 white ring
+    val brightEdge = fm.clampSharpenOvershoot(srcChannel255 = 230, rawDetailDelta = 120f, maxBoost255 = 24f)
+    assertTrue("Anti-halo clamp must prevent harsh white ringing (got $brightEdge)", brightEdge < 252)
+  }
+
+  @Test
+  fun beatMarkersAndTransportStepping_toggleWithin20msAndStepSequentially() {
+    val helper = com.example.engine.TimelineNavigationHelper
+    val aiBeat = com.example.model.Bookmark(timeMs = 1500L, label = "AI Beat", isAiBeat = true)
+    // 1. Add manual Red Beat Marker at 500ms & 2500ms alongside existing AI Green marker
+    val r1 = helper.toggleRedBeatMarker(listOf(aiBeat), 500L)
+    assertTrue(r1.added)
+    val r2 = helper.toggleRedBeatMarker(r1.updatedBookmarks, 2500L)
+    assertTrue(r2.added)
+    assertEquals(listOf(500L, 1500L, 2500L), r2.updatedBookmarks.map { it.timeMs })
+    assertEquals(listOf(false, true, false), r2.updatedBookmarks.map { it.isAiBeat })
+
+    // 2. Tapping within 20ms tolerance removes the existing beat marker cleanly
+    val removed = helper.toggleRedBeatMarker(r2.updatedBookmarks, 518L)
+    assertFalse(removed.added)
+    assertEquals(listOf(1500L, 2500L), removed.updatedBookmarks.map { it.timeMs })
+
+    // 3. Beat-by-beat Next (>|) and Previous (|<) stepping through sorted markers
+    val allBeats = r2.updatedBookmarks
+    val layers = listOf(com.example.model.LayerNode(name = "Clip", type = com.example.model.LayerType.VIDEO, startTimeMs = 1000L, endTimeMs = 4000L))
+    assertEquals(500L, helper.nextBeatOrEdgeMs(0L, allBeats, layers, 5000L))
+    assertEquals(1500L, helper.nextBeatOrEdgeMs(500L, allBeats, layers, 5000L))
+    assertEquals(2500L, helper.nextBeatOrEdgeMs(1500L, allBeats, layers, 5000L))
+    assertEquals(4000L, helper.nextBeatOrEdgeMs(2500L, allBeats, layers, 5000L)) // fallback to layer edge
+    assertEquals(5000L, helper.nextBeatOrEdgeMs(4000L, allBeats, layers, 5000L)) // fallback to project end
+
+    assertEquals(2500L, helper.previousBeatOrEdgeMs(4000L, allBeats, layers))
+    assertEquals(1500L, helper.previousBeatOrEdgeMs(2500L, allBeats, layers))
+    assertEquals(500L, helper.previousBeatOrEdgeMs(1500L, allBeats, layers))
+    assertEquals(0L, helper.previousBeatOrEdgeMs(500L, allBeats, layers))
+  }
+
+  @Test
+  fun timelineMagneticSnapEngine_snapsToZeroEdgesEndBoundaryAndBeats() {
+    val snapEngine = com.example.engine.TimelineSnapEngine
+    val layerA = com.example.model.LayerNode(id = "a", name = "A", type = com.example.model.LayerType.VIDEO, startTimeMs = 1000L, endTimeMs = 3000L)
+    val layerB = com.example.model.LayerNode(id = "b", name = "B", type = com.example.model.LayerType.TEXT, startTimeMs = 500L, endTimeMs = 1500L)
+    val beat = com.example.model.Bookmark(timeMs = 2200L, label = "Beat 1", isAiBeat = false)
+
+    val targetsForB = snapEngine.collectSnapTargets(listOf(layerA, layerB), listOf(beat), projectDurationMs = 5000L, excludeLayerId = "b")
+    assertEquals(listOf(0L, 1000L, 2200L, 3000L, 5000L), targetsForB)
+
+    // Single timestamp snap to Beat Marker
+    val beatSnap = snapEngine.snapTimestamp(2175L, targetsForB, thresholdMs = 45L)
+    assertTrue(beatSnap.didSnap)
+    assertEquals(2200L, beatSnap.snappedMs)
+
+    // Layer shift snaps trailing edge (rawStart 2020 + dur 1000 = 3020) cleanly to layerA end (3000 -> start 2000)
+    val shiftSnap = snapEngine.snapLayerShift(rawStartMs = 2020L, clipDurationMs = 1000L, targets = targetsForB, thresholdMs = 45L)
+    assertTrue(shiftSnap.didSnap)
+    assertEquals(2000L, shiftSnap.snappedMs)
+    assertEquals(3000L, shiftSnap.matchedTargetMs)
+  }
+
+  @Test
+  fun previewProxyResolution_capsPlaybackAt480pTo540pAndSharpensWhenPaused() {
+    val (autoScrubW, autoScrubH) = com.example.viewmodel.PreviewQuality.resolvePreviewDimensions(
+      1080, 1920, com.example.viewmodel.PreviewQuality.AUTO, isPlaying = false, isFastDraft = true
+    )
+    assertEquals(480, maxOf(autoScrubW, autoScrubH))
+
+    val (autoPlayW, autoPlayH) = com.example.viewmodel.PreviewQuality.resolvePreviewDimensions(
+      1080, 1920, com.example.viewmodel.PreviewQuality.AUTO, isPlaying = true, isFastDraft = false
+    )
+    assertEquals(540, maxOf(autoPlayW, autoPlayH))
+
+    val (autoPauseW, autoPauseH) = com.example.viewmodel.PreviewQuality.resolvePreviewDimensions(
+      1080, 1920, com.example.viewmodel.PreviewQuality.AUTO, isPlaying = false, isFastDraft = false
+    )
+    assertEquals(720, maxOf(autoPauseW, autoPauseH))
+
+    val (qW, qH) = com.example.viewmodel.PreviewQuality.resolvePreviewDimensions(
+      1080, 1920, com.example.viewmodel.PreviewQuality.QUARTER, isPlaying = false, isFastDraft = false
+    )
+    assertEquals(360, maxOf(qW, qH))
+
+    val (hW, hH) = com.example.viewmodel.PreviewQuality.resolvePreviewDimensions(
+      1080, 1920, com.example.viewmodel.PreviewQuality.HALF, isPlaying = false, isFastDraft = false
+    )
+    assertEquals(540, maxOf(hW, hH))
+
+    val (fW, fH) = com.example.viewmodel.PreviewQuality.resolvePreviewDimensions(
+      1080, 1920, com.example.viewmodel.PreviewQuality.FULL, isPlaying = false, isFastDraft = false
+    )
+    assertEquals(1080, maxOf(fW, fH))
+  }
+
+  @Test
+  fun canvasSmartSnapEngine_snapsCenterCrosshairEdgesNeighborsAndDetachesSmoothly() {
+    val threshold = 16f // e.g., 8dp at 2x density
+    val canvasW = 540f
+    val canvasH = 960f
+
+    // 1. Dead-center simultaneous horizontal + vertical crosshair snap
+    val deadCenter = com.example.engine.CanvasSmartSnapEngine.evaluateSnap(
+      rawCenterX = 276f, rawCenterY = 474f,
+      halfW = 80f, halfH = 40f,
+      canvasW = canvasW, canvasH = canvasH,
+      otherVisibleLayers = emptyList(),
+      thresholdPx = threshold
+    )
+    assertEquals(270f, deadCenter.snappedCenterX, 0.01f)
+    assertEquals(480f, deadCenter.snappedCenterY, 0.01f)
+    assertEquals(2, deadCenter.guides.size)
+    assertTrue(
+      deadCenter.guides.any {
+        it.axis == com.example.engine.CanvasSmartSnapEngine.GuideAxis.VERTICAL &&
+          it.kind == com.example.engine.CanvasSmartSnapEngine.GuideKind.CANVAS_CENTER &&
+          it.spanStartPx == 0f && it.spanEndPx == canvasH
+      }
+    )
+    assertTrue(
+      deadCenter.guides.any {
+        it.axis == com.example.engine.CanvasSmartSnapEngine.GuideAxis.HORIZONTAL &&
+          it.kind == com.example.engine.CanvasSmartSnapEngine.GuideKind.CANVAS_CENTER &&
+          it.spanStartPx == 0f && it.spanEndPx == canvasW
+      }
+    )
+
+    // 2. Dragging past threshold smoothly detaches with zero guide lines
+    val detached = com.example.engine.CanvasSmartSnapEngine.evaluateSnap(
+      rawCenterX = 310f, rawCenterY = 530f,
+      halfW = 80f, halfH = 40f,
+      canvasW = canvasW, canvasH = canvasH,
+      otherVisibleLayers = emptyList(),
+      thresholdPx = threshold
+    )
+    assertEquals(310f, detached.snappedCenterX, 0.01f)
+    assertEquals(530f, detached.snappedCenterY, 0.01f)
+    assertTrue(detached.guides.isEmpty())
+
+    // 3. Layer-to-layer neighbor edge alignment (dragged left edge aligns to neighbor right edge)
+    val neighbor = com.example.engine.CanvasSmartSnapEngine.LayerRectPx(
+      layerId = "n1", left = 40f, centerX = 100f, right = 160f, top = 120f, centerY = 180f, bottom = 240f
+    )
+    val aligned = com.example.engine.CanvasSmartSnapEngine.evaluateSnap(
+      rawCenterX = 245f, // rawLeft = 245 - 80 = 165 -> 5px from neighbor.right (160)
+      rawCenterY = 300f,
+      halfW = 80f, halfH = 40f,
+      canvasW = canvasW, canvasH = canvasH,
+      otherVisibleLayers = listOf(neighbor),
+      thresholdPx = threshold
+    )
+    assertEquals(240f, aligned.snappedCenterX, 0.01f) // 160 + 80
+    assertTrue(
+      aligned.guides.any {
+        it.axis == com.example.engine.CanvasSmartSnapEngine.GuideAxis.VERTICAL &&
+          it.kind == com.example.engine.CanvasSmartSnapEngine.GuideKind.LAYER_ALIGN &&
+          it.positionPx == 160f
+      }
+    )
+  }
 }
+
 
