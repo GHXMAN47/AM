@@ -129,9 +129,26 @@ object TwixtorVideoEngine {
     }
 
     /**
+     * Pure-logic fast-path bypass rule for Twixtor optical-flow interpolation:
+     * - Runs dense optical-flow sub-frame interpolation ONLY when Topaz 60fps boost is active OR
+     *   when Twixtor Smooth is enabled AND instantaneous playback speed is strictly below 1.0x (slow-motion).
+     * - For normal (1.0x) or speed-up (> 1.0x) clips and fast segments of a speed ramp, bypasses
+     *   optical-flow block matching completely and passes sequentially decoded frames straight through.
+     */
+    fun shouldRunOpticalFlowInterpolation(
+        effectiveSpeed: Float,
+        smooth: Boolean,
+        topazFpsBoost: Boolean
+    ): Boolean {
+        if (topazFpsBoost) return true
+        if (!smooth) return false
+        return effectiveSpeed > 0.001f && effectiveSpeed < 0.995f
+    }
+
+    /**
      * Returns true if the project contains any visible video layer with Twixtor Smooth active
-     * on a slowed-down (< 0.96x) or speed-ramped clip, OR with Topaz FPS Boost (24/30 -> 60fps)
-     * enabled, so MP4 export automatically targets fluid 60fps.
+     * on a slowed-down (< 0.96x) clip or a speed-ramped clip containing a slow-motion (< 0.99x)
+     * segment, OR with Topaz FPS Boost (24/30 -> 60fps) enabled, so MP4 export automatically targets 60fps.
      */
     fun hasActiveTwixtorSmoothClip(project: Project): Boolean {
         fun check(layers: List<LayerNode>): Boolean = layers.any { node ->
@@ -140,8 +157,10 @@ object TwixtorVideoEngine {
                 val md = node.mediaData
                 val hasLegacy = node.effects.any { it.enabled && it.definitionId == "ae_twixtor" }
                 val hasTopazFpsBoost = md.topazAi.enabled && md.topazAi.fpsBoost60
+                val hasSlowVelocityRamp = md.useVelocityCurve && md.velocityCurve.isAnimated &&
+                    (md.velocityCurve.baseValue < 99f || md.velocityCurve.keyframes.any { it.value < 99f })
                 hasTopazFpsBoost ||
-                    (md.twixtorSmooth && (md.speed < 0.96f || (md.useVelocityCurve && md.velocityCurve.isAnimated) || hasLegacy))
+                    (md.twixtorSmooth && (md.speed < 0.96f || hasSlowVelocityRamp || hasLegacy))
             }
             isTwixtorClip || (node.children.isNotEmpty() && check(node.children))
         }
@@ -459,24 +478,21 @@ object TwixtorVideoEngine {
         val clampedSourceUs = subFrame.clampedSourceTimeUs
         val clampedMsLong = (clampedSourceUs / 1000.0).roundToLong()
 
-        val hasAnimatedSpeedRamp = md.useVelocityCurve && md.velocityCurve.isAnimated
         val topazFpsBoost = md.topazAi.enabled && md.topazAi.fpsBoost60
-        val shouldInterpolate = topazFpsBoost || (
-            sample.smooth && (
-                sample.effectiveSpeed < 0.99f ||
-                    hasAnimatedSpeedRamp ||
-                    md.timeRemapEnabled ||
-                    twixtor != null
-                )
-            )
+        val shouldInterpolate = shouldRunOpticalFlowInterpolation(
+            effectiveSpeed = sample.effectiveSpeed,
+            smooth = sample.smooth,
+            topazFpsBoost = topazFpsBoost
+        )
 
-        // Smooth OFF & FPS Boost OFF -> frame-accurate nearest frame (sequential 3-frame ring buffer), ZERO interpolation
+        // Fast-path pass-through: normal (>= 1.0x), speed-up (> 1.0x), or Smooth OFF bypasses optical-flow
+        // block matching completely and streams sequentially decoded frames directly through.
         if (!shouldInterpolate) {
             val workingDim = if (isExport) targetMaxDim.coerceIn(720, 3840) else targetMaxDim.coerceIn(240, 1280)
             if (isExport) {
-                return mediaCache.getExportVideoFrame(uri, clampedMsLong, workingDim)
+                return mediaCache.getExportVideoFrameUs(uri, clampedSourceUs.roundToLong(), workingDim)
                     ?: mediaCache.obtainLastValidVideoFramePooled(uri, isExport = true)
-                    ?: mediaCache.getExportVideoFrame(uri, 0L, workingDim)
+                    ?: mediaCache.getExportVideoFrameUs(uri, 0L, workingDim)
             }
             val cached = mediaCache.getExactVideoFrame(uri, clampedMsLong, workingDim)
                 ?: mediaCache.getVideoFrame(uri, clampedMsLong, workingDim)

@@ -264,7 +264,7 @@ object EffectProcessorCat1to6 {
     private fun applyDirectionalBlur(src: Bitmap, strength: Float, angleDeg: Float, samples: Int): Bitmap {
         val dist = strength.coerceIn(0f, 1f) * 32f
         if (dist < 0.8f) return src
-        val out = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
+        val out = ExportBufferPool.obtainBitmap(src.width, src.height, clearTransparent = true)
         val canvas = Canvas(out)
         val rad = Math.toRadians(angleDeg.toDouble())
         val dx = cos(rad).toFloat()
@@ -283,7 +283,7 @@ object EffectProcessorCat1to6 {
     private fun applyZoomBlur(src: Bitmap, strength: Float, cxNorm: Float, cyNorm: Float): Bitmap {
         val s = strength.coerceIn(0f, 1f) * 0.28f
         if (s < 0.01f) return src
-        val out = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
+        val out = ExportBufferPool.obtainBitmap(src.width, src.height, clearTransparent = true)
         val canvas = Canvas(out)
         val cx = src.width * (0.5f + cxNorm * 0.5f)
         val cy = src.height * (0.5f + cyNorm * 0.5f)
@@ -301,7 +301,7 @@ object EffectProcessorCat1to6 {
 
     private fun applyRadialSpinBlur(src: Bitmap, angleDeg: Float): Bitmap {
         if (angleDeg < 0.5f) return src
-        val out = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
+        val out = ExportBufferPool.obtainBitmap(src.width, src.height, clearTransparent = true)
         val canvas = Canvas(out)
         val n = 7
         val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply { alpha = (255 / n).coerceAtLeast(36) }
@@ -332,7 +332,7 @@ object EffectProcessorCat1to6 {
             }
             (a shl 24) or (r shl 16) or (g shl 8) or b
         }
-        if (blurred !== src) blurred.recycle()
+        if (blurred !== src) ExportBufferPool.releaseBitmap(blurred)
         return out
     }
 
@@ -356,18 +356,18 @@ object EffectProcessorCat1to6 {
             val b = FilmicToneMath.clampSharpenOvershoot(sb, (sb - (bc and 0xFF)) * strength)
             sPx[i] = (a shl 24) or (r shl 16) or (g shl 8) or b
         }
-        if (blurred !== src) blurred.recycle()
-        return Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply { setPixels(sPx, 0, w, 0, 0, w, h) }
+        if (blurred !== src) ExportBufferPool.releaseBitmap(blurred)
+        return ExportBufferPool.obtainBitmap(w, h, clearTransparent = false).apply { setPixels(sPx, 0, w, 0, 0, w, h) }
     }
 
     private fun applyInnerBlur(src: Bitmap, strength: Float): Bitmap {
         val blurred = EffectProcessorCore.fastBoxBlur(src, (strength * 18f).toInt().coerceAtLeast(1), passes = 2)
-        val out = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
+        val out = ExportBufferPool.obtainBitmap(src.width, src.height, clearTransparent = true)
         val c = Canvas(out)
         c.drawBitmap(blurred, 0f, 0f, null)
         val maskPaint = Paint().apply { xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN) }
         c.drawBitmap(src, 0f, 0f, maskPaint)
-        if (blurred !== src) blurred.recycle()
+        if (blurred !== src) ExportBufferPool.releaseBitmap(blurred)
         return out
     }
 
@@ -506,16 +506,17 @@ object EffectProcessorCat1to6 {
         val w = src.width
         val h = src.height
         val safeIntensity = intensity.coerceIn(0f, 1.5f)
-        if (safeIntensity <= 0.01f || radius <= 0) return src.copy(Bitmap.Config.ARGB_8888, false)
+        if (safeIntensity <= 0.01f || radius <= 0) return src
 
-        // Fast 1/4-scale pyramid downsample bloom with Screen blend so highlights glow softly without blowing out
+        // Fast 1/4-scale pyramid downsample bloom with Screen blend and pooled bitmaps
         val dw = (w / 4).coerceAtLeast(16)
         val dh = (h / 4).coerceAtLeast(16)
-        val down = Bitmap.createScaledBitmap(src, dw, dh, true)
+        val down = ExportBufferPool.obtainBitmap(dw, dh, clearTransparent = true)
+        Canvas(down).drawBitmap(src, null, Rect(0, 0, dw, dh), Paint(Paint.FILTER_BITMAP_FLAG))
         val blurred = EffectProcessorCore.fastBoxBlur(down, (radius / 2).coerceIn(2, 18), passes = 2)
-        if (blurred !== down) down.recycle()
+        if (blurred !== down) ExportBufferPool.releaseBitmap(down)
 
-        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val out = ExportBufferPool.obtainBitmap(w, h, clearTransparent = true)
         val c = Canvas(out)
         c.drawBitmap(src, 0f, 0f, null)
         val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
@@ -524,12 +525,12 @@ object EffectProcessorCat1to6 {
             colorFilter = PorterDuffColorFilter(glowColor, PorterDuff.Mode.MULTIPLY)
         }
         c.drawBitmap(blurred, null, Rect(0, 0, w, h), glowPaint)
-        blurred.recycle()
+        ExportBufferPool.releaseBitmap(blurred)
         return out
     }
 
     private fun applyRays(src: Bitmap, length: Float, intensity: Float, cxNorm: Float, cyNorm: Float): Bitmap {
-        val out = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
+        val out = ExportBufferPool.obtainBitmap(src.width, src.height, clearTransparent = true)
         val c = Canvas(out)
         c.drawBitmap(src, 0f, 0f, null)
         val cx = src.width * (0.5f + cxNorm * 0.5f)
@@ -551,9 +552,10 @@ object EffectProcessorCat1to6 {
 
     private fun applyVignette(src: Bitmap, size: Float, strength: Float, cinematicBars: Float = 0f): Bitmap {
         val str = strength.coerceIn(0f, 1f)
-        if (str <= 0.005f) return src.copy(Bitmap.Config.ARGB_8888, false)
-        val out = src.copy(Bitmap.Config.ARGB_8888, true)
+        if (str <= 0.005f) return src
+        val out = ExportBufferPool.obtainBitmap(src.width, src.height, clearTransparent = true)
         val c = Canvas(out)
+        c.drawBitmap(src, 0f, 0f, null)
         val w = src.width.toFloat()
         val h = src.height.toFloat()
         if (cinematicBars >= 0.5f) {

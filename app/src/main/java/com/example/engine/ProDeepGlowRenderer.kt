@@ -34,6 +34,20 @@ object ProDeepGlowRenderer {
         else ((c + 0.055) / 1.055).pow(2.4).toFloat()
     }
 
+    // 4096-entry Linear -> sRGB lookup table (eliminates millions of Double.pow() calls per export frame)
+    private const val LINEAR_LUT_LAST = 4095
+    private val LINEAR_TO_SRGB_LUT = FloatArray(4096) { i ->
+        val c = i / 4095.0
+        if (c <= 0.0031308) (c * 12.92).toFloat()
+        else (1.055 * c.pow(1.0 / 2.4) - 0.055).toFloat().coerceIn(0f, 1f)
+    }
+
+    private fun linearToSrgbFast(v: Float): Float {
+        if (v <= 0f) return 0f
+        if (v >= 1f) return 1f
+        return if (v <= 0.0031308f) v * 12.92f else LINEAR_TO_SRGB_LUT[(v * LINEAR_LUT_LAST + 0.5f).toInt()]
+    }
+
     // 4x4 normalized Bayer ordered dithering matrix in [-0.5, +0.5) to eliminate 8-bit banding in dark tails
     private val BAYER_4X4 = floatArrayOf(
         0f / 16f - 0.5f,  8f / 16f - 0.5f,  2f / 16f - 0.5f, 10f / 16f - 0.5f,
@@ -77,8 +91,8 @@ object ProDeepGlowRenderer {
         val sourceOpacityPct = fx.eval("sourceOpacity", timeMs, 100f).coerceIn(0f, 100f)
         val unmult = fx.evalBool("unmult", timeMs, true)
 
-        if (!isExport && max(w, h) > 180) {
-            return processFastPreview(
+        if (max(w, h) > 180) {
+            return processFastPyramidComposite(
                 src = src,
                 w = w,
                 h = h,
@@ -94,11 +108,12 @@ object ProDeepGlowRenderer {
                 tintColorArgb = tintColor,
                 sourceOpacityPct = sourceOpacityPct,
                 unmult = unmult,
-                interactiveFastPath = interactiveFastPath
+                interactiveFastPath = interactiveFastPath,
+                isExport = isExport
             )
         }
 
-        val srcPx = IntArray(w * h)
+        val srcPx = ExportBufferPool.obtainIntA(w * h)
         src.getPixels(srcPx, 0, w, 0, 0, w, h)
 
         val outPx = processPixels(
@@ -119,17 +134,17 @@ object ProDeepGlowRenderer {
             unmult = unmult
         )
 
-        return Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
+        return ExportBufferPool.obtainBitmap(w, h, clearTransparent = false).apply {
             setPixels(outPx, 0, w, 0, 0, w, h)
         }
     }
 
     /**
-     * Real-time preview fast path: computes the multi-scale linear-light glow field at compact
-     * downsampled resolution (160px scrubbing/playback, 240px paused) and composites it over the
-     * full-res source layer using hardware-accelerated Canvas filtering & PorterDuff blending.
+     * Fast silhouette-tracking mipmap pyramid + native Skia Canvas PorterDuff composite used for both
+     * interactive preview (160-240px pyramid) and high-speed 720p/1080p/4K export (320-416px 6-level
+     * pyramid with pooled Bitmaps), eliminating full-res 1080p/4K Kotlin pixel loops and GC pauses.
      */
-    private fun processFastPreview(
+    private fun processFastPyramidComposite(
         src: Bitmap,
         w: Int,
         h: Int,
@@ -145,20 +160,28 @@ object ProDeepGlowRenderer {
         tintColorArgb: Int,
         sourceOpacityPct: Float,
         unmult: Boolean,
-        interactiveFastPath: Boolean
+        interactiveFastPath: Boolean,
+        isExport: Boolean
     ): Bitmap {
         val maxDim = max(w, h)
-        val previewCap = if (interactiveFastPath) 160 else 240
-        val downScale = (previewCap.toFloat() / maxDim.toFloat()).coerceAtMost(1f)
+        val pyramidCap = when {
+            isExport && maxDim >= 2000 -> 416
+            isExport -> 320
+            interactiveFastPath -> 160
+            else -> 240
+        }
+        val downScale = (pyramidCap.toFloat() / maxDim.toFloat()).coerceAtMost(1f)
         val sw = (w * downScale).roundToInt().coerceAtLeast(16)
         val sh = (h * downScale).roundToInt().coerceAtLeast(16)
 
-        val smallSrc = Bitmap.createScaledBitmap(src, sw, sh, true)
-        val smallPx = IntArray(sw * sh)
+        val filterPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG or android.graphics.Paint.FILTER_BITMAP_FLAG)
+        val smallSrc = ExportBufferPool.obtainBitmap(sw, sh, clearTransparent = true)
+        android.graphics.Canvas(smallSrc).drawBitmap(src, null, android.graphics.Rect(0, 0, sw, sh), filterPaint)
+        val smallPx = ExportBufferPool.obtainIntA(sw * sh)
         smallSrc.getPixels(smallPx, 0, sw, 0, 0, sw, sh)
-        if (smallSrc !== src && !smallSrc.isRecycled) smallSrc.recycle()
+        ExportBufferPool.releaseBitmap(smallSrc)
 
-        // Extract pure glow layer (sourceOpacity = 0) at compact pyramid grid
+        // Extract pure glow layer (sourceOpacity = 0) at silhouette-preserving pyramid grid
         val glowOnlyPx = processPixels(
             srcPx = smallPx,
             w = sw,
@@ -175,18 +198,25 @@ object ProDeepGlowRenderer {
             tintColorArgb = tintColorArgb,
             sourceOpacityPct = 0f,
             unmult = unmult,
-            maxWorkDimOverride = previewCap,
-            maxMipLevelsOverride = if (interactiveFastPath) 4 else 5,
-            blurPassesOverride = if (interactiveFastPath) 2 else 3
+            maxWorkDimOverride = pyramidCap,
+            maxMipLevelsOverride = when {
+                isExport -> MAX_MIP_LEVELS
+                interactiveFastPath -> 4
+                else -> 5
+            },
+            blurPassesOverride = when {
+                isExport -> 3
+                interactiveFastPath -> 2
+                else -> 3
+            }
         )
 
-        val glowBmp = Bitmap.createBitmap(sw, sh, Bitmap.Config.ARGB_8888)
+        val glowBmp = ExportBufferPool.obtainBitmap(sw, sh, clearTransparent = false)
         glowBmp.setPixels(glowOnlyPx, 0, sw, 0, 0, sw, sh)
 
-        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val out = ExportBufferPool.obtainBitmap(w, h, clearTransparent = true)
         val canvas = android.graphics.Canvas(out)
         val dstRect = android.graphics.Rect(0, 0, w, h)
-        val filterPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG or android.graphics.Paint.FILTER_BITMAP_FLAG)
         val srcAlphaInt = ((sourceOpacityPct / 100f).coerceIn(0f, 1f) * 255f).roundToInt().coerceIn(0, 255)
         val srcPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG or android.graphics.Paint.FILTER_BITMAP_FLAG).apply {
             alpha = srcAlphaInt
@@ -224,7 +254,7 @@ object ProDeepGlowRenderer {
             }
         }
 
-        if (!glowBmp.isRecycled) glowBmp.recycle()
+        ExportBufferPool.releaseBitmap(glowBmp)
         return out
     }
 
@@ -641,9 +671,9 @@ object ProDeepGlowRenderer {
                     }
                     val mappedPeak = filmicSoftClip(peak)
                     val scaleToFilmic = mappedPeak / peak
-                    haloR[i] = linearToSrgbExact((linR * scaleToFilmic).coerceIn(0f, 1f))
-                    haloG[i] = linearToSrgbExact((linG * scaleToFilmic).coerceIn(0f, 1f))
-                    haloB[i] = linearToSrgbExact((linB * scaleToFilmic).coerceIn(0f, 1f))
+                    haloR[i] = linearToSrgbFast((linR * scaleToFilmic).coerceIn(0f, 1f))
+                    haloG[i] = linearToSrgbFast((linG * scaleToFilmic).coerceIn(0f, 1f))
+                    haloB[i] = linearToSrgbFast((linB * scaleToFilmic).coerceIn(0f, 1f))
                 }
             }
         }

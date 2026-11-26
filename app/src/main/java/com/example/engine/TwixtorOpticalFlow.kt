@@ -99,6 +99,9 @@ object TwixtorOpticalFlow {
     fun obtainPooledBitmap(w: Int, h: Int): Bitmap {
         val safeW = w.coerceAtLeast(1)
         val safeH = h.coerceAtLeast(1)
+        if (ExportBufferPool.isExportSessionActive) {
+            return ExportBufferPool.obtainBitmap(safeW, safeH, clearTransparent = false)
+        }
         synchronized(bitmapPoolLock) {
             val iter = bitmapPool.iterator()
             while (iter.hasNext()) {
@@ -125,6 +128,10 @@ object TwixtorOpticalFlow {
      */
     fun recycleOrPoolBitmap(bmp: Bitmap?) {
         if (bmp == null || bmp.isRecycled) return
+        if (ExportBufferPool.isExportSessionActive) {
+            ExportBufferPool.releaseBitmap(bmp)
+            return
+        }
         if (!bmp.isMutable || bmp.config != Bitmap.Config.ARGB_8888) {
             bmp.recycle()
             return

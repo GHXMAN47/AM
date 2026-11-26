@@ -30,11 +30,16 @@ class RenderEngine(
     }
 
     fun beginExportSession() {
+        ExportBufferPool.beginExportSession()
         mediaCache.beginExportSession()
     }
 
     fun endExportSession() {
         mediaCache.endExportSession()
+        ExportBufferPool.endExportSession()
+        synchronized(bakedLayerCacheLock) {
+            bakedLayerCache.evictAll()
+        }
     }
 
     fun renderFrame(
@@ -118,6 +123,24 @@ class RenderEngine(
         return masterBitmap
     }
 
+    private fun isLayerStrictlyStatic(layer: LayerNode): Boolean {
+        if (layer.type == LayerType.VIDEO || layer.type == LayerType.GROUP) return false
+        if (layer.textData?.animators?.any { it.enabled } == true) return false
+        val hasTimeDepFx = layer.effects.any { fx ->
+            fx.enabled && (
+                fx.params.values.any { it.keyframes.isNotEmpty() } ||
+                    fx.definitionId in TIME_DEPENDENT_EFFECT_IDS
+                )
+        }
+        if (hasTimeDepFx) return false
+        if (layer.fillStyle.primaryColor.keyframes.isNotEmpty()) return false
+        val s = layer.strokeShadowGlow
+        if (s.strokeWidth.keyframes.isNotEmpty() || s.shadowBlur.keyframes.isNotEmpty() ||
+            s.outerGlowRadius.keyframes.isNotEmpty() || s.innerGlowRadius.keyframes.isNotEmpty()
+        ) return false
+        return true
+    }
+
     private fun layerContentCacheKey(
         layer: LayerNode,
         timeMs: Long,
@@ -183,10 +206,11 @@ class RenderEngine(
             if (isExport) (min(canvasW, canvasH) * 0.22f).roundToInt().coerceIn(72, 260)
             else (min(canvasW, canvasH) * 0.16f).roundToInt().coerceIn(48, 128)
         } else 0
-        val canUseCache = !isExport && !bypassTopazEnhancer && !hasCopyBg && layer.type != LayerType.VIDEO &&
-            proj.dofBlurRadius <= 1.2f && proj.fogFactor <= 0.02f && canvasW <= 1920 && canvasH <= 1920
+        val canUseCache = !bypassTopazEnhancer && !hasCopyBg && layer.type != LayerType.VIDEO &&
+            proj.dofBlurRadius <= 1.2f && proj.fogFactor <= 0.02f &&
+            (if (isExport) isLayerStrictlyStatic(layer) && canvasW <= 2160 && canvasH <= 2160 else canvasW <= 1920 && canvasH <= 1920)
         val cacheKey = if (canUseCache) {
-            layerContentCacheKey(layer, timeMs, scaleToProject, canvasW, canvasH) + "|fast=$interactiveFastPath"
+            layerContentCacheKey(layer, timeMs, scaleToProject, canvasW, canvasH) + "|fast=$interactiveFastPath|exp=$isExport"
         } else null
 
         var fromCache = false
@@ -197,7 +221,7 @@ class RenderEngine(
         } else null
 
         if (layerBmp == null) {
-            // Render layer content into an offscreen buffer (padded full-canvas for Deep Glow, full-frame for Copy BG / Group / Text Explosion, or local box)
+            // Render layer content into a pooled offscreen buffer (padded full-canvas for Deep Glow, full-frame for Copy BG / Group / Text Explosion, or local box)
             var renderedBmp: Bitmap = when {
                 layer.type == LayerType.GROUP -> renderGroupUnit(
                     group = layer,
@@ -215,7 +239,7 @@ class RenderEngine(
                 )
                 hasCopyBg -> {
                     // Full-frame buffer so Copy Background samples exact canvas pixels seamlessly
-                    Bitmap.createBitmap(canvasW, canvasH, Bitmap.Config.ARGB_8888).also { bmp ->
+                    ExportBufferPool.obtainBitmap(canvasW, canvasH, clearTransparent = true).also { bmp ->
                         val c = Canvas(bmp)
                         drawPrimitiveContent(
                             canvas = c,
@@ -239,7 +263,7 @@ class RenderEngine(
                         .coerceAtMost(canvasW * 2 + 520)
                     val fullH = max(canvasH + dgPad * 2, (layer.baseHeight * scaleToProject).roundToInt() + dgPad * 2)
                         .coerceAtMost(canvasH * 2 + 520)
-                    Bitmap.createBitmap(fullW, fullH, Bitmap.Config.ARGB_8888).also { bmp ->
+                    ExportBufferPool.obtainBitmap(fullW, fullH, clearTransparent = true).also { bmp ->
                         val c = Canvas(bmp)
                         val boxW = layer.baseWidth * scaleToProject
                         val boxH = layer.baseHeight * scaleToProject
@@ -261,7 +285,7 @@ class RenderEngine(
                 }
                 useFullFrameTextExplosion -> {
                     // Full-frame unclipped buffer so exploding letters/words/shards can fly across the entire viewport
-                    Bitmap.createBitmap(canvasW, canvasH, Bitmap.Config.ARGB_8888).also { bmp ->
+                    ExportBufferPool.obtainBitmap(canvasW, canvasH, clearTransparent = true).also { bmp ->
                         val c = Canvas(bmp)
                         val boxW = layer.baseWidth * scaleToProject
                         val boxH = layer.baseHeight * scaleToProject
@@ -285,7 +309,7 @@ class RenderEngine(
                     val pad = computePadding(layer, timeMs, scaleToProject)
                     val bw = ((layer.baseWidth * scaleToProject) + pad * 2).toInt().coerceIn(32, canvasW * 2)
                     val bh = ((layer.baseHeight * scaleToProject) + pad * 2).toInt().coerceIn(32, canvasH * 2)
-                    Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888).also { bmp ->
+                    ExportBufferPool.obtainBitmap(bw, bh, clearTransparent = true).also { bmp ->
                         val c = Canvas(bmp)
                         c.translate(pad, pad)
                         drawPrimitiveContent(
@@ -306,14 +330,14 @@ class RenderEngine(
             }
 
             if (shouldCancel()) {
-                if (!renderedBmp.isRecycled) renderedBmp.recycle()
+                ExportBufferPool.releaseBitmap(renderedBmp)
                 return
             }
 
             // Apply stacked 12-Category Effects in exact order
             for (fx in layer.effects) {
                 if (shouldCancel()) {
-                    if (!renderedBmp.isRecycled) renderedBmp.recycle()
+                    ExportBufferPool.releaseBitmap(renderedBmp)
                     return
                 }
                 if (!fx.enabled) continue
@@ -330,7 +354,7 @@ class RenderEngine(
                         outH = canvasH
                     )
                     if (exploded !== renderedBmp) {
-                        renderedBmp.recycle()
+                        ExportBufferPool.releaseBitmap(renderedBmp)
                         renderedBmp = exploded
                     }
                     continue
@@ -340,7 +364,7 @@ class RenderEngine(
                 if (fx.definitionId == "ae_deep_glow" && dgPad > 0 && (renderedBmp.width < canvasW + dgPad || renderedBmp.height < canvasH + dgPad)) {
                     val paddedW = max(renderedBmp.width + dgPad * 2, canvasW + dgPad * 2).coerceAtMost(canvasW * 2 + 520)
                     val paddedH = max(renderedBmp.height + dgPad * 2, canvasH + dgPad * 2).coerceAtMost(canvasH * 2 + 520)
-                    val padded = Bitmap.createBitmap(paddedW, paddedH, Bitmap.Config.ARGB_8888)
+                    val padded = ExportBufferPool.obtainBitmap(paddedW, paddedH, clearTransparent = true)
                     val pc = Canvas(padded)
                     pc.drawBitmap(
                         renderedBmp,
@@ -348,7 +372,7 @@ class RenderEngine(
                         (paddedH - renderedBmp.height) * 0.5f,
                         null
                     )
-                    renderedBmp.recycle()
+                    ExportBufferPool.releaseBitmap(renderedBmp)
                     renderedBmp = padded
                 }
 
@@ -363,7 +387,7 @@ class RenderEngine(
                     ?: EffectProcessorCat1to6.process(renderedBmp, fx, timeMs, world.velocityX * scaleToProject, world.velocityY * scaleToProject)
                     ?: EffectProcessorCat7to12.process(renderedBmp, fx, timeMs, targetBitmapSnapshot)
                 if (next != null && next !== renderedBmp) {
-                    renderedBmp.recycle()
+                    ExportBufferPool.releaseBitmap(renderedBmp)
                     renderedBmp = next
                 }
             }
@@ -372,7 +396,7 @@ class RenderEngine(
             if (proj.dofBlurRadius > 1.2f && !hasCopyBg) {
                 val dofBlurred = EffectProcessorCore.fastBoxBlur(renderedBmp, proj.dofBlurRadius.toInt(), passes = 2)
                 if (dofBlurred !== renderedBmp) {
-                    renderedBmp.recycle()
+                    ExportBufferPool.releaseBitmap(renderedBmp)
                     renderedBmp = dofBlurred
                 }
             }
@@ -380,14 +404,15 @@ class RenderEngine(
             // Apply Atmospheric Fog tint if camera fog enabled and layer sits deep in Z
             if (proj.fogFactor > 0.02f && !hasCopyBg) {
                 val fogged = applyAtmosphericFog(renderedBmp, activeCamera.fogColor.toInt(), proj.fogFactor)
-                renderedBmp.recycle()
+                ExportBufferPool.releaseBitmap(renderedBmp)
                 renderedBmp = fogged
             }
 
             layerBmp = renderedBmp
 
-            // Store baked bitmap in LRU cache so subsequent 60fps transform drags reuse it instantaneously
-            if (cacheKey != null && !renderedBmp.isRecycled && renderedBmp.byteCount <= 8 * 1024 * 1024) {
+            // Store baked bitmap in LRU cache so subsequent 60fps transform drags & export frames reuse static layers instantaneously
+            val maxCacheBytes = if (isExport) 12 * 1024 * 1024 else 8 * 1024 * 1024
+            if (cacheKey != null && !renderedBmp.isRecycled && renderedBmp.byteCount <= maxCacheBytes) {
                 synchronized(bakedLayerCacheLock) {
                     bakedLayerCache.put(cacheKey, renderedBmp)
                 }
@@ -429,8 +454,8 @@ class RenderEngine(
             targetCanvas.drawBitmap(finalBmp, 0f, 0f, paint)
         }
         targetCanvas.restore()
-        if (!fromCache && !finalBmp.isRecycled) {
-            finalBmp.recycle()
+        if (!fromCache) {
+            ExportBufferPool.releaseBitmap(finalBmp)
         }
     }
 
@@ -453,7 +478,7 @@ class RenderEngine(
         timeUs: Long = timeMs * 1000L,
         bypassTopazEnhancer: Boolean = false
     ): Bitmap {
-        val groupBmp = Bitmap.createBitmap(canvasW, canvasH, Bitmap.Config.ARGB_8888)
+        val groupBmp = ExportBufferPool.obtainBitmap(canvasW, canvasH, clearTransparent = true)
         val groupCanvas = Canvas(groupBmp)
         if (group.children.isEmpty()) return groupBmp
 
@@ -523,7 +548,7 @@ class RenderEngine(
             return groupBmp
         }
 
-        val maskBmp = Bitmap.createBitmap(canvasW, canvasH, Bitmap.Config.ARGB_8888)
+        val maskBmp = ExportBufferPool.obtainBitmap(canvasW, canvasH, clearTransparent = true)
         try {
             val maskCanvas = Canvas(maskBmp)
             renderLayerIntoCanvas(
@@ -553,7 +578,7 @@ class RenderEngine(
             }
             groupCanvas.drawBitmap(maskBmp, 0f, 0f, maskPaint)
         } finally {
-            if (!maskBmp.isRecycled) maskBmp.recycle()
+            ExportBufferPool.releaseBitmap(maskBmp)
         }
         return groupBmp
     }

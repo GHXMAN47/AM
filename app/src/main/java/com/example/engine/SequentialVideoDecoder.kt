@@ -594,39 +594,102 @@ class SequentialVideoDecoder private constructor(
         val uMaxIdx = uLimit - 1
         val vMaxIdx = vLimit - 1
 
+        // Ultra-fast zero-branch path for 0-degree unscaled frames with contiguous Y stride (common 720p/1080p/4K case)
+        if (rotationDeg == 0 && scaledW == srcW && scaledH == srcH && yPixStride == 1 &&
+            cropTop >= 0 && cropLeft >= 0 &&
+            (cropTop + srcH - 1) * yRowStride + cropLeft + srcW - 1 <= yMaxIdx &&
+            ((cropTop + srcH - 1) ushr 1) * uRowStride + ((cropLeft + srcW - 1) ushr 1) * uPixStride <= uMaxIdx &&
+            ((cropTop + srcH - 1) ushr 1) * vRowStride + ((cropLeft + srcW - 1) ushr 1) * vPixStride <= vMaxIdx
+        ) {
+            val evenW = scaledW and 1.inv()
+            for (dy in 0 until scaledH) {
+                val sy = cropTop + dy
+                val uvY = sy ushr 1
+                val yRowBase = sy * yRowStride + cropLeft
+                val uRowBase = uvY * uRowStride
+                val vRowBase = uvY * vRowStride
+                val dstRow = dy * outW
+                var dx = 0
+                while (dx < evenW) {
+                    val uvX = (cropLeft + dx) ushr 1
+                    val uVal = (uArr[uRowBase + uvX * uPixStride].toInt() and 0xFF) - 128
+                    val vVal = (vArr[vRowBase + uvX * vPixStride].toInt() and 0xFF) - 128
+                    val rOff = 409 * vVal + 128
+                    val gOff = -100 * uVal - 208 * vVal + 128
+                    val bOff = 516 * uVal + 128
+
+                    val y0 = (yArr[yRowBase + dx].toInt() and 0xFF) - 16
+                    val c0 = if (y0 > 0) y0 * 298 else 0
+                    val r0 = clampByte((c0 + rOff) shr 8)
+                    val g0 = clampByte((c0 + gOff) shr 8)
+                    val b0 = clampByte((c0 + bOff) shr 8)
+                    argb[dstRow + dx] = (0xFF shl 24) or (r0 shl 16) or (g0 shl 8) or b0
+
+                    val y1 = (yArr[yRowBase + dx + 1].toInt() and 0xFF) - 16
+                    val c1 = if (y1 > 0) y1 * 298 else 0
+                    val r1 = clampByte((c1 + rOff) shr 8)
+                    val g1 = clampByte((c1 + gOff) shr 8)
+                    val b1 = clampByte((c1 + bOff) shr 8)
+                    argb[dstRow + dx + 1] = (0xFF shl 24) or (r1 shl 16) or (g1 shl 8) or b1
+
+                    dx += 2
+                }
+                if (dx < scaledW) {
+                    val uvX = (cropLeft + dx) ushr 1
+                    val uVal = (uArr[uRowBase + uvX * uPixStride].toInt() and 0xFF) - 128
+                    val vVal = (vArr[vRowBase + uvX * vPixStride].toInt() and 0xFF) - 128
+                    val y0 = (yArr[yRowBase + dx].toInt() and 0xFF) - 16
+                    val c0 = if (y0 > 0) y0 * 298 else 0
+                    val r0 = clampByte((c0 + 409 * vVal + 128) shr 8)
+                    val g0 = clampByte((c0 - 100 * uVal - 208 * vVal + 128) shr 8)
+                    val b0 = clampByte((c0 + 516 * uVal + 128) shr 8)
+                    argb[dstRow + dx] = (0xFF shl 24) or (r0 shl 16) or (g0 shl 8) or b0
+                }
+            }
+            bmp.setPixels(argb, 0, outW, 0, 0, outW, outH)
+            return true
+        }
+
+        // General rotated/scaled fast path with hoisted rotation stride (zero `when` inside inner loop)
+        val sxTable = IntArray(scaledW) { dx -> (cropLeft + (dx * xScale).toInt()).coerceIn(cropLeft, maxSx) }
+        val dstStep = when (rotationDeg) {
+            90 -> outW
+            180 -> -1
+            270 -> -outW
+            else -> 1
+        }
+
         for (dy in 0 until scaledH) {
             val sy = (cropTop + (dy * yScale).toInt()).coerceIn(cropTop, maxSy)
             val uvY = sy ushr 1
             val yRowBase = sy * yRowStride
             val uRowBase = uvY * uRowStride
             val vRowBase = uvY * vRowStride
+            var dstIdx = when (rotationDeg) {
+                90 -> outW - 1 - dy
+                180 -> (outH - 1 - dy) * outW + (outW - 1)
+                270 -> (outH - 1) * outW + dy
+                else -> dy * outW
+            }
 
             for (dx in 0 until scaledW) {
-                val sx = (cropLeft + (dx * xScale).toInt()).coerceIn(cropLeft, maxSx)
+                val sx = sxTable[dx]
                 val uvX = sx ushr 1
 
                 val yIdx = (yRowBase + sx * yPixStride).coerceIn(0, yMaxIdx)
                 val uIdx = (uRowBase + uvX * uPixStride).coerceIn(0, uMaxIdx)
                 val vIdx = (vRowBase + uvX * vPixStride).coerceIn(0, vMaxIdx)
 
-                val yVal = yArr[yIdx].toInt() and 0xFF
+                val yVal = (yArr[yIdx].toInt() and 0xFF) - 16
                 val uVal = (uArr[uIdx].toInt() and 0xFF) - 128
                 val vVal = (vArr[vIdx].toInt() and 0xFF) - 128
 
-                val c = (yVal - 16).coerceAtLeast(0) * 298
-                val r = ((c + 409 * vVal + 128) shr 8).coerceIn(0, 255)
-                val g = ((c - 100 * uVal - 208 * vVal + 128) shr 8).coerceIn(0, 255)
-                val b = ((c + 516 * uVal + 128) shr 8).coerceIn(0, 255)
-                val pixel = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
-
-                // Write directly in rotated orientation (zero extra Bitmap allocation!)
-                val dstIdx = when (rotationDeg) {
-                    90 -> dx * outW + (outW - 1 - dy)
-                    180 -> (outH - 1 - dy) * outW + (outW - 1 - dx)
-                    270 -> (outH - 1 - dx) * outW + dy
-                    else -> dy * outW + dx
-                }
-                argb[dstIdx] = pixel
+                val c = if (yVal > 0) yVal * 298 else 0
+                val r = clampByte((c + 409 * vVal + 128) shr 8)
+                val g = clampByte((c - 100 * uVal - 208 * vVal + 128) shr 8)
+                val b = clampByte((c + 516 * uVal + 128) shr 8)
+                argb[dstIdx] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                dstIdx += dstStep
             }
         }
 
@@ -674,20 +737,34 @@ class SequentialVideoDecoder private constructor(
         val vPlaneOffset = ySize + (uvStride * (sliceH / 2))
         val maxIdx = limit - 1
 
+        val sxTable = IntArray(scaledW) { dx -> (dx * xScale).toInt().coerceIn(0, rawW - 1) }
+        val dstStep = when (rotationDeg) {
+            90 -> outW
+            180 -> -1
+            270 -> -outW
+            else -> 1
+        }
+
         for (dy in 0 until scaledH) {
             val sy = (dy * yScale).toInt().coerceIn(0, rawH - 1)
             val uvY = sy ushr 1
             val yRow = sy * stride
             val uvRow = uvY * uvStride
+            var dstIdx = when (rotationDeg) {
+                90 -> outW - 1 - dy
+                180 -> (outH - 1 - dy) * outW + (outW - 1)
+                270 -> (outH - 1) * outW + dy
+                else -> dy * outW
+            }
             for (dx in 0 until scaledW) {
-                val sx = (dx * xScale).toInt().coerceIn(0, rawW - 1)
+                val sx = sxTable[dx]
                 val uvX = sx ushr 1
                 val yIdx = (yRow + sx).coerceIn(0, maxIdx)
-                val yVal = arr[yIdx].toInt() and 0xFF
+                val yVal = (arr[yIdx].toInt() and 0xFF) - 16
                 val uVal: Int
                 val vVal: Int
                 if (semiPlanar) {
-                    val uvBase = (uPlaneOffset + uvRow + uvX * 2).coerceIn(0, (limit - 2).coerceAtLeast(0))
+                    val uvBase = (uPlaneOffset + uvRow + (uvX shl 1)).coerceIn(0, (limit - 2).coerceAtLeast(0))
                     uVal = (arr[uvBase].toInt() and 0xFF) - 128
                     vVal = (arr[(uvBase + 1).coerceAtMost(maxIdx)].toInt() and 0xFF) - 128
                 } else {
@@ -696,24 +773,23 @@ class SequentialVideoDecoder private constructor(
                     uVal = (arr[uIdx].toInt() and 0xFF) - 128
                     vVal = (arr[vIdx].toInt() and 0xFF) - 128
                 }
-                val c = (yVal - 16).coerceAtLeast(0) * 298
-                val r = ((c + 409 * vVal + 128) shr 8).coerceIn(0, 255)
-                val g = ((c - 100 * uVal - 208 * vVal + 128) shr 8).coerceIn(0, 255)
-                val b = ((c + 516 * uVal + 128) shr 8).coerceIn(0, 255)
-                val pixel = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
-
-                val dstIdx = when (rotationDeg) {
-                    90 -> dx * outW + (outW - 1 - dy)
-                    180 -> (outH - 1 - dy) * outW + (outW - 1 - dx)
-                    270 -> (outH - 1 - dx) * outW + dy
-                    else -> dy * outW + dx
-                }
-                argb[dstIdx] = pixel
+                val c = if (yVal > 0) yVal * 298 else 0
+                val r = clampByte((c + 409 * vVal + 128) shr 8)
+                val g = clampByte((c - 100 * uVal - 208 * vVal + 128) shr 8)
+                val b = clampByte((c + 516 * uVal + 128) shr 8)
+                argb[dstIdx] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                dstIdx += dstStep
             }
         }
 
         bmp.setPixels(argb, 0, outW, 0, 0, outW, outH)
         return true
+    }
+
+    private fun clampByte(v: Int): Int = when {
+        v <= 0 -> 0
+        v >= 255 -> 255
+        else -> v
     }
 
     companion object {

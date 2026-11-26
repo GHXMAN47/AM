@@ -48,11 +48,10 @@ object EffectProcessorCore {
         }
         val ww = (w * workScale).toInt().coerceAtLeast(2)
         val wh = (h * workScale).toInt().coerceAtLeast(2)
-        val work = if (workScale < 0.99f) {
-            Bitmap.createScaledBitmap(src, ww, wh, true)
-        } else {
-            src.copy(Bitmap.Config.ARGB_8888, true)
-        }
+        val work = ExportBufferPool.obtainBitmap(ww, wh, clearTransparent = false)
+        val workCanvas = Canvas(work)
+        val filterPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        workCanvas.drawBitmap(src, null, android.graphics.Rect(0, 0, ww, wh), filterPaint)
         val r = (radius * workScale).toInt().coerceIn(1, 22)
 
         val count = ww * wh
@@ -67,28 +66,38 @@ object EffectProcessorCore {
         work.setPixels(pixels, 0, ww, 0, 0, ww, wh)
 
         return if (workScale < 0.99f) {
-            val up = Bitmap.createScaledBitmap(work, w, h, true)
-            work.recycle()
+            val up = ExportBufferPool.obtainBitmap(w, h, clearTransparent = false)
+            val upCanvas = Canvas(up)
+            upCanvas.drawBitmap(work, null, android.graphics.Rect(0, 0, w, h), filterPaint)
+            ExportBufferPool.releaseBitmap(work)
             up
         } else work
     }
 
     private fun blurHorizontal(src: IntArray, dst: IntArray, w: Int, h: Int, r: Int) {
         val div = r * 2 + 1
+        val invMul = ((1 shl 16) + (div ushr 1)) / div
+        val maxX = w - 1
         for (y in 0 until h) {
             val row = y * w
             var aSum = 0; var rSum = 0; var gSum = 0; var bSum = 0
             for (i in -r..r) {
-                val c = src[row + i.coerceIn(0, w - 1)]
+                val c = src[row + if (i < 0) 0 else if (i > maxX) maxX else i]
                 aSum += (c ushr 24) and 0xFF
                 rSum += (c ushr 16) and 0xFF
                 gSum += (c ushr 8) and 0xFF
                 bSum += c and 0xFF
             }
             for (x in 0 until w) {
-                dst[row + x] = ((aSum / div) shl 24) or ((rSum / div) shl 16) or ((gSum / div) shl 8) or (bSum / div)
-                val addC = src[row + (x + r + 1).coerceIn(0, w - 1)]
-                val remC = src[row + (x - r).coerceIn(0, w - 1)]
+                val a = ((aSum * invMul) ushr 16).coerceAtMost(255)
+                val rr = ((rSum * invMul) ushr 16).coerceAtMost(255)
+                val gg = ((gSum * invMul) ushr 16).coerceAtMost(255)
+                val bb = ((bSum * invMul) ushr 16).coerceAtMost(255)
+                dst[row + x] = (a shl 24) or (rr shl 16) or (gg shl 8) or bb
+                val addIdx = x + r + 1
+                val remIdx = x - r
+                val addC = src[row + if (addIdx > maxX) maxX else addIdx]
+                val remC = src[row + if (remIdx < 0) 0 else remIdx]
                 aSum += ((addC ushr 24) and 0xFF) - ((remC ushr 24) and 0xFF)
                 rSum += ((addC ushr 16) and 0xFF) - ((remC ushr 16) and 0xFF)
                 gSum += ((addC ushr 8) and 0xFF) - ((remC ushr 8) and 0xFF)
@@ -99,19 +108,28 @@ object EffectProcessorCore {
 
     private fun blurVertical(src: IntArray, dst: IntArray, w: Int, h: Int, r: Int) {
         val div = r * 2 + 1
+        val invMul = ((1 shl 16) + (div ushr 1)) / div
+        val maxY = h - 1
         for (x in 0 until w) {
             var aSum = 0; var rSum = 0; var gSum = 0; var bSum = 0
             for (i in -r..r) {
-                val c = src[i.coerceIn(0, h - 1) * w + x]
+                val sy = if (i < 0) 0 else if (i > maxY) maxY else i
+                val c = src[sy * w + x]
                 aSum += (c ushr 24) and 0xFF
                 rSum += (c ushr 16) and 0xFF
                 gSum += (c ushr 8) and 0xFF
                 bSum += c and 0xFF
             }
             for (y in 0 until h) {
-                dst[y * w + x] = ((aSum / div) shl 24) or ((rSum / div) shl 16) or ((gSum / div) shl 8) or (bSum / div)
-                val addC = src[(y + r + 1).coerceIn(0, h - 1) * w + x]
-                val remC = src[(y - r).coerceIn(0, h - 1) * w + x]
+                val a = ((aSum * invMul) ushr 16).coerceAtMost(255)
+                val rr = ((rSum * invMul) ushr 16).coerceAtMost(255)
+                val gg = ((gSum * invMul) ushr 16).coerceAtMost(255)
+                val bb = ((bSum * invMul) ushr 16).coerceAtMost(255)
+                dst[y * w + x] = (a shl 24) or (rr shl 16) or (gg shl 8) or bb
+                val addY = y + r + 1
+                val remY = y - r
+                val addC = src[(if (addY > maxY) maxY else addY) * w + x]
+                val remC = src[(if (remY < 0) 0 else remY) * w + x]
                 aSum += ((addC ushr 24) and 0xFF) - ((remC ushr 24) and 0xFF)
                 rSum += ((addC ushr 16) and 0xFF) - ((remC ushr 16) and 0xFF)
                 gSum += ((addC ushr 8) and 0xFF) - ((remC ushr 8) and 0xFF)
@@ -121,7 +139,7 @@ object EffectProcessorCore {
     }
 
     fun applyColorMatrix(src: Bitmap, matrix: ColorMatrix): Bitmap {
-        val out = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
+        val out = ExportBufferPool.obtainBitmap(src.width, src.height, clearTransparent = true)
         val c = Canvas(out)
         val p = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
             colorFilter = ColorMatrixColorFilter(matrix)
@@ -145,9 +163,15 @@ object EffectProcessorCore {
         val scale = if (max(w, h) > 320) 320f / max(w, h) else 1f
         val ww = (w * scale).toInt().coerceAtLeast(2)
         val wh = (h * scale).toInt().coerceAtLeast(2)
-        val workSrc = if (scale < 0.99f) Bitmap.createScaledBitmap(src, ww, wh, true) else src
-        val srcPx = IntArray(ww * wh)
-        val dstPx = IntArray(ww * wh)
+        val filterPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        val workSrc = if (scale < 0.99f) {
+            ExportBufferPool.obtainBitmap(ww, wh, clearTransparent = false).also { b ->
+                Canvas(b).drawBitmap(src, null, android.graphics.Rect(0, 0, ww, wh), filterPaint)
+            }
+        } else src
+        val count = ww * wh
+        val srcPx = obtainScratchIntA(count)
+        val dstPx = obtainScratchIntB(count)
         workSrc.getPixels(srcPx, 0, ww, 0, 0, ww, wh)
 
         val invW = 1f / (ww - 1).coerceAtLeast(1)
@@ -170,12 +194,13 @@ object EffectProcessorCore {
                 dstPx[row + x] = srcPx[sy * ww + sx]
             }
         }
-        val outWork = Bitmap.createBitmap(ww, wh, Bitmap.Config.ARGB_8888)
+        val outWork = ExportBufferPool.obtainBitmap(ww, wh, clearTransparent = false)
         outWork.setPixels(dstPx, 0, ww, 0, 0, ww, wh)
-        if (workSrc !== src) workSrc.recycle()
+        if (workSrc !== src) ExportBufferPool.releaseBitmap(workSrc)
         return if (scale < 0.99f) {
-            val up = Bitmap.createScaledBitmap(outWork, w, h, true)
-            outWork.recycle()
+            val up = ExportBufferPool.obtainBitmap(w, h, clearTransparent = false)
+            Canvas(up).drawBitmap(outWork, null, android.graphics.Rect(0, 0, w, h), filterPaint)
+            ExportBufferPool.releaseBitmap(outWork)
             up
         } else outWork
     }
@@ -196,7 +221,7 @@ object EffectProcessorCore {
                 px[row + x] = fn(x, y, w, h, px[row + x])
             }
         }
-        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val out = ExportBufferPool.obtainBitmap(w, h, clearTransparent = false)
         out.setPixels(px, 0, w, 0, 0, w, h)
         return out
     }

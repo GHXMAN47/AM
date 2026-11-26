@@ -305,15 +305,17 @@ class MediaCache(private val context: Context) {
             }.getOrNull()
 
             if (synthesized != null) {
-                rememberLastValidFrame(uriString, synthesized, isExport)
+                // During export, SequentialVideoDecoder already retains backupLastValidSlot & ring slots,
+                // so skip cloning an extra 1080p/4K bitmap on every single synthesized frame.
+                if (!isExport) {
+                    rememberLastValidFrame(uriString, synthesized, isExport = false)
+                }
                 return synthesized
             }
 
             // Hold last valid frame cleanly if decoder hit EOS (NEVER output black!)
             decoder.getLastValidBitmap()?.let { lastBmp ->
-                val copy = SequentialVideoDecoder.copyAsOpaqueArgb8888(lastBmp)
-                rememberLastValidFrame(uriString, copy, isExport)
-                return copy
+                return SequentialVideoDecoder.copyAsOpaqueArgb8888(lastBmp)
             }
             obtainLastValidVideoFramePooled(uriString, isExport)?.let { return it }
         }
@@ -488,22 +490,34 @@ class MediaCache(private val context: Context) {
      * Strictly frame-accurate export decoder using SequentialVideoDecoder (MediaCodec) first,
      * falling back to MediaMetadataRetriever.OPTION_CLOSEST with exact clamped timestamps
      * and guaranteed last-valid-frame hold at end-of-clip (ZERO black end frames).
-     * Returns a fresh owned software ARGB_8888 Bitmap (caller MUST recycle).
+     * Returns a pooled software ARGB_8888 Bitmap (caller should release via TwixtorVideoEngine.releaseVideoFrame).
      */
     fun getExportVideoFrame(uriString: String, mediaTimeMs: Long, maxDim: Int = 1920): Bitmap? {
+        return getExportVideoFrameUs(uriString, mediaTimeMs.coerceAtLeast(0L) * 1000L, maxDim)
+    }
+
+    /**
+     * Microsecond-accurate sequential forward export decoder.
+     * Eliminates frame-by-frame keyframe seeking by streaming forward through [SequentialVideoDecoder]'s
+     * MediaExtractor + MediaCodec ring buffer directly at exact microsecond timestamps.
+     */
+    fun getExportVideoFrameUs(uriString: String, mediaTimeUs: Long, maxDim: Int = 1920): Bitmap? {
         if (uriString.isBlank()) return null
         val clampedMax = maxDim.coerceIn(240, 3840)
         val info = getOrProbeVideoInfo(uriString)
         val srcFps = getVideoSourceFps(uriString)
-        val frameDurMs = (1000.0 / srcFps).roundToLong().coerceIn(16L, 50L)
-        val maxValidMs = (info?.durationMs ?: Long.MAX_VALUE).coerceAtLeast(100L)
-        val safeMaxMs = (maxValidMs - frameDurMs).coerceAtLeast(0L)
-        val safeMs = mediaTimeMs.coerceIn(0L, safeMaxMs)
+        val frameDurUs = (1_000_000.0 / srcFps.coerceIn(12f, 120f)).roundToLong().coerceIn(8_333L, 66_667L)
+        val maxValidUs = ((info?.durationMs ?: Long.MAX_VALUE).coerceAtLeast(100L)).let { durMs ->
+            if (durMs >= Long.MAX_VALUE / 1000L) Long.MAX_VALUE else durMs * 1000L
+        }
+        val safeMaxUs = (maxValidUs - frameDurUs).coerceAtLeast(0L)
+        val safeUs = mediaTimeUs.coerceIn(0L, safeMaxUs)
 
-        // 1. Sequential MediaCodec 3-frame ring-buffer decoder (zero redundant seeks & pooled output)
+        // 1. Sequential MediaCodec 3-frame ring-buffer decoder (zero keyframe seeks & pooled output)
         val decoder = getOrOpenExportDecoder(uriString, clampedMax, info)
         if (decoder != null) {
-            val targetUs = safeMs * 1000L
+            val decSafeMaxUs = max(0L, decoder.durationUs - decoder.frameDurationUs.toLong())
+            val targetUs = safeUs.coerceIn(0L, decSafeMaxUs)
             val pooled = runCatching {
                 decoder.withBracketingSlots(targetUs) { slotA, slotB ->
                     val chosen = if (slotB != null && slotB.valid &&
@@ -519,8 +533,8 @@ class MediaCache(private val context: Context) {
             }
         }
 
-        // 2. Fallback: MediaMetadataRetriever OPTION_CLOSEST with end-of-clip backoff + last-valid hold
-        val timeUs = (safeMs * 1000L).coerceIn(0L, safeMaxMs * 1000L)
+        // 2. Fallback: MediaMetadataRetriever OPTION_CLOSEST only if MediaCodec failed to open this codec
+        val timeUs = safeUs.coerceIn(0L, safeMaxUs)
         val uri = runCatching { Uri.parse(uriString) }.getOrNull() ?: return null
 
         val raw = synchronized(exportRetrieverLock) {

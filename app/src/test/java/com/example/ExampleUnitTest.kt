@@ -1991,6 +1991,98 @@ class ExampleUnitTest {
       }
     )
   }
+
+  @Test
+  fun hardwareSurfaceEncoderHelper_resolvesHardwareBitratesFor720p1080p4k() {
+    val bps720 = com.example.engine.HardwareSurfaceEncoderHelper.computeHardwareExportBitrate(
+      resolution = com.example.model.ResolutionPreset.RES_720P,
+      width = 1280,
+      height = 720,
+      fps = 30,
+      quality = 0.85f
+    )
+    val bps1080 = com.example.engine.HardwareSurfaceEncoderHelper.computeHardwareExportBitrate(
+      resolution = com.example.model.ResolutionPreset.RES_1080P,
+      width = 1920,
+      height = 1080,
+      fps = 60,
+      quality = 0.85f
+    )
+    val bps4k = com.example.engine.HardwareSurfaceEncoderHelper.computeHardwareExportBitrate(
+      resolution = com.example.model.ResolutionPreset.RES_4K,
+      width = 3840,
+      height = 2160,
+      fps = 60,
+      quality = 0.85f
+    )
+
+    assertTrue("720p bitrate should be in 4-16 Mbps range", bps720 in 4_000_000..16_000_000)
+    assertTrue("1080p60 bitrate should exceed 720p30 bitrate", bps1080 > bps720)
+    assertTrue("4K60 bitrate should exceed 1080p60 bitrate", bps4k > bps1080)
+    assertEquals(1, com.example.engine.HardwareSurfaceEncoderHelper.computeIFrameInterval(com.example.model.ResolutionPreset.RES_720P, 30))
+    assertEquals(2, com.example.engine.HardwareSurfaceEncoderHelper.computeIFrameInterval(com.example.model.ResolutionPreset.RES_1080P, 60))
+    assertEquals(2, com.example.engine.HardwareSurfaceEncoderHelper.computeIFrameInterval(com.example.model.ResolutionPreset.RES_4K, 30))
+  }
+
+  @Test
+  fun twixtorFastPath_bypassesOpticalFlowForNormalAndFastSegments() {
+    // 1.0x normal speed -> bypass optical flow
+    assertFalse(
+      com.example.engine.TwixtorVideoEngine.shouldRunOpticalFlowInterpolation(
+        effectiveSpeed = 1.0f,
+        smooth = true,
+        topazFpsBoost = false
+      )
+    )
+    // 2.0x fast speed -> bypass optical flow
+    assertFalse(
+      com.example.engine.TwixtorVideoEngine.shouldRunOpticalFlowInterpolation(
+        effectiveSpeed = 2.0f,
+        smooth = true,
+        topazFpsBoost = false
+      )
+    )
+    // 0.5x slow motion with optical flow enabled -> run optical flow
+    assertTrue(
+      com.example.engine.TwixtorVideoEngine.shouldRunOpticalFlowInterpolation(
+        effectiveSpeed = 0.5f,
+        smooth = true,
+        topazFpsBoost = false
+      )
+    )
+    // 0.5x slow motion with optical flow disabled -> bypass
+    assertFalse(
+      com.example.engine.TwixtorVideoEngine.shouldRunOpticalFlowInterpolation(
+        effectiveSpeed = 0.5f,
+        smooth = false,
+        topazFpsBoost = false
+      )
+    )
+    // Topaz 60fps boost active -> run optical flow even at 1.0x
+    assertTrue(
+      com.example.engine.TwixtorVideoEngine.shouldRunOpticalFlowInterpolation(
+        effectiveSpeed = 1.0f,
+        smooth = false,
+        topazFpsBoost = true
+      )
+    )
+  }
+
+  @Test
+  fun exportBufferPool_reusesScratchArraysDuringExportSession() {
+    assertFalse(com.example.engine.ExportBufferPool.isExportSessionActive)
+    com.example.engine.ExportBufferPool.beginExportSession()
+    try {
+      assertTrue(com.example.engine.ExportBufferPool.isExportSessionActive)
+      val arr1 = com.example.engine.ExportBufferPool.obtainIntC(1024)
+      val arr2 = com.example.engine.ExportBufferPool.obtainIntC(512)
+      assertTrue("Pool should reuse existing scratch IntArray when capacity suffices", arr1 === arr2)
+    } finally {
+      com.example.engine.ExportBufferPool.endExportSession()
+    }
+    assertFalse(com.example.engine.ExportBufferPool.isExportSessionActive)
+  }
 }
+
 
 
