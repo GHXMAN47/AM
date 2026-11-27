@@ -125,6 +125,7 @@ class RenderEngine(
                 timeMs = timeMs,
                 scaleToProject = scaleToProject,
                 activeCamera = activeCamera,
+                useCamera = useCamera,
                 sceneLighting = sceneLighting,
                 shadowReceiverZ = shadowReceiverZ,
                 canvasW = w,
@@ -217,6 +218,7 @@ class RenderEngine(
         timeMs: Long,
         scaleToProject: Float,
         activeCamera: ActiveCameraState,
+        useCamera: Boolean = activeCamera.enabled,
         sceneLighting: SceneLightingState = SceneLightingState(),
         shadowReceiverZ: Float? = null,
         canvasW: Int,
@@ -556,7 +558,66 @@ class RenderEngine(
         val blendObj = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) paint.blendMode else null
         val effectivePerspPx = (if (activeCamera.enabled) activeCamera.effectiveFocalLength else world.perspective) * scaleToProject
 
-        if (preBakeExtrusionBeforeEffects) {
+        // Alight Motion / AE-style Velocity-Based Motion Blur (true sub-frame Bezier + 3D Null + 3D Camera accumulation)
+        val mbConfig = if (!hasCopyBg) {
+            VelocityMotionBlurEngine.resolveConfig(layer, project.layers, timeMs)
+        } else {
+            VelocityMotionBlurEngine.MotionBlurConfig(enabled = false)
+        }
+        val mbMetrics = if (mbConfig.enabled) {
+            VelocityMotionBlurEngine.sampleMotionMetrics(
+                layer = layer,
+                layerMap = layerMap,
+                projectLayers = project.layers,
+                timeMs = timeMs,
+                fps = project.fps,
+                scaleToProject = scaleToProject,
+                layerMaxDimPx = max(finalBmp.width, finalBmp.height).toFloat(),
+                useCamera = useCamera,
+                config = mbConfig,
+                interactiveFastPath = interactiveFastPath,
+                isExport = isExport
+            )
+        } else {
+            VelocityMotionBlurEngine.MotionVelocityMetrics(isStationary = true)
+        }
+
+        if (mbConfig.enabled && !mbMetrics.isStationary) {
+            val isCenteredFull = layer.type == LayerType.GROUP || useFullFrameTextExplosion
+            val hasFullBleedMediaSource = (layer.type == LayerType.VIDEO || layer.type == LayerType.IMAGE) &&
+                layer.mediaData?.aiCutout?.enabled != true &&
+                !useFullFrameDeepGlow &&
+                !useFullFrameTextExplosion &&
+                layer.cornerRadius < 1f &&
+                !layer.strokeShadowGlow.shadowEnabled &&
+                !layer.strokeShadowGlow.outerGlowEnabled &&
+                !layer.strokeShadowGlow.strokeEnabled
+            VelocityMotionBlurEngine.compositeLayerWithMotionBlur(
+                targetCanvas = targetCanvas,
+                finalBmp = finalBmp,
+                layer = layer,
+                layerMap = layerMap,
+                projectLayers = project.layers,
+                centerWorld = world,
+                centerProj = proj,
+                activeCamera = activeCamera,
+                sceneLighting = sceneLighting,
+                timeMs = timeMs,
+                scaleToProject = scaleToProject,
+                canvasW = canvasW,
+                canvasH = canvasH,
+                useCamera = useCamera,
+                hasExtrusionGeometry = hasExtrusionGeometry,
+                isCenteredFull = isCenteredFull,
+                hasFullBleedMediaSource = hasFullBleedMediaSource,
+                finalPaint = paint,
+                config = mbConfig,
+                metrics = mbMetrics,
+                interactiveFastPath = interactiveFastPath,
+                isExport = isExport,
+                isPreBakedCanvasSpace = preBakeExtrusionBeforeEffects
+            )
+        } else if (preBakeExtrusionBeforeEffects) {
             // Already projected in true 3D perspective into canvas space before pixel effects ran
             targetCanvas.drawBitmap(
                 finalBmp,
@@ -2497,7 +2558,8 @@ class RenderEngine(
             "oscillate", "swing", "auto_shake", "random_jitter", "pulse_size", "spin", "follow_path",
             "blink", "fade_in_out",
             "text_transform", "text_spacing", "count_up_down", "randomize_text",
-            "ae_twixtor"
+            "ae_twixtor",
+            VelocityMotionBlurEngine.EFFECT_ID
         )
 
         private val TIME_DEPENDENT_EFFECT_IDS = setOf(

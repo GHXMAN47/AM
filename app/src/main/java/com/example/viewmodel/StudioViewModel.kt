@@ -2225,6 +2225,36 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     /**
+     * Quick 1-tap toggle for Alight Motion / AE-style Velocity Motion Blur from the Transform
+     * or 3D Virtual Camera inspector header. Creates the effect with default 180° shutter if absent.
+     */
+    fun toggleMotionBlurForSelected() {
+        val target = _uiState.value.primarySelectedLayer ?: return
+        val existing = target.effects.lastOrNull { it.definitionId == com.example.engine.VelocityMotionBlurEngine.EFFECT_ID }
+        if (existing != null) {
+            val nextEnabled = !existing.enabled
+            updateSelectedLayer(recordUndo = true) { layer ->
+                layer.copy(
+                    effects = layer.effects.map { fx ->
+                        if (fx.id == existing.id) fx.copy(enabled = nextEnabled) else fx
+                    }
+                )
+            }
+            showSnackbar(
+                if (nextEnabled) "Motion Blur ON (${target.name})"
+                else "Motion Blur OFF (${target.name})"
+            )
+        } else {
+            val def = EffectCatalog.findById(com.example.engine.VelocityMotionBlurEngine.EFFECT_ID) ?: return
+            val instance = def.createInstance()
+            updateSelectedLayer(recordUndo = true) { layer ->
+                layer.copy(effects = layer.effects + instance)
+            }
+            showSnackbar("Motion Blur ON · 180° Shutter (${target.name})")
+        }
+    }
+
+    /**
      * Applies any 1-tap preset from [StudioPresetLibrary] (Text Animator, CC — including the exact
      * 13-layer "Crisp Warm HDR" stack — or Shake) onto the currently selected layer with Undo support.
      */

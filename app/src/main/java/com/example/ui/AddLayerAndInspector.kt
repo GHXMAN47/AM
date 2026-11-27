@@ -625,6 +625,18 @@ private fun TransformAndRiggingSection(
         }
     }
 
+    // Quick Motion Blur Toggle Pill (Alight Motion / AE-style velocity blur on Visual Layers & 3D Camera)
+    if (layer.type != LayerType.AUDIO && layer.type != LayerType.LIGHT && layer.type != LayerType.NULL_ADJUSTMENT) {
+        val mbActive = layer.effects.any {
+            it.enabled && it.definitionId == com.example.engine.VelocityMotionBlurEngine.EFFECT_ID
+        }
+        QuickMotionBlurHeaderCard(
+            enabled = mbActive,
+            isCameraLayer = layer.type == LayerType.CAMERA,
+            onToggle = { viewModel.toggleMotionBlurForSelected() }
+        )
+    }
+
     // Parent / Rigging Picker (3D Null Objects prioritized first for instant Camera & multi-layer 3D rigs)
     Text("PARENT LAYER (3D NULL RIG / CAMERA LINK)", style = MaterialTheme.typography.labelSmall, color = StudioTextSecondary)
     val candidates = remember(project.layers, layer.id) {
@@ -1973,6 +1985,13 @@ private fun EffectsStackSection(
                         playheadMs = playheadMs,
                         viewModel = viewModel
                     )
+                } else if (fx.definitionId == com.example.engine.VelocityMotionBlurEngine.EFFECT_ID) {
+                    MotionBlurInspectorSection(
+                        fx = fx,
+                        playheadMs = playheadMs,
+                        viewModel = viewModel,
+                        isCameraLayer = layer.type == LayerType.CAMERA
+                    )
                 } else {
                 // Every parameter slider in every effect reads fresh state inside updateEffect (fixes stale drag/keyframe closures)
                 def.params.forEach { pDef ->
@@ -2317,6 +2336,32 @@ private fun ContextContentSection(
 
             ToggleRow("Active 3D Virtual Camera", cd.active) { act ->
                 viewModel.updateSelectedLayer { it.copy(cameraData = (it.cameraData ?: CameraLayerData()).copy(active = act)) }
+            }
+
+            // 3D Virtual Camera Motion Blur quick toggle + inline Tune / Shutter / Axes inspector
+            val camMbFx = layer.effects.lastOrNull { it.definitionId == com.example.engine.VelocityMotionBlurEngine.EFFECT_ID }
+            val camMbEnabled = camMbFx?.enabled == true
+            QuickMotionBlurHeaderCard(
+                enabled = camMbEnabled,
+                isCameraLayer = true,
+                onToggle = { viewModel.toggleMotionBlurForSelected() }
+            )
+            if (camMbEnabled && camMbFx != null) {
+                Surface(
+                    color = StudioSurfaceVariant,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, TrackCameraColor.copy(alpha = 0.5f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Box(modifier = Modifier.padding(10.dp)) {
+                        MotionBlurInspectorSection(
+                            fx = camMbFx,
+                            playheadMs = playheadMs,
+                            viewModel = viewModel,
+                            isCameraLayer = true
+                        )
+                    }
+                }
             }
 
             if (proj != null) {

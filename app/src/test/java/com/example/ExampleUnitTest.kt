@@ -2696,6 +2696,242 @@ class ExampleUnitTest {
     assertEquals("Velvet Glide", restored[1].name)
     assertEquals(0.14f, restored[1].x1, 1e-3f)
   }
+
+  @Test
+  fun velocityMotionBlur_stationaryBypass_bezierZoomVelocity_axisToggles_andWeights255() {
+    val engine = com.example.engine.VelocityMotionBlurEngine
+    val mbDef = EffectCatalog.findById(engine.EFFECT_ID)
+    assertNotNull("Motion Blur effect must exist in BLUR category", mbDef)
+    assertEquals(com.example.model.EffectCategory.BLUR, mbDef!!.category)
+
+    // 1. Sample weights must sum to exact 255 for all sample counts 2..16 (zero darkening in PorterDuff.ADD)
+    for (n in 2..16) {
+      val weights = engine.computeSampleWeights255(n)
+      assertEquals(n, weights.size)
+      assertEquals("Weights for n=$n must sum to exact 255", 255, weights.sum())
+      assertTrue("Every sample weight must be >= 1", weights.all { it >= 1 })
+    }
+
+    // 2. Stationary layer drops automatically to zero blur (0 samples)
+    val mbInst = mbDef.createInstance()
+    val staticLayer = com.example.model.LayerNode(
+      id = "static_1",
+      name = "Static Clip",
+      type = com.example.model.LayerType.VIDEO,
+      startTimeMs = 0L,
+      endTimeMs = 3000L,
+      effects = listOf(mbInst)
+    )
+    val staticCfg = engine.resolveConfig(staticLayer, listOf(staticLayer), 500L)
+    assertTrue(staticCfg.enabled)
+    val staticMetrics = engine.sampleMotionMetrics(
+      layer = staticLayer,
+      layerMap = mapOf(staticLayer.id to staticLayer),
+      projectLayers = listOf(staticLayer),
+      timeMs = 500L,
+      fps = 30,
+      scaleToProject = 1f,
+      layerMaxDimPx = 1080f,
+      useCamera = true,
+      config = staticCfg,
+      interactiveFastPath = false,
+      isExport = true
+    )
+    assertTrue("Stationary layer must bypass motion blur completely", staticMetrics.isStationary)
+    assertEquals(0, staticMetrics.recommendedSamples)
+
+    // 3. Fast Snap Zoom In Bezier Graph curve triggers radial scale blur, and disabling scaleBlur zeroes it
+    val snapZoomCurve = com.example.model.EasingCurve.fromPreset(com.example.model.EasingPreset.SNAP_ZOOM_IN)
+    val zoomScale = com.example.model.AnimatedProperty(
+      baseValue = 1.0f,
+      keyframes = listOf(
+        com.example.model.Keyframe(id = "z0", timeMs = 0L, value = 1.0f, easingToNext = snapZoomCurve),
+        com.example.model.Keyframe(id = "z1", timeMs = 400L, value = 2.4f)
+      )
+    )
+    val zoomLayer = staticLayer.copy(
+      id = "zoom_1",
+      transform = com.example.model.TransformData(scaleX = zoomScale, scaleY = zoomScale)
+    )
+    val zoomPreview = engine.sampleMotionMetrics(
+      layer = zoomLayer,
+      layerMap = mapOf(zoomLayer.id to zoomLayer),
+      projectLayers = listOf(zoomLayer),
+      timeMs = 40L,
+      fps = 30,
+      scaleToProject = 1f,
+      layerMaxDimPx = 1080f,
+      useCamera = false,
+      config = staticCfg,
+      interactiveFastPath = true,
+      isExport = false
+    )
+    val zoomExport = engine.sampleMotionMetrics(
+      layer = zoomLayer,
+      layerMap = mapOf(zoomLayer.id to zoomLayer),
+      projectLayers = listOf(zoomLayer),
+      timeMs = 40L,
+      fps = 30,
+      scaleToProject = 1f,
+      layerMaxDimPx = 1080f,
+      useCamera = false,
+      config = staticCfg,
+      interactiveFastPath = false,
+      isExport = true
+    )
+    val zoomSettled = engine.sampleMotionMetrics(
+      layer = zoomLayer,
+      layerMap = mapOf(zoomLayer.id to zoomLayer),
+      projectLayers = listOf(zoomLayer),
+      timeMs = 360L,
+      fps = 30,
+      scaleToProject = 1f,
+      layerMaxDimPx = 1080f,
+      useCamera = false,
+      config = staticCfg,
+      interactiveFastPath = false,
+      isExport = true
+    )
+    assertFalse("Fast Snap Zoom burst must trigger radial motion blur", zoomPreview.isStationary)
+    assertTrue("Scale delta must be strong during Snap Zoom In burst", zoomPreview.deltaScaleRatio > 0.05f)
+    assertTrue("Preview Proxy budget must stay in 4..6 samples (got ${zoomPreview.recommendedSamples})", zoomPreview.recommendedSamples in 4..6)
+    assertTrue("Export budget must stay in 8..16 samples (got ${zoomExport.recommendedSamples})", zoomExport.recommendedSamples in 8..16)
+    assertTrue(
+      "Bezier Snap Zoom In velocity must decay cleanly once settled (${zoomSettled.velocityMagnitude} < ${zoomExport.velocityMagnitude * 0.25f})",
+      zoomSettled.velocityMagnitude < zoomExport.velocityMagnitude * 0.25f
+    )
+
+    val noScaleCfg = staticCfg.copy(scaleBlur = false)
+    val zoomDisabled = engine.sampleMotionMetrics(
+      layer = zoomLayer,
+      layerMap = mapOf(zoomLayer.id to zoomLayer),
+      projectLayers = listOf(zoomLayer),
+      timeMs = 40L,
+      fps = 30,
+      scaleToProject = 1f,
+      layerMaxDimPx = 1080f,
+      useCamera = false,
+      config = noScaleCfg,
+      interactiveFastPath = false,
+      isExport = true
+    )
+    assertTrue("Disabling Scale (Zoom) Blur must suppress pure-zoom velocity blur", zoomDisabled.isStationary)
+  }
+
+  @Test
+  fun velocityMotionBlur_nullParentOrbit_and3DCameraPropagationRespects2DVs3D() {
+    val engine = com.example.engine.VelocityMotionBlurEngine
+    val mbInst = EffectCatalog.findById(engine.EFFECT_ID)!!.createInstance()
+
+    // 1. 3D Null Object spinning fast carries child 3D layer -> triggers both position & angle blur
+    val nullRig = com.example.model.LayerNode(
+      id = "null_rig",
+      name = "3D Null",
+      type = com.example.model.LayerType.NULL_ADJUSTMENT,
+      is3D = true,
+      startTimeMs = 0L,
+      endTimeMs = 3000L,
+      transform = com.example.model.TransformData(
+        rotation = com.example.model.AnimatedProperty(
+          baseValue = 0f,
+          keyframes = listOf(
+            com.example.model.Keyframe(timeMs = 0L, value = 0f),
+            com.example.model.Keyframe(timeMs = 500L, value = 360f)
+          )
+        )
+      )
+    )
+    val child3D = com.example.model.LayerNode(
+      id = "child_3d",
+      name = "3D Text",
+      type = com.example.model.LayerType.TEXT,
+      is3D = true,
+      parentId = nullRig.id,
+      startTimeMs = 0L,
+      endTimeMs = 3000L,
+      transform = com.example.model.TransformData(posX = com.example.model.AnimatedProperty(220f)),
+      effects = listOf(mbInst)
+    )
+    val rigLayers = listOf(nullRig, child3D)
+    val rigMap = rigLayers.associateBy { it.id }
+    val rigCfg = engine.resolveConfig(child3D, rigLayers, 250L)
+    val rigMetrics = engine.sampleMotionMetrics(
+      layer = child3D,
+      layerMap = rigMap,
+      projectLayers = rigLayers,
+      timeMs = 250L,
+      fps = 30,
+      scaleToProject = 1f,
+      layerMaxDimPx = 600f,
+      useCamera = false,
+      config = rigCfg,
+      interactiveFastPath = false,
+      isExport = true
+    )
+    assertFalse("3D Null parent orbit must induce real motion blur on child layer", rigMetrics.isStationary)
+    assertTrue("Orbiting child must register strong tangential position velocity", rigMetrics.deltaPosPx > 15f)
+    assertTrue("Orbiting child must register rotational angle velocity", rigMetrics.deltaAngleDeg > 4f)
+
+    // 2. 3D Virtual Camera with Motion Blur ON propagates to 3D layers ONLY (2D layers remain unaffected)
+    val movingCam = com.example.model.LayerNode(
+      id = "cam_1",
+      name = "3D Camera",
+      type = com.example.model.LayerType.CAMERA,
+      is3D = true,
+      startTimeMs = 0L,
+      endTimeMs = 3000L,
+      transform = com.example.model.TransformData(
+        posX = com.example.model.AnimatedProperty(
+          baseValue = 0f,
+          keyframes = listOf(
+            com.example.model.Keyframe(timeMs = 0L, value = -400f),
+            com.example.model.Keyframe(timeMs = 400L, value = 400f)
+          )
+        )
+      ),
+      cameraData = com.example.model.CameraLayerData(active = true),
+      effects = listOf(mbInst)
+    )
+    val plane3D = com.example.model.LayerNode(
+      id = "plane_3d",
+      name = "3D Card",
+      type = com.example.model.LayerType.SHAPE,
+      is3D = true,
+      startTimeMs = 0L,
+      endTimeMs = 3000L
+    )
+    val overlay2D = com.example.model.LayerNode(
+      id = "overlay_2d",
+      name = "2D HUD",
+      type = com.example.model.LayerType.TEXT,
+      is3D = false,
+      startTimeMs = 0L,
+      endTimeMs = 3000L
+    )
+    val sceneLayers = listOf(movingCam, plane3D, overlay2D)
+    val sceneMap = sceneLayers.associateBy { it.id }
+
+    val cfg3D = engine.resolveConfig(plane3D, sceneLayers, 200L)
+    val cfg2D = engine.resolveConfig(overlay2D, sceneLayers, 200L)
+    assertTrue("3D Camera Motion Blur must activate for 3D layers", cfg3D.enabled)
+    assertFalse("3D Camera Motion Blur must NOT leak onto screen-pinned 2D layers", cfg2D.enabled)
+
+    val camBlurMetrics = engine.sampleMotionMetrics(
+      layer = plane3D,
+      layerMap = sceneMap,
+      projectLayers = sceneLayers,
+      timeMs = 200L,
+      fps = 30,
+      scaleToProject = 1f,
+      layerMaxDimPx = 500f,
+      useCamera = true,
+      config = cfg3D,
+      interactiveFastPath = false,
+      isExport = true
+    )
+    assertFalse("Moving 3D Camera must induce directional motion blur on stationary 3D layer", camBlurMetrics.isStationary)
+    assertTrue("Camera pan must register significant screen-space velocity on 3D layer", camBlurMetrics.deltaPosPx > 15f)
+  }
 }
 
 

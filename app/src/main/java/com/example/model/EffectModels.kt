@@ -532,9 +532,13 @@ object EffectCatalog {
         EffectDefinition("box_blur", "Box Blur", EffectCategory.BLUR, "Fast uniform box convolution blur", listOf(
             p("radius", "Radius", 8f, 0f, 35f, "px")
         )),
-        EffectDefinition("motion_blur", "Motion Blur", EffectCategory.BLUR, "Velocity-based automatic motion streak blur", listOf(
-            p("tune", "Tune", 1.0f, 0f, 3f),
-            p("samples", "Quality", 8f, 3f, 16f)
+        EffectDefinition("motion_blur", "Motion Blur", EffectCategory.BLUR, "Velocity-based sub-frame motion blur synced with Graph Editor & 3D Camera", listOf(
+            p("tune", "Tune / Strength", 1.0f, 0f, 4.0f),
+            p("shutterAngle", "Shutter Angle", 180f, 0f, 360f, "°"),
+            toggle("posBlur", "Position Blur", true),
+            toggle("scaleBlur", "Scale (Zoom) Blur", true),
+            toggle("angleBlur", "Angle (2D/3D Rot) Blur", true),
+            toggle("mirrorEdges", "Mirror / Clamp Edges", true)
         )),
         EffectDefinition("directional_blur", "Directional Blur", EffectCategory.BLUR, "Linear smear along a custom angle", listOf(
             p("strength", "Strength", 0.35f, 0f, 1f),

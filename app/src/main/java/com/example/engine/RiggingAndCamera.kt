@@ -62,40 +62,53 @@ object RiggingSolver {
         timeMs: Long,
         computeVelocity: Boolean = true
     ): ResolvedTransform {
-        val current = resolveAt(layer, layerMap, timeMs, mutableSetOf())
+        val current = resolveAtMs(layer, layerMap, timeMs.toDouble(), mutableSetOf())
         if (!computeVelocity) return current
-        val dt = 33L
-        val prev = resolveAt(layer, layerMap, (timeMs - dt).coerceAtLeast(0L), mutableSetOf())
+        val dt = 33.0
+        val prev = resolveAtMs(layer, layerMap, (timeMs.toDouble() - dt).coerceAtLeast(0.0), mutableSetOf())
         return current.copy(
             velocityX = current.x - prev.x,
             velocityY = current.y - prev.y
         )
     }
 
-    private fun resolveAt(
+    /**
+     * Exact floating-point millisecond world transform evaluation for sub-frame velocity sampling
+     * (synced with Cubic-Bezier Graph Editor curves, overshoot arcs, and 3D Null Object parenting).
+     */
+    fun resolveWorldTransformAtMs(
         layer: LayerNode,
         layerMap: Map<String, LayerNode>,
-        timeMs: Long,
+        timeMs: Double
+    ): ResolvedTransform {
+        return resolveAtMs(layer, layerMap, timeMs.coerceAtLeast(0.0), mutableSetOf())
+    }
+
+    private fun resolveAtMs(
+        layer: LayerNode,
+        layerMap: Map<String, LayerNode>,
+        timeMsD: Double,
         visited: MutableSet<String>
     ): ResolvedTransform {
         val t = layer.transform
+        val timeMs = timeMsD.roundToLong()
         val layerIs3D = layer.is3D || layer.type.is3DSceneController()
-        var lx = t.posX.evaluate(timeMs)
-        var ly = t.posY.evaluate(timeMs)
-        val lz = t.posZ.evaluate(timeMs)
-        var sx = t.scaleX.evaluate(timeMs).coerceAtLeast(0.01f)
-        var sy = t.scaleY.evaluate(timeMs).coerceAtLeast(0.01f)
-        var rot = t.rotation.evaluate(timeMs)
-        val rotX = if (layerIs3D) t.rotationX.evaluate(timeMs) else 0f
-        val rotY = if (layerIs3D) t.rotationY.evaluate(timeMs) else 0f
+        var lx = t.posX.evaluateAtMs(timeMsD).toFloat()
+        var ly = t.posY.evaluateAtMs(timeMsD).toFloat()
+        val lz = t.posZ.evaluateAtMs(timeMsD).toFloat()
+        var sx = t.scaleX.evaluateAtMs(timeMsD).toFloat().coerceAtLeast(0.01f)
+        var sy = t.scaleY.evaluateAtMs(timeMsD).toFloat().coerceAtLeast(0.01f)
+        var rot = t.rotation.evaluateAtMs(timeMsD).toFloat()
+        val rotX = if (layerIs3D) t.rotationX.evaluateAtMs(timeMsD).toFloat() else 0f
+        val rotY = if (layerIs3D) t.rotationY.evaluateAtMs(timeMsD).toFloat() else 0f
         val pivotZ = if (layerIs3D) t.pivotZ else 0f
-        val persp = t.perspective.evaluate(timeMs).coerceIn(320f, 4000f)
-        val skewX = t.skewX.evaluate(timeMs).coerceIn(-75f, 75f)
-        val skewY = t.skewY.evaluate(timeMs).coerceIn(-75f, 75f)
-        var op = t.opacity.evaluate(timeMs).coerceIn(0f, 1f)
+        val persp = t.perspective.evaluateAtMs(timeMsD).toFloat().coerceIn(320f, 4000f)
+        val skewX = t.skewX.evaluateAtMs(timeMsD).toFloat().coerceIn(-75f, 75f)
+        val skewY = t.skewY.evaluateAtMs(timeMsD).toFloat().coerceIn(-75f, 75f)
+        var op = t.opacity.evaluateAtMs(timeMsD).toFloat().coerceIn(0f, 1f)
 
         // Apply Cat 7 Move & Transform and Cat 8 Opacity effects into local transform
-        val sec = (timeMs - layer.startTimeMs).coerceAtLeast(0L) / 1000f
+        val sec = ((timeMsD - layer.startTimeMs.toDouble()).coerceAtLeast(0.0) / 1000.0).toFloat()
         val durSec = ((layer.endTimeMs - layer.startTimeMs).coerceAtLeast(100L)) / 1000f
 
         for (fx in layer.effects) {
@@ -218,7 +231,7 @@ object RiggingSolver {
             perspective = persp,
             is3D = layerIs3D
         )
-        val p = resolveAt(parent, layerMap, timeMs, visited)
+        val p = resolveAtMs(parent, layerMap, timeMsD, visited)
 
         val scaledX = lx * p.scaleX
         val scaledY = ly * p.scaleY
@@ -368,21 +381,28 @@ object VirtualCamera3D {
 
     private const val BASE_FOCAL_LENGTH = 900f
 
-    fun resolveActiveCamera(layers: List<LayerNode>, timeMs: Long): ActiveCameraState {
-        val layerMap = layers.associateBy { it.id }
+    fun resolveActiveCamera(layers: List<LayerNode>, timeMs: Long): ActiveCameraState =
+        resolveActiveCameraAtMs(layers, layers.associateBy { it.id }, timeMs.toDouble())
+
+    fun resolveActiveCameraAtMs(
+        layers: List<LayerNode>,
+        layerMap: Map<String, LayerNode>,
+        timeMsD: Double
+    ): ActiveCameraState {
+        val timeMs = timeMsD.roundToLong()
         val camLayer = layers.lastOrNull {
             it.type == LayerType.CAMERA && it.isActiveAt(timeMs) && (it.cameraData?.active != false)
         } ?: return ActiveCameraState(enabled = false)
 
         val cd = camLayer.cameraData ?: CameraLayerData()
-        val world = RiggingSolver.resolveWorldTransform(camLayer, layerMap, timeMs, computeVelocity = false)
-        val fov = cd.fovDeg.evaluate(timeMs).coerceIn(15f, 120f)
-        val zoom = cd.zoom.evaluate(timeMs).coerceIn(0.25f, 4.0f)
+        val world = RiggingSolver.resolveWorldTransformAtMs(camLayer, layerMap, timeMsD)
+        val fov = cd.fovDeg.evaluateAtMs(timeMsD).toFloat().coerceIn(15f, 120f)
+        val zoom = cd.zoom.evaluateAtMs(timeMsD).toFloat().coerceIn(0.25f, 4.0f)
         val focal = (BASE_FOCAL_LENGTH * (50f / fov)).coerceIn(280f, 3600f)
 
-        val poiX = cd.poiX.evaluate(timeMs)
-        val poiY = cd.poiY.evaluate(timeMs)
-        val poiZ = cd.poiZ.evaluate(timeMs)
+        val poiX = cd.poiX.evaluateAtMs(timeMsD).toFloat()
+        val poiY = cd.poiY.evaluateAtMs(timeMsD).toFloat()
+        val poiZ = cd.poiZ.evaluateAtMs(timeMsD).toFloat()
 
         // Auto-Orient toward Point of Interest (POI) when enabled:
         // Camera eye sits at (camX, camY, camZ + focal) looking along -Z toward (poiX, poiY, poiZ).
@@ -401,8 +421,8 @@ object VirtualCamera3D {
         val totalRotY = world.rotationYDeg + autoYawDeg
         val totalRotZ = world.rotationDeg
 
-        val apertureVal = cd.aperture.evaluate(timeMs).coerceIn(0f, 100f)
-        val legacyBlur = cd.dofBlur.evaluate(timeMs).coerceIn(0f, 35f)
+        val apertureVal = cd.aperture.evaluateAtMs(timeMsD).toFloat().coerceIn(0f, 100f)
+        val legacyBlur = cd.dofBlur.evaluateAtMs(timeMsD).toFloat().coerceIn(0f, 35f)
         val effectiveDofEnabled = cd.dofEnabled || legacyBlur > 0.5f
 
         return ActiveCameraState(
@@ -421,13 +441,13 @@ object VirtualCamera3D {
             poiZ = poiZ,
             rotationDeg = totalRotZ,
             dofEnabled = effectiveDofEnabled,
-            focusDistance = cd.focusDistance.evaluate(timeMs),
+            focusDistance = cd.focusDistance.evaluateAtMs(timeMsD).toFloat(),
             aperture = apertureVal,
             dofBlurStrength = legacyBlur,
             fogEnabled = cd.fogEnabled,
             fogColor = cd.fogColor,
-            fogStartDistance = cd.fogStartDistance.evaluate(timeMs).coerceAtLeast(10f),
-            fogDensity = cd.fogDensity.evaluate(timeMs).coerceIn(0f, 1f)
+            fogStartDistance = cd.fogStartDistance.evaluateAtMs(timeMsD).toFloat().coerceAtLeast(10f),
+            fogDensity = cd.fogDensity.evaluateAtMs(timeMsD).toFloat().coerceIn(0f, 1f)
         )
     }
 
