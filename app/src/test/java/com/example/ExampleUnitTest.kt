@@ -6,6 +6,8 @@ import com.example.model.TextAnimatorEvaluator
 import com.example.model.TextCharacterRange
 import com.example.model.TextPresetCategory
 import com.example.model.TextPresetLibrary
+import com.example.model.supports3DExtrusion
+import com.example.model.supports3DLayer
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -2082,7 +2084,523 @@ class ExampleUnitTest {
     }
     assertFalse(com.example.engine.ExportBufferPool.isExportSessionActive)
   }
+
+  @Test
+  fun threeDLayer_transformResolution_andPaintersAlgorithmDepthSorting() {
+    val bg2D = com.example.model.LayerNode(
+      id = "bg_2d",
+      name = "BG",
+      type = com.example.model.LayerType.IMAGE,
+      is3D = false,
+      transform = com.example.model.TransformData(posZ = com.example.model.AnimatedProperty(500f))
+    )
+    val front3D = com.example.model.LayerNode(
+      id = "front_3d",
+      name = "Front 3D Text",
+      type = com.example.model.LayerType.TEXT,
+      is3D = true,
+      transform = com.example.model.TransformData(
+        posZ = com.example.model.AnimatedProperty(180f),
+        rotationX = com.example.model.AnimatedProperty(25f),
+        rotationY = com.example.model.AnimatedProperty(-35f),
+        rotation = com.example.model.AnimatedProperty(12f),
+        pivotZ = 40f,
+        perspective = com.example.model.AnimatedProperty(900f)
+      )
+    )
+    val far3D = com.example.model.LayerNode(
+      id = "far_3d",
+      name = "Far 3D Shape",
+      type = com.example.model.LayerType.SHAPE,
+      is3D = true,
+      transform = com.example.model.TransformData(
+        posZ = com.example.model.AnimatedProperty(-220f),
+        rotationY = com.example.model.AnimatedProperty(45f)
+      )
+    )
+    val mid3D = com.example.model.LayerNode(
+      id = "mid_3d",
+      name = "Mid 3D Video",
+      type = com.example.model.LayerType.VIDEO,
+      is3D = true,
+      transform = com.example.model.TransformData(posZ = com.example.model.AnimatedProperty(0f))
+    )
+    val top2DOverlay = com.example.model.LayerNode(
+      id = "top_2d",
+      name = "2D Overlay",
+      type = com.example.model.LayerType.SHAPE,
+      is3D = false
+    )
+
+    val layers = listOf(bg2D, front3D, far3D, mid3D, top2DOverlay)
+    val map = layers.associateBy { it.id }
+
+    val resolvedFront = com.example.engine.RiggingSolver.resolveWorldTransform(front3D, map, 1000L, computeVelocity = false)
+    assertTrue(resolvedFront.is3D)
+    assertEquals(180f, resolvedFront.z, 0.01f)
+    assertEquals(25f, resolvedFront.rotationXDeg, 0.01f)
+    assertEquals(-35f, resolvedFront.rotationYDeg, 0.01f)
+    assertEquals(12f, resolvedFront.rotationDeg, 0.01f)
+    assertEquals(40f, resolvedFront.pivotZ, 0.01f)
+    assertEquals(900f, resolvedFront.perspective, 0.01f)
+
+    val sorted = com.example.engine.RiggingSolver.sortRenderLayersByDepth3D(
+      layers = layers,
+      layerMap = map,
+      timeMs = 1000L,
+      activeCamera = com.example.engine.ActiveCameraState(enabled = false)
+    )
+    assertEquals(listOf("bg_2d", "far_3d", "mid_3d", "front_3d", "top_2d"), sorted.map { it.id })
+  }
+
+  @Test
+  fun extrusion3DRenderer_sliceBudget_bevelProfiles_andMetallicShading() {
+    val proxy = com.example.engine.Extrusion3DRenderer.computeSliceBudget(
+      extrusionDepthPx = 80f,
+      bevelDepthPx = 12f,
+      bevelStyle = com.example.model.BevelStyle.CONVEX,
+      interactiveFastPath = true,
+      isExport = false
+    )
+    val paused = com.example.engine.Extrusion3DRenderer.computeSliceBudget(
+      extrusionDepthPx = 80f,
+      bevelDepthPx = 12f,
+      bevelStyle = com.example.model.BevelStyle.CONVEX,
+      interactiveFastPath = false,
+      isExport = false
+    )
+    val export = com.example.engine.Extrusion3DRenderer.computeSliceBudget(
+      extrusionDepthPx = 80f,
+      bevelDepthPx = 12f,
+      bevelStyle = com.example.model.BevelStyle.CONVEX,
+      interactiveFastPath = false,
+      isExport = true
+    )
+    assertTrue("Proxy body slices (${proxy.bodySlices}) must be lighter than paused (${paused.bodySlices})", proxy.bodySlices < paused.bodySlices)
+    assertTrue("Export body slices (${export.bodySlices}) must be >= paused (${paused.bodySlices})", export.bodySlices >= paused.bodySlices)
+    assertTrue("Proxy bevel slices (${proxy.bevelSlices}) must be lighter than export (${export.bevelSlices})", proxy.bevelSlices < export.bevelSlices)
+
+    val angularMid = com.example.engine.Extrusion3DRenderer.evaluateBevelInsetProfile(com.example.model.BevelStyle.ANGULAR, 0.5f)
+    val convexMid = com.example.engine.Extrusion3DRenderer.evaluateBevelInsetProfile(com.example.model.BevelStyle.CONVEX, 0.5f)
+    val concaveMid = com.example.engine.Extrusion3DRenderer.evaluateBevelInsetProfile(com.example.model.BevelStyle.CONCAVE, 0.5f)
+    assertEquals(0.5f, angularMid, 0.001f)
+    assertTrue("Convex bevel should bow outward (inset < linear): $convexMid", convexMid < angularMid)
+    assertTrue("Concave bevel should scoop inward (inset > linear): $concaveMid", concaveMid > angularMid)
+
+    val baseBlue = 0xFF3B82F6.toInt()
+    val frontLit = com.example.engine.Extrusion3DRenderer.shadeSliceColor(
+      baseColorArgb = baseBlue,
+      depthFraction = 0.05f,
+      rotXDeg = 0f,
+      rotYDeg = 35f,
+      rotZDeg = 0f,
+      lightAngleDeg = 42f,
+      metallicShine = 0.1f,
+      ambientShading = 0.85f,
+      isBevel = false
+    )
+    val backDark = com.example.engine.Extrusion3DRenderer.shadeSliceColor(
+      baseColorArgb = baseBlue,
+      depthFraction = 0.95f,
+      rotXDeg = 0f,
+      rotYDeg = 35f,
+      rotZDeg = 0f,
+      lightAngleDeg = 42f,
+      metallicShine = 0.1f,
+      ambientShading = 0.85f,
+      isBevel = false
+    )
+    val frontB = frontLit and 0xFF
+    val backB = backDark and 0xFF
+    assertTrue("Front extrusion slice ($frontB) should be brighter than deep back slice ($backB)", frontB > backB)
+
+    val matteBevel = com.example.engine.Extrusion3DRenderer.shadeSliceColor(
+      baseColorArgb = baseBlue,
+      depthFraction = 0.2f,
+      rotXDeg = 15f,
+      rotYDeg = -30f,
+      rotZDeg = 0f,
+      lightAngleDeg = 42f,
+      metallicShine = 0f,
+      ambientShading = 0.6f,
+      isBevel = true,
+      bevelStyle = com.example.model.BevelStyle.ANGULAR,
+      bevelProgress01 = 0.5f
+    )
+    val chromeBevel = com.example.engine.Extrusion3DRenderer.shadeSliceColor(
+      baseColorArgb = baseBlue,
+      depthFraction = 0.2f,
+      rotXDeg = 15f,
+      rotYDeg = -30f,
+      rotZDeg = 0f,
+      lightAngleDeg = 42f,
+      metallicShine = 1f,
+      ambientShading = 0.6f,
+      isBevel = true,
+      bevelStyle = com.example.model.BevelStyle.ANGULAR,
+      bevelProgress01 = 0.5f
+    )
+    val matteR = (matteBevel ushr 16) and 0xFF
+    val chromeR = (chromeBevel ushr 16) and 0xFF
+    assertTrue("Metallic specular shine must boost bevel gleam ($chromeR > $matteR)", chromeR > matteR + 20)
+  }
+
+  @Test
+  fun threeDLayer_capabilities_keyframeCollection_andParentInheritance() {
+    // 1. Eligible 3D layer types and extrusion layer types
+    assertTrue(com.example.model.LayerType.TEXT.supports3DLayer())
+    assertTrue(com.example.model.LayerType.SHAPE.supports3DLayer())
+    assertTrue(com.example.model.LayerType.VECTOR_PATH.supports3DLayer())
+    assertTrue(com.example.model.LayerType.IMAGE.supports3DLayer())
+    assertTrue(com.example.model.LayerType.VIDEO.supports3DLayer())
+    assertFalse(com.example.model.LayerType.AUDIO.supports3DLayer())
+    assertFalse(com.example.model.LayerType.CAMERA.supports3DLayer())
+
+    assertTrue(com.example.model.LayerType.TEXT.supports3DExtrusion())
+    assertTrue(com.example.model.LayerType.SHAPE.supports3DExtrusion())
+    assertTrue(com.example.model.LayerType.VECTOR_PATH.supports3DExtrusion())
+    assertFalse(com.example.model.LayerType.VIDEO.supports3DExtrusion())
+    assertFalse(com.example.model.LayerType.IMAGE.supports3DExtrusion())
+
+    // 2. TransformData.allKeyframeTimes collects 3D rotationX, rotationY, and perspective keyframes
+    val t3D = com.example.model.TransformData(
+      posZ = com.example.model.AnimatedProperty(0f, listOf(com.example.model.Keyframe(timeMs = 100L, value = 50f))),
+      rotationX = com.example.model.AnimatedProperty(0f, listOf(com.example.model.Keyframe(timeMs = 250L, value = 30f))),
+      rotationY = com.example.model.AnimatedProperty(0f, listOf(com.example.model.Keyframe(timeMs = 500L, value = -45f))),
+      perspective = com.example.model.AnimatedProperty(1200f, listOf(com.example.model.Keyframe(timeMs = 750L, value = 800f)))
+    )
+    assertEquals(listOf(100L, 250L, 500L, 750L), t3D.allKeyframeTimes())
+
+    // 3. Parent-child 3D transform compounding propagates X/Y/Z rotation and Z depth
+    val parent = com.example.model.LayerNode(
+      id = "rig_parent",
+      name = "Parent 3D",
+      type = com.example.model.LayerType.SHAPE,
+      is3D = true,
+      transform = com.example.model.TransformData(
+        posZ = com.example.model.AnimatedProperty(100f),
+        rotationX = com.example.model.AnimatedProperty(20f),
+        rotationY = com.example.model.AnimatedProperty(-15f)
+      )
+    )
+    val child = com.example.model.LayerNode(
+      id = "rig_child",
+      name = "Child 3D Text",
+      type = com.example.model.LayerType.TEXT,
+      parentId = "rig_parent",
+      is3D = true,
+      transform = com.example.model.TransformData(
+        posZ = com.example.model.AnimatedProperty(40f),
+        rotationX = com.example.model.AnimatedProperty(10f),
+        rotationY = com.example.model.AnimatedProperty(45f),
+        pivotZ = -25f
+      ),
+      geometry3D = com.example.model.Geometry3DData(
+        extrusionDepth = com.example.model.AnimatedProperty(64f),
+        bevelStyle = com.example.model.BevelStyle.CONCAVE,
+        bevelDepth = com.example.model.AnimatedProperty(12f)
+      )
+    )
+    val resolvedChild = com.example.engine.RiggingSolver.resolveWorldTransform(
+      child,
+      mapOf(parent.id to parent, child.id to child),
+      0L,
+      computeVelocity = false
+    )
+    assertTrue(resolvedChild.is3D)
+    // True 3D Euler parent rotation (Y=-15°, X=20°) orbits child (0, 0, 40) around parent (0, 0, 100)
+    val dx = resolvedChild.x - 0f
+    val dy = resolvedChild.y - 0f
+    val dz = resolvedChild.z - 100f
+    val orbitRadius = kotlin.math.sqrt(dx * dx + dy * dy + dz * dz)
+    assertEquals(40f, orbitRadius, 0.05f)
+    assertEquals(-10.35f, resolvedChild.x, 0.1f)
+    assertEquals(-13.21f, resolvedChild.y, 0.1f)
+    assertEquals(136.31f, resolvedChild.z, 0.1f)
+    assertEquals(30f, resolvedChild.rotationXDeg, 0.01f)
+    assertEquals(30f, resolvedChild.rotationYDeg, 0.01f)
+    assertEquals(-25f, resolvedChild.pivotZ, 0.01f)
+  }
+
+  @Test
+  fun virtualCamera3D_autoOrient_fovParallax_2DPinning_andDepthOfField() {
+    val cameraLayer = com.example.model.LayerNode(
+      id = "cam_3d",
+      name = "3D Camera 1",
+      type = com.example.model.LayerType.CAMERA,
+      is3D = true,
+      transform = com.example.model.TransformData(
+        posX = com.example.model.AnimatedProperty(180f),
+        posY = com.example.model.AnimatedProperty(-60f),
+        posZ = com.example.model.AnimatedProperty(120f)
+      ),
+      cameraData = com.example.model.CameraLayerData(
+        active = true,
+        zoom = com.example.model.AnimatedProperty(1.25f),
+        fovDeg = com.example.model.AnimatedProperty(38f),
+        autoOrientToPoi = true,
+        poiX = com.example.model.AnimatedProperty(0f),
+        poiY = com.example.model.AnimatedProperty(0f),
+        poiZ = com.example.model.AnimatedProperty(0f),
+        dofEnabled = true,
+        focusDistance = com.example.model.AnimatedProperty(-120f),
+        aperture = com.example.model.AnimatedProperty(65f)
+      )
+    )
+
+    val activeCam = com.example.engine.VirtualCamera3D.resolveActiveCamera(listOf(cameraLayer), 0L)
+    assertTrue(activeCam.enabled)
+    assertTrue("Auto-orient should yaw toward POI when camera shifts in +X", kotlin.math.abs(activeCam.camRotY) > 5f)
+    assertTrue("Auto-orient should pitch toward POI when camera shifts in -Y", kotlin.math.abs(activeCam.camRotX) > 1.5f)
+    assertTrue("Narrower 38° FOV increases effective focal length over default 900", activeCam.effectiveFocalLength > 1050f)
+
+    // 2D layer stays strictly pinned to screen space regardless of camera movement, zoom, or DOF
+    val layer2D = com.example.engine.ResolvedTransform(
+      x = 42f, y = -88f, z = -300f,
+      scaleX = 1f, scaleY = 1f, rotationDeg = 0f, opacity = 1f, is3D = false
+    )
+    val proj2D = com.example.engine.VirtualCamera3D.project(layer2D, activeCam)
+    assertEquals(42f, proj2D.screenX, 0.001f)
+    assertEquals(-88f, proj2D.screenY, 0.001f)
+    assertEquals(1f, proj2D.perspectiveScale, 0.001f)
+    assertEquals(0f, proj2D.dofBlurRadius, 0.001f)
+
+    // 3D layers experience Z-depth parallax and Depth of Field relative to Focus Distance Z
+    val simpleCam = com.example.engine.ActiveCameraState(
+      enabled = true,
+      camX = 100f, camY = 0f, camZ = 0f,
+      zoom = 1f, fovDeg = 50f,
+      dofEnabled = true,
+      focusDistance = 0f,
+      aperture = 60f
+    )
+    val near3D = com.example.engine.ResolvedTransform(
+      x = 0f, y = 0f, z = 240f, scaleX = 1f, scaleY = 1f, rotationDeg = 0f, opacity = 1f, is3D = true
+    )
+    val inFocus3D = com.example.engine.ResolvedTransform(
+      x = 0f, y = 0f, z = 0f, scaleX = 1f, scaleY = 1f, rotationDeg = 0f, opacity = 1f, is3D = true
+    )
+    val far3D = com.example.engine.ResolvedTransform(
+      x = 0f, y = 0f, z = -360f, scaleX = 1f, scaleY = 1f, rotationDeg = 0f, opacity = 1f, is3D = true
+    )
+
+    val pNear = com.example.engine.VirtualCamera3D.project(near3D, simpleCam)
+    val pFocus = com.example.engine.VirtualCamera3D.project(inFocus3D, simpleCam)
+    val pFar = com.example.engine.VirtualCamera3D.project(far3D, simpleCam)
+
+    assertTrue("Closer 3D layer should have larger perspective scale", pNear.perspectiveScale > pFocus.perspectiveScale)
+    assertTrue("Farther 3D layer should have smaller perspective scale", pFocus.perspectiveScale > pFar.perspectiveScale)
+    assertTrue("Stronger parallax shift on closer layer than farther layer", kotlin.math.abs(pNear.screenX) > kotlin.math.abs(pFar.screenX))
+    assertEquals("Layer at focus distance stays tack-sharp", 0f, pFocus.dofBlurRadius, 0.001f)
+    assertTrue("Foreground out-of-focus layer blurs naturally", pNear.dofBlurRadius > 4f)
+    assertTrue("Background out-of-focus layer blurs naturally", pFar.dofBlurRadius > 8f)
+  }
+
+  @Test
+  fun nullObject3DRig_parentingLayersCameraAndLights_andExportExclusion() {
+    val nullRig = com.example.model.LayerNode(
+      id = "null_rig",
+      name = "3D Null 1",
+      type = com.example.model.LayerType.NULL_ADJUSTMENT,
+      is3D = true,
+      transform = com.example.model.TransformData(
+        posX = com.example.model.AnimatedProperty(50f),
+        posY = com.example.model.AnimatedProperty(-20f),
+        posZ = com.example.model.AnimatedProperty(100f),
+        scaleX = com.example.model.AnimatedProperty(1.5f),
+        scaleY = com.example.model.AnimatedProperty(1.5f),
+        rotationY = com.example.model.AnimatedProperty(90f)
+      )
+    )
+    val childText = com.example.model.LayerNode(
+      id = "child_text",
+      name = "Hero 3D Title",
+      type = com.example.model.LayerType.TEXT,
+      parentId = nullRig.id,
+      is3D = true,
+      transform = com.example.model.TransformData(
+        posZ = com.example.model.AnimatedProperty(100f)
+      )
+    )
+    val childCam = com.example.model.LayerNode(
+      id = "child_cam",
+      name = "3D Camera Rigged",
+      type = com.example.model.LayerType.CAMERA,
+      parentId = nullRig.id,
+      is3D = true,
+      transform = com.example.model.TransformData(
+        posZ = com.example.model.AnimatedProperty(200f)
+      ),
+      cameraData = com.example.model.CameraLayerData(active = true, autoOrientToPoi = false)
+    )
+    val childLight = com.example.model.LayerNode(
+      id = "child_light",
+      name = "3D Light Rigged",
+      type = com.example.model.LayerType.LIGHT,
+      parentId = nullRig.id,
+      is3D = true,
+      transform = com.example.model.TransformData(
+        posX = com.example.model.AnimatedProperty(100f)
+      ),
+      lightData = com.example.model.LightLayerData(lightType = com.example.model.LightType.POINT)
+    )
+
+    val layers = listOf(nullRig, childText, childCam, childLight)
+    val layerMap = layers.associateBy { it.id }
+
+    // With Null rotated +90° around Y and scaled 1.5x, local +Z(100) -> scaled +Z(150) -> rotated +X(150)
+    val rText = com.example.engine.RiggingSolver.resolveWorldTransform(childText, layerMap, 0L, computeVelocity = false)
+    assertEquals(200f, rText.x, 0.2f)
+    assertEquals(-20f, rText.y, 0.2f)
+    assertEquals(100f, rText.z, 0.2f)
+    assertEquals(90f, rText.rotationYDeg, 0.01f)
+    assertEquals(1.5f, rText.scaleX, 0.01f)
+
+    // Camera parented to Null inherits 3D orbital position & rotation
+    val activeCam = com.example.engine.VirtualCamera3D.resolveActiveCamera(layers, 0L)
+    assertTrue(activeCam.enabled)
+    assertEquals(350f, activeCam.camX, 0.2f)
+    assertEquals(90f, activeCam.camRotY, 0.1f)
+
+    // Light parented to Null also inherits 3D orbital position (local +X(100) * 1.5 -> rotated -Z(150))
+    val lighting = com.example.engine.SceneLighting3DEngine.resolveSceneLighting(layers, layerMap, 0L)
+    assertTrue(lighting.hasLights)
+    val resolvedLight = lighting.lights.first()
+    assertEquals(50f, resolvedLight.x, 0.2f)
+    assertEquals(-50f, resolvedLight.z, 0.2f)
+
+    // 3D Null, 3D Camera, and 3D Light are strictly excluded from visual render & export layer list
+    val renderable = com.example.engine.RiggingSolver.sortRenderLayersByDepth3D(layers, layerMap, 0L, activeCam)
+    assertEquals(listOf(childText.id), renderable.map { it.id })
+  }
+
+  @Test
+  fun sceneLighting3D_ambientPointDirectionalSpot_extrusionShading_andCastShadows() {
+    val ambientLight = com.example.model.LayerNode(
+      id = "light_amb",
+      name = "Ambient Fill",
+      type = com.example.model.LayerType.LIGHT,
+      is3D = true,
+      lightData = com.example.model.LightLayerData(
+        lightType = com.example.model.LightType.AMBIENT,
+        color = 0xFF3366FF,
+        intensity = com.example.model.AnimatedProperty(40f),
+        castShadows = true // Ambient must never cast shadows
+      )
+    )
+    val pointLight = com.example.model.LayerNode(
+      id = "light_pt",
+      name = "Key Point",
+      type = com.example.model.LayerType.LIGHT,
+      is3D = true,
+      transform = com.example.model.TransformData(
+        posX = com.example.model.AnimatedProperty(-200f),
+        posY = com.example.model.AnimatedProperty(-180f),
+        posZ = com.example.model.AnimatedProperty(420f)
+      ),
+      lightData = com.example.model.LightLayerData(
+        lightType = com.example.model.LightType.POINT,
+        color = 0xFFFFB040, // Warm amber
+        intensity = com.example.model.AnimatedProperty(140f),
+        castShadows = true,
+        shadowDarkness = com.example.model.AnimatedProperty(80f),
+        shadowDiffusion = com.example.model.AnimatedProperty(16f)
+      )
+    )
+    val spotLight = com.example.model.LayerNode(
+      id = "light_spot",
+      name = "Hero Spot",
+      type = com.example.model.LayerType.LIGHT,
+      is3D = true,
+      transform = com.example.model.TransformData(
+        posX = com.example.model.AnimatedProperty(0f),
+        posY = com.example.model.AnimatedProperty(0f),
+        posZ = com.example.model.AnimatedProperty(400f)
+      ),
+      lightData = com.example.model.LightLayerData(
+        lightType = com.example.model.LightType.SPOT,
+        color = 0xFFFFFFFF,
+        intensity = com.example.model.AnimatedProperty(120f),
+        coneAngle = com.example.model.AnimatedProperty(40f),
+        coneFeather = com.example.model.AnimatedProperty(50f),
+        castShadows = true
+      )
+    )
+    val layers = listOf(ambientLight, pointLight, spotLight)
+    val lighting = com.example.engine.SceneLighting3DEngine.resolveSceneLighting(layers, layers.associateBy { it.id }, 0L)
+    assertTrue(lighting.hasLights)
+    assertTrue(lighting.hasShadowCasters)
+    assertTrue("Ambient light adds blue fill", lighting.ambientB > lighting.ambientR)
+
+    val resolvedAmb = lighting.lights.first { it.id == "light_amb" }
+    val resolvedPt = lighting.lights.first { it.id == "light_pt" }
+    val resolvedSpot = lighting.lights.first { it.id == "light_spot" }
+    assertFalse("Ambient light never casts shadows", resolvedAmb.castShadows)
+    assertTrue("Point light casts shadows", resolvedPt.castShadows)
+
+    // Spot cone attenuation: center surface inside cone is much brighter than far off-axis point outside cone
+    val spotOnly = com.example.engine.SceneLightingState(hasLights = true, lights = listOf(resolvedSpot))
+    val insideCone = com.example.engine.SceneLighting3DEngine.evaluateSurfaceLighting(
+      spotOnly, surfX = 0f, surfY = 0f, surfZ = 0f, nx = 0f, ny = 0f, nz = 1f, metallicShine = 0.6f
+    )
+    val outsideCone = com.example.engine.SceneLighting3DEngine.evaluateSurfaceLighting(
+      spotOnly, surfX = 500f, surfY = 0f, surfZ = 0f, nx = 0f, ny = 0f, nz = 1f, metallicShine = 0.6f
+    )
+    assertTrue("Spot cone illuminates center much brighter than outside cone", insideCone.diffuseR > outsideCone.diffuseR + 0.5f)
+
+    // Extrusion3DRenderer reacts to warm amber Point light color (R channel > B channel on neutral white base)
+    val warmLitOnly = com.example.engine.SceneLightingState(hasLights = true, lights = listOf(resolvedPt))
+    val shadedWarm = com.example.engine.Extrusion3DRenderer.shadeSliceColor(
+      baseColorArgb = 0xFFDDDDDD.toInt(),
+      depthFraction = 0.1f,
+      rotXDeg = 0f,
+      rotYDeg = 20f,
+      rotZDeg = 0f,
+      lightAngleDeg = 0f,
+      metallicShine = 0.6f,
+      ambientShading = 0.4f,
+      isBevel = true,
+      sceneLighting = warmLitOnly
+    )
+    val warmR = (shadedWarm ushr 16) and 0xFF
+    val warmB = shadedWarm and 0xFF
+    assertTrue("Warm amber 3D light tints neutral extruded bevel warmer (R=$warmR > B=$warmB)", warmR > warmB + 25)
+
+    // Cast Shadow projection from Point light at (-200, -180, 420) casts shadow down-right (+X, +Y) onto receiver Z=-160
+    val shadowProj = com.example.engine.SceneLighting3DEngine.computeCastShadowProjection(
+      light = resolvedPt,
+      casterX = 0f,
+      casterY = 0f,
+      casterZ = 40f,
+      receiverZ = -160f
+    )
+    assertNotNull("Shadow projection should exist when light is in front of caster", shadowProj)
+    assertTrue("Shadow shifts opposite to light X (-200 -> +offsetX)", shadowProj!!.offsetX > 50f)
+    assertTrue("Shadow shifts opposite to light Y (-180 -> +offsetY)", shadowProj.offsetY > 40f)
+    assertTrue("Shadow has visible alpha & diffusion blur", shadowProj.alpha01 > 0.4f && shadowProj.blurPx > 4f)
+
+    // Light positioned behind caster should NOT cast a forward shadow
+    val behindShadow = com.example.engine.SceneLighting3DEngine.computeCastShadowProjection(
+      light = resolvedPt.copy(z = -50f),
+      casterX = 0f,
+      casterY = 0f,
+      casterZ = 40f,
+      receiverZ = -160f
+    )
+    assertNull("Light behind caster must not project a shadow onto background", behindShadow)
+
+    // Shadow disabled must return null
+    val disabledShadow = com.example.engine.SceneLighting3DEngine.computeCastShadowProjection(
+      light = resolvedPt.copy(castShadows = false),
+      casterX = 0f,
+      casterY = 0f,
+      casterZ = 40f,
+      receiverZ = -160f
+    )
+    assertNull("Disabled castShadows must return null", disabledShadow)
+  }
 }
+
 
 
 

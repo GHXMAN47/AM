@@ -97,6 +97,7 @@ fun AddLayerModalSheet(
     onAddNull: () -> Unit,
     onAddAdjustment: () -> Unit,
     onAddCamera: () -> Unit,
+    onAddLight: () -> Unit = {},
     onInsertElement: (SavedElementItem) -> Unit,
     onInsertTemplate: (Int) -> Unit = {}
 ) {
@@ -221,6 +222,7 @@ fun AddLayerModalSheet(
                                 onAddNull = onAddNull,
                                 onAddAdjustment = onAddAdjustment,
                                 onAddCamera = onAddCamera,
+                                onAddLight = onAddLight,
                                 onInsertElement = onInsertElement
                             )
                         }
@@ -448,6 +450,7 @@ private fun ObjectAndElementsContent(
     onAddNull: () -> Unit,
     onAddAdjustment: () -> Unit,
     onAddCamera: () -> Unit,
+    onAddLight: () -> Unit,
     onInsertElement: (SavedElementItem) -> Unit
 ) {
     LazyColumn(
@@ -456,7 +459,7 @@ private fun ObjectAndElementsContent(
     ) {
         item {
             Text(
-                text = "SCENE OBJECTS",
+                text = "3D SCENE OBJECTS & RIGS",
                 style = MaterialTheme.typography.labelSmall,
                 color = StudioTextSecondary
             )
@@ -465,9 +468,16 @@ private fun ObjectAndElementsContent(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                ObjectTile("Null Object", Icons.Filled.ControlCamera, TrackNullColor, Modifier.weight(1f).testTag("btn_add_null"), onAddNull)
-                ObjectTile("Adjustment", Icons.Filled.AutoFixHigh, EmeraldAccent, Modifier.weight(1f).testTag("btn_add_adj"), onAddAdjustment)
                 ObjectTile("3D Camera", Icons.Filled.VideoCameraFront, TrackCameraColor, Modifier.weight(1f).testTag("btn_add_camera"), onAddCamera)
+                ObjectTile("3D Light", Icons.Filled.WbSunny, TrackLightColor, Modifier.weight(1f).testTag("btn_add_light"), onAddLight)
+            }
+            Spacer(Modifier.height(8.dp))
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                ObjectTile("3D Null Object", Icons.Filled.ControlCamera, TrackNullColor, Modifier.weight(1f).testTag("btn_add_null"), onAddNull)
+                ObjectTile("Adjustment", Icons.Filled.AutoFixHigh, EmeraldAccent, Modifier.weight(1f).testTag("btn_add_adj"), onAddAdjustment)
             }
         }
         item {

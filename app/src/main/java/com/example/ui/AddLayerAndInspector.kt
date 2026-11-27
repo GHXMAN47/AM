@@ -398,7 +398,13 @@ fun DockedLayerInspector(
                     InspectorTab.TEXT_ANIMATOR -> Icons.Outlined.Animation
                     InspectorTab.TRANSFORM -> Icons.Outlined.OpenWith
                     InspectorTab.EFFECTS -> Icons.Outlined.AutoFixHigh
-                    InspectorTab.CONTENT -> if (layer.type == LayerType.TEXT) Icons.Outlined.Title else Icons.Outlined.Tune
+                    InspectorTab.CONTENT -> when (layer.type) {
+                        LayerType.TEXT -> Icons.Outlined.Title
+                        LayerType.CAMERA -> Icons.Outlined.Videocam
+                        LayerType.LIGHT -> Icons.Outlined.WbSunny
+                        LayerType.NULL_ADJUSTMENT -> Icons.Outlined.ControlCamera
+                        else -> Icons.Outlined.Tune
+                    }
                 }
                 val tabTitle = when (tab) {
                     InspectorTab.COLOR_FILL -> "Color & Fill"
@@ -410,6 +416,9 @@ fun DockedLayerInspector(
                     InspectorTab.CONTENT -> when (layer.type) {
                         LayerType.TEXT -> "Edit Text / 3D"
                         LayerType.VIDEO -> "Speed & Edit"
+                        LayerType.CAMERA -> "3D Camera"
+                        LayerType.LIGHT -> "3D Light"
+                        LayerType.NULL_ADJUSTMENT -> "3D Null Rig"
                         else -> "Edit"
                     }
                 }
@@ -521,13 +530,112 @@ private fun TransformAndRiggingSection(
     viewModel: StudioViewModel
 ) {
     val t = layer.transform
+    val show3DTransform = layer.is3D || layer.type.is3DSceneController()
 
-    // Parent / Rigging Picker
-    Text("PARENT LAYER (CHARACTER RIG / NULL LINK)", style = MaterialTheme.typography.labelSmall, color = StudioTextSecondary)
-    val candidates = remember(project.layers, layer.id) {
-        project.layers.filter { it.id != layer.id && it.type != LayerType.AUDIO }
+    // After Effects 3D Layer Switch (AE Cube Toggle) or 3D Controller Banner
+    if (layer.type.supports3DLayer()) {
+        Surface(
+            color = if (layer.is3D) Color(0xFF0A241E) else StudioBackground,
+            shape = RoundedCornerShape(12.dp),
+            border = BorderStroke(1.dp, if (layer.is3D) EmeraldAccent else StudioOutline),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("inspector_3d_layer_card")
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Surface(
+                        color = if (layer.is3D) EmeraldAccent.copy(alpha = 0.2f) else StudioPanelElevated,
+                        shape = RoundedCornerShape(9.dp),
+                        border = BorderStroke(1.dp, if (layer.is3D) EmeraldAccent else StudioOutlineSubtle),
+                        modifier = Modifier.size(34.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = if (layer.is3D) Icons.Filled.ViewInAr else Icons.Outlined.ViewInAr,
+                                contentDescription = "3D Layer Mode",
+                                tint = if (layer.is3D) EmeraldAccent else StudioTextSecondary,
+                                modifier = Modifier.size(19.dp)
+                            )
+                        }
+                    }
+                    Column {
+                        Text(
+                            text = "3D Layer (AE Cube)",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                            color = if (layer.is3D) EmeraldAccent else StudioTextPrimary
+                        )
+                        Text(
+                            text = if (layer.type.supports3DExtrusion()) {
+                                "True 3D X/Y/Z perspective, Depth Z & C4D Extrusion"
+                            } else {
+                                "True 3D Pitch/Yaw/Roll, Depth Z & Perspective FOV"
+                            },
+                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                            color = StudioTextMuted
+                        )
+                    }
+                }
+                Switch(
+                    checked = layer.is3D,
+                    onCheckedChange = { viewModel.toggleLayer3D(layer.id) },
+                    colors = SwitchDefaults.colors(
+                        checkedTrackColor = EmeraldAccent,
+                        checkedThumbColor = StudioBackground
+                    ),
+                    modifier = Modifier.testTag("inspector_3d_layer_toggle")
+                )
+            }
+        }
+    } else if (layer.type.is3DSceneController()) {
+        val badgeColor = trackColorFor(layer.type)
+        val badgeTitle = when (layer.type) {
+            LayerType.CAMERA -> "3D VIRTUAL CAMERA TRANSFORM"
+            LayerType.LIGHT -> "3D SCENE LIGHT TRANSFORM"
+            LayerType.NULL_ADJUSTMENT -> "3D NULL RIG CONTROLLER"
+            else -> "3D CONTROLLER"
+        }
+        val badgeSub = when (layer.type) {
+            LayerType.CAMERA -> "Animate X/Y/Z Position & Rotation or parent to a 3D Null Rig"
+            LayerType.LIGHT -> "Position & aim light in 3D space or parent to a 3D Null Rig"
+            LayerType.NULL_ADJUSTMENT -> "Invisible 3D parent controller · Drives all linked children in 3D"
+            else -> ""
+        }
+        Surface(
+            color = StudioBackground,
+            shape = RoundedCornerShape(12.dp),
+            border = BorderStroke(1.dp, badgeColor.copy(alpha = 0.65f)),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)) {
+                Text(badgeTitle, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, color = badgeColor)
+                Text(badgeSub, style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp), color = StudioTextSecondary)
+            }
+        }
     }
-    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+
+    // Parent / Rigging Picker (3D Null Objects prioritized first for instant Camera & multi-layer 3D rigs)
+    Text("PARENT LAYER (3D NULL RIG / CAMERA LINK)", style = MaterialTheme.typography.labelSmall, color = StudioTextSecondary)
+    val candidates = remember(project.layers, layer.id) {
+        project.layers
+            .filter { it.id != layer.id && it.type != LayerType.AUDIO }
+            .sortedBy { if (it.type == LayerType.NULL_ADJUSTMENT) 0 else 1 }
+    }
+    LazyRow(
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        modifier = Modifier.testTag("parent_layer_picker_row")
+    ) {
         item {
             StudioChoiceChip(
                 label = "None",
@@ -536,8 +644,13 @@ private fun TransformAndRiggingSection(
             )
         }
         items(candidates, key = { it.id }) { cand ->
+            val chipLabel = if (cand.type == LayerType.NULL_ADJUSTMENT) {
+                "◎ ${cand.name.take(15)}"
+            } else {
+                cand.name.take(16)
+            }
             StudioChoiceChip(
-                label = cand.name.take(16),
+                label = chipLabel,
                 selected = layer.parentId == cand.id,
                 onClick = { viewModel.setParentForSelected(cand.id) }
             )
@@ -656,21 +769,22 @@ private fun TransformAndRiggingSection(
     )
 
     KeyframeSliderRow(
-        label = "3D Depth Z",
+        label = if (layer.is3D) "Position Z (Depth)" else "3D Depth Z",
         prop = t.posZ,
         timeMs = playheadMs,
-        range = -600f..450f,
+        range = -800f..500f,
         unit = "z",
         onValueChange = { v -> viewModel.updateSelectedLayer(false) { it.copy(transform = it.transform.copy(posZ = it.transform.posZ.setValueAt(playheadMs, v))) } },
         onToggleKf = { viewModel.updateSelectedLayer { it.copy(transform = it.transform.copy(posZ = it.transform.posZ.toggleKeyframeAt(playheadMs))) } },
         onJumpTime = { viewModel.setPlayhead(it, false) },
         onOpenEasing = { kf ->
-            viewModel.openEasingEditor("Depth Z Easing", kf.easingToNext) { curve ->
+            viewModel.openEasingEditor("Position Z Easing", kf.easingToNext) { curve ->
                 viewModel.updateSelectedLayer { it.copy(transform = it.transform.copy(posZ = it.transform.posZ.updateEasing(kf.id, curve))) }
             }
         },
         onDragStart = { viewModel.beginInteractiveDrag() },
-        onDragFinished = { viewModel.endInteractiveDrag() }
+        onDragFinished = { viewModel.endInteractiveDrag() },
+        testTagPrefix = "transform_pos_z"
     )
 
     KeyframeSliderRow(
@@ -718,8 +832,49 @@ private fun TransformAndRiggingSection(
         testTagPrefix = "transform_scale"
     )
 
+    // Unlocked 3D Rotation X (Pitch), Rotation Y (Yaw), and Perspective / FOV when 3D Mode or 3D Controller is active
+    if (show3DTransform) {
+        KeyframeSliderRow(
+            label = "Rotation X (Pitch)",
+            prop = t.rotationX,
+            timeMs = playheadMs,
+            range = -360f..360f,
+            unit = "°",
+            onValueChange = { v -> viewModel.updateSelectedLayer(false) { it.copy(transform = it.transform.copy(rotationX = it.transform.rotationX.setValueAt(playheadMs, v))) } },
+            onToggleKf = { viewModel.updateSelectedLayer { it.copy(transform = it.transform.copy(rotationX = it.transform.rotationX.toggleKeyframeAt(playheadMs))) } },
+            onJumpTime = { viewModel.setPlayhead(it, false) },
+            onOpenEasing = { kf ->
+                viewModel.openEasingEditor("Rotation X Easing", kf.easingToNext) { curve ->
+                    viewModel.updateSelectedLayer { it.copy(transform = it.transform.copy(rotationX = it.transform.rotationX.updateEasing(kf.id, curve))) }
+                }
+            },
+            onDragStart = { viewModel.beginInteractiveDrag() },
+            onDragFinished = { viewModel.endInteractiveDrag() },
+            testTagPrefix = "transform_rot_x"
+        )
+
+        KeyframeSliderRow(
+            label = "Rotation Y (Yaw)",
+            prop = t.rotationY,
+            timeMs = playheadMs,
+            range = -360f..360f,
+            unit = "°",
+            onValueChange = { v -> viewModel.updateSelectedLayer(false) { it.copy(transform = it.transform.copy(rotationY = it.transform.rotationY.setValueAt(playheadMs, v))) } },
+            onToggleKf = { viewModel.updateSelectedLayer { it.copy(transform = it.transform.copy(rotationY = it.transform.rotationY.toggleKeyframeAt(playheadMs))) } },
+            onJumpTime = { viewModel.setPlayhead(it, false) },
+            onOpenEasing = { kf ->
+                viewModel.openEasingEditor("Rotation Y Easing", kf.easingToNext) { curve ->
+                    viewModel.updateSelectedLayer { it.copy(transform = it.transform.copy(rotationY = it.transform.rotationY.updateEasing(kf.id, curve))) }
+                }
+            },
+            onDragStart = { viewModel.beginInteractiveDrag() },
+            onDragFinished = { viewModel.endInteractiveDrag() },
+            testTagPrefix = "transform_rot_y"
+        )
+    }
+
     KeyframeSliderRow(
-        label = "Rotation",
+        label = if (show3DTransform) "Rotation Z (Roll)" else "Rotation",
         prop = t.rotation,
         timeMs = playheadMs,
         range = -360f..360f,
@@ -736,6 +891,27 @@ private fun TransformAndRiggingSection(
         onDragFinished = { viewModel.endInteractiveDrag() },
         testTagPrefix = "transform_rotation"
     )
+
+    if (layer.is3D && layer.type.supports3DLayer()) {
+        KeyframeSliderRow(
+            label = "Perspective / FOV",
+            prop = t.perspective,
+            timeMs = playheadMs,
+            range = 350f..3000f,
+            unit = "px",
+            onValueChange = { v -> viewModel.updateSelectedLayer(false) { it.copy(transform = it.transform.copy(perspective = it.transform.perspective.setValueAt(playheadMs, v))) } },
+            onToggleKf = { viewModel.updateSelectedLayer { it.copy(transform = it.transform.copy(perspective = it.transform.perspective.toggleKeyframeAt(playheadMs))) } },
+            onJumpTime = { viewModel.setPlayhead(it, false) },
+            onOpenEasing = { kf ->
+                viewModel.openEasingEditor("Perspective Easing", kf.easingToNext) { curve ->
+                    viewModel.updateSelectedLayer { it.copy(transform = it.transform.copy(perspective = it.transform.perspective.updateEasing(kf.id, curve))) }
+                }
+            },
+            onDragStart = { viewModel.beginInteractiveDrag() },
+            onDragFinished = { viewModel.endInteractiveDrag() },
+            testTagPrefix = "transform_perspective"
+        )
+    }
 
     KeyframeSliderRow(
         label = "Skew X",
@@ -775,7 +951,7 @@ private fun TransformAndRiggingSection(
         testTagPrefix = "transform_skew_y"
     )
 
-    // Pivot / Joint Anchor
+    // Pivot / Joint Anchor (X / Y / Z)
     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         Column(modifier = Modifier.weight(1f)) {
             Text("Pivot X: ${t.pivotX.toInt()}", style = StudioTimecodeStyle.copy(fontSize = 10.sp), color = StudioTextSecondary)
@@ -796,6 +972,379 @@ private fun TransformAndRiggingSection(
                 onDragStart = { viewModel.beginInteractiveDrag() },
                 onDragFinished = { viewModel.endInteractiveDrag() }
             )
+        }
+    }
+
+    if (layer.is3D) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Text(
+                text = "Anchor Point Z (Pivot Z): ${t.pivotZ.toInt()} px",
+                style = StudioTimecodeStyle.copy(fontSize = 10.sp),
+                color = StudioTextSecondary
+            )
+            ProPrecisionSlider(
+                value = t.pivotZ,
+                onValueChange = { v -> viewModel.updateSelectedLayer(false) { it.copy(transform = it.transform.copy(pivotZ = v)) } },
+                valueRange = -400f..400f,
+                onDragStart = { viewModel.beginInteractiveDrag() },
+                onDragFinished = { viewModel.endInteractiveDrag() },
+                modifier = Modifier.testTag("transform_pivot_z_slider")
+            )
+        }
+    }
+
+    // Cinema 4D / Element 3D Geometry & Material Section (for 3D Text, Shape, and Vector layers)
+    if (layer.is3D && layer.type.supports3DExtrusion()) {
+        GeometryAndMaterial3DSection(
+            layer = layer,
+            playheadMs = playheadMs,
+            viewModel = viewModel
+        )
+    }
+}
+
+@Composable
+private fun GeometryAndMaterial3DSection(
+    layer: LayerNode,
+    playheadMs: Long,
+    viewModel: StudioViewModel
+) {
+    val g = layer.geometry3D
+    val curFrontColor = layer.fillStyle.primaryColor.evaluate(playheadMs)
+
+    Spacer(Modifier.height(6.dp))
+    Surface(
+        color = Color(0xFF10131C),
+        shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(1.dp, EmeraldAccent.copy(alpha = 0.45f)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("geometry_material_3d_section")
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.ViewInAr,
+                        contentDescription = null,
+                        tint = EmeraldAccent,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = "GEOMETRY & MATERIAL (3D EXTRUSION)",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = EmeraldAccent
+                    )
+                }
+                Text(
+                    text = "${g.extrusionDepth.evaluate(playheadMs).toInt()}px",
+                    style = StudioTimecodeStyle.copy(fontSize = 10.sp),
+                    color = StudioTextSecondary
+                )
+            }
+
+            // Quick Cinema 4D Material & Depth Presets
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                item {
+                    StudioChoiceChip(
+                        label = "Flat 3D",
+                        selected = g.extrusionDepth.evaluate(playheadMs) < 1f && g.bevelStyle == BevelStyle.NONE,
+                        onClick = {
+                            viewModel.updateSelectedLayer {
+                                it.copy(
+                                    geometry3D = it.geometry3D.copy(
+                                        extrusionDepth = it.geometry3D.extrusionDepth.setValueAt(playheadMs, 0f),
+                                        bevelStyle = BevelStyle.NONE,
+                                        bevelDepth = it.geometry3D.bevelDepth.setValueAt(playheadMs, 0f)
+                                    )
+                                )
+                            }
+                        }
+                    )
+                }
+                item {
+                    StudioChoiceChip(
+                        label = "Chrome",
+                        selected = false,
+                        onClick = {
+                            viewModel.updateSelectedLayer {
+                                it.copy(
+                                    geometry3D = it.geometry3D.copy(
+                                        extrusionDepth = it.geometry3D.extrusionDepth.setValueAt(playheadMs, 42f),
+                                        bevelStyle = BevelStyle.ANGULAR,
+                                        bevelDepth = it.geometry3D.bevelDepth.setValueAt(playheadMs, 10f),
+                                        bevelColor = 0xFFF1F5F9,
+                                        sideColor = 0xFF64748B,
+                                        useCustomSideColor = true,
+                                        metallicShine = 0.92f,
+                                        ambientShading = 0.72f
+                                    )
+                                )
+                            }
+                        }
+                    )
+                }
+                item {
+                    StudioChoiceChip(
+                        label = "Gold C4D",
+                        selected = false,
+                        onClick = {
+                            viewModel.updateSelectedLayer {
+                                it.copy(
+                                    fillStyle = it.fillStyle.copy(
+                                        primaryColor = it.fillStyle.primaryColor.setColorAt(playheadMs, 0xFFFFD54F)
+                                    ),
+                                    geometry3D = it.geometry3D.copy(
+                                        extrusionDepth = it.geometry3D.extrusionDepth.setValueAt(playheadMs, 48f),
+                                        bevelStyle = BevelStyle.CONVEX,
+                                        bevelDepth = it.geometry3D.bevelDepth.setValueAt(playheadMs, 12f),
+                                        bevelColor = 0xFFFFE082,
+                                        sideColor = 0xFFB45309,
+                                        useCustomSideColor = true,
+                                        metallicShine = 0.88f,
+                                        ambientShading = 0.75f
+                                    )
+                                )
+                            }
+                        }
+                    )
+                }
+                item {
+                    StudioChoiceChip(
+                        label = "Neon Cyber",
+                        selected = false,
+                        onClick = {
+                            viewModel.updateSelectedLayer {
+                                it.copy(
+                                    geometry3D = it.geometry3D.copy(
+                                        extrusionDepth = it.geometry3D.extrusionDepth.setValueAt(playheadMs, 36f),
+                                        bevelStyle = BevelStyle.CONCAVE,
+                                        bevelDepth = it.geometry3D.bevelDepth.setValueAt(playheadMs, 8f),
+                                        bevelColor = 0xFF38BDF8,
+                                        sideColor = 0xFF1E1B4B,
+                                        useCustomSideColor = true,
+                                        metallicShine = 0.78f,
+                                        ambientShading = 0.68f
+                                    )
+                                )
+                            }
+                        }
+                    )
+                }
+            }
+
+            // Extrusion Depth Slider (0..120px, keyframeable)
+            KeyframeSliderRow(
+                label = "Extrusion Depth",
+                prop = g.extrusionDepth,
+                timeMs = playheadMs,
+                range = 0f..120f,
+                unit = "px",
+                onValueChange = { v ->
+                    viewModel.updateSelectedLayer(false) {
+                        it.copy(geometry3D = it.geometry3D.copy(extrusionDepth = it.geometry3D.extrusionDepth.setValueAt(playheadMs, v)))
+                    }
+                },
+                onToggleKf = {
+                    viewModel.updateSelectedLayer {
+                        it.copy(geometry3D = it.geometry3D.copy(extrusionDepth = it.geometry3D.extrusionDepth.toggleKeyframeAt(playheadMs)))
+                    }
+                },
+                onJumpTime = { viewModel.setPlayhead(it, false) },
+                onOpenEasing = { kf ->
+                    viewModel.openEasingEditor("Extrusion Depth Easing", kf.easingToNext) { curve ->
+                        viewModel.updateSelectedLayer {
+                            it.copy(geometry3D = it.geometry3D.copy(extrusionDepth = it.geometry3D.extrusionDepth.updateEasing(kf.id, curve)))
+                        }
+                    }
+                },
+                onDragStart = { viewModel.beginInteractiveDrag() },
+                onDragFinished = { viewModel.endInteractiveDrag() },
+                testTagPrefix = "geometry_extrusion_depth"
+            )
+
+            // Bevel Style Selector (None, Angular, Concave, Convex)
+            Text("BEVEL STYLE", style = MaterialTheme.typography.labelSmall, color = StudioTextSecondary)
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                items(BevelStyle.entries) { style ->
+                    StudioChoiceChip(
+                        label = style.label,
+                        selected = g.bevelStyle == style,
+                        onClick = {
+                            viewModel.updateSelectedLayer { l ->
+                                val curBevel = l.geometry3D.bevelDepth.evaluate(playheadMs)
+                                val nextBevel = if (style != BevelStyle.NONE && curBevel < 1f) {
+                                    l.geometry3D.bevelDepth.setValueAt(playheadMs, 8f)
+                                } else {
+                                    l.geometry3D.bevelDepth
+                                }
+                                l.copy(geometry3D = l.geometry3D.copy(bevelStyle = style, bevelDepth = nextBevel))
+                            }
+                        }
+                    )
+                }
+            }
+
+            // Bevel Depth Slider (0..30px)
+            if (g.bevelStyle != BevelStyle.NONE) {
+                KeyframeSliderRow(
+                    label = "Bevel Depth",
+                    prop = g.bevelDepth,
+                    timeMs = playheadMs,
+                    range = 0f..30f,
+                    unit = "px",
+                    onValueChange = { v ->
+                        viewModel.updateSelectedLayer(false) {
+                            it.copy(geometry3D = it.geometry3D.copy(bevelDepth = it.geometry3D.bevelDepth.setValueAt(playheadMs, v)))
+                        }
+                    },
+                    onToggleKf = {
+                        viewModel.updateSelectedLayer {
+                            it.copy(geometry3D = it.geometry3D.copy(bevelDepth = it.geometry3D.bevelDepth.toggleKeyframeAt(playheadMs)))
+                        }
+                    },
+                    onJumpTime = { viewModel.setPlayhead(it, false) },
+                    onOpenEasing = { kf ->
+                        viewModel.openEasingEditor("Bevel Depth Easing", kf.easingToNext) { curve ->
+                            viewModel.updateSelectedLayer {
+                                it.copy(geometry3D = it.geometry3D.copy(bevelDepth = it.geometry3D.bevelDepth.updateEasing(kf.id, curve)))
+                            }
+                        }
+                    },
+                    onDragStart = { viewModel.beginInteractiveDrag() },
+                    onDragFinished = { viewModel.endInteractiveDrag() },
+                    testTagPrefix = "geometry_bevel_depth"
+                )
+            }
+
+            // Independent Material Colors: Front Face, Bevel, and Side Extrusion
+            Text("INDEPENDENT 3D MATERIALS", style = MaterialTheme.typography.labelSmall, color = StudioTextSecondary)
+
+            UniversalColorPickerRow(
+                label = if (layer.fillStyle.gradientType == GradientType.SOLID) "Front Face Color" else "Front Base (${layer.fillStyle.gradientType.label})",
+                selectedColor = curFrontColor,
+                onColorSelected = { c ->
+                    viewModel.updateSelectedLayer {
+                        it.copy(fillStyle = it.fillStyle.copy(primaryColor = it.fillStyle.primaryColor.setColorAt(playheadMs, c)))
+                    }
+                },
+                showAlpha = false
+            )
+
+            if (g.bevelStyle != BevelStyle.NONE) {
+                UniversalColorPickerRow(
+                    label = "Bevel Color",
+                    selectedColor = g.bevelColor,
+                    onColorSelected = { c ->
+                        viewModel.updateSelectedLayer { it.copy(geometry3D = it.geometry3D.copy(bevelColor = c)) }
+                    },
+                    showAlpha = false
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = "Custom Side Extrusion Color",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = StudioTextPrimary
+                )
+                Switch(
+                    checked = g.useCustomSideColor,
+                    onCheckedChange = { enabled ->
+                        viewModel.updateSelectedLayer { it.copy(geometry3D = it.geometry3D.copy(useCustomSideColor = enabled)) }
+                    },
+                    colors = SwitchDefaults.colors(checkedTrackColor = EmeraldAccent, checkedThumbColor = StudioBackground)
+                )
+            }
+
+            if (g.useCustomSideColor) {
+                UniversalColorPickerRow(
+                    label = "Side Extrusion Color",
+                    selectedColor = g.sideColor,
+                    onColorSelected = { c ->
+                        viewModel.updateSelectedLayer { it.copy(geometry3D = it.geometry3D.copy(sideColor = c)) }
+                    },
+                    showAlpha = false
+                )
+            }
+
+            // Metallic Specular Shine & Ambient Shading Sliders
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text("Metallic Specular Shine", style = MaterialTheme.typography.labelSmall, color = StudioTextSecondary)
+                    Text("${(g.metallicShine * 100f).toInt()}%", style = StudioTimecodeStyle.copy(fontSize = 10.sp), color = EmeraldAccent)
+                }
+                ProPrecisionSlider(
+                    value = g.metallicShine,
+                    onValueChange = { v ->
+                        viewModel.updateSelectedLayer(false) { it.copy(geometry3D = it.geometry3D.copy(metallicShine = v)) }
+                    },
+                    valueRange = 0f..1f,
+                    onDragStart = { viewModel.beginInteractiveDrag() },
+                    onDragFinished = { viewModel.endInteractiveDrag() },
+                    modifier = Modifier.testTag("geometry_metallic_shine_slider")
+                )
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text("Ambient Shading", style = MaterialTheme.typography.labelSmall, color = StudioTextSecondary)
+                    Text("${(g.ambientShading * 100f).toInt()}%", style = StudioTimecodeStyle.copy(fontSize = 10.sp), color = EmeraldAccent)
+                }
+                ProPrecisionSlider(
+                    value = g.ambientShading,
+                    onValueChange = { v ->
+                        viewModel.updateSelectedLayer(false) { it.copy(geometry3D = it.geometry3D.copy(ambientShading = v)) }
+                    },
+                    valueRange = 0f..1f,
+                    onDragStart = { viewModel.beginInteractiveDrag() },
+                    onDragFinished = { viewModel.endInteractiveDrag() },
+                    modifier = Modifier.testTag("geometry_ambient_shading_slider")
+                )
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text("Key Light Angle", style = MaterialTheme.typography.labelSmall, color = StudioTextSecondary)
+                    Text("${g.lightAngleDeg.toInt()}°", style = StudioTimecodeStyle.copy(fontSize = 10.sp), color = StudioTextSecondary)
+                }
+                ProPrecisionSlider(
+                    value = g.lightAngleDeg,
+                    onValueChange = { v ->
+                        viewModel.updateSelectedLayer(false) { it.copy(geometry3D = it.geometry3D.copy(lightAngleDeg = v)) }
+                    },
+                    valueRange = -180f..180f,
+                    onDragStart = { viewModel.beginInteractiveDrag() },
+                    onDragFinished = { viewModel.endInteractiveDrag() },
+                    modifier = Modifier.testTag("geometry_light_angle_slider")
+                )
+            }
         }
     }
 }
@@ -1650,54 +2199,252 @@ private fun ContextContentSection(
 
         LayerType.CAMERA -> {
             val cd = layer.cameraData ?: CameraLayerData()
-            ToggleRow("Active Virtual Camera", cd.active) { act ->
+            val t = layer.transform
+            val playheadMs = state.playheadMs
+            val proj = state.activeProject
+
+            ToggleRow("Active 3D Virtual Camera", cd.active) { act ->
                 viewModel.updateSelectedLayer { it.copy(cameraData = (it.cameraData ?: CameraLayerData()).copy(active = act)) }
             }
+
+            if (proj != null) {
+                val rigCandidates = remember(proj.layers, layer.id) {
+                    proj.layers.filter { it.id != layer.id && it.type != LayerType.AUDIO }
+                        .sortedBy { if (it.type == LayerType.NULL_ADJUSTMENT) 0 else 1 }
+                }
+                Text("CAMERA RIG PARENT (LINK TO 3D NULL)", style = MaterialTheme.typography.labelSmall, color = StudioTextSecondary)
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    item {
+                        StudioChoiceChip("None", layer.parentId == null) { viewModel.setParentForSelected(null) }
+                    }
+                    items(rigCandidates, key = { it.id }) { cand ->
+                        StudioChoiceChip(
+                            label = if (cand.type == LayerType.NULL_ADJUSTMENT) "◎ ${cand.name.take(14)}" else cand.name.take(15),
+                            selected = layer.parentId == cand.id,
+                            onClick = { viewModel.setParentForSelected(cand.id) }
+                        )
+                    }
+                }
+            }
+
+            Text("CAMERA OPTICS (ZOOM & FOV)", style = MaterialTheme.typography.labelSmall, color = TrackCameraColor)
             KeyframeSliderRow(
-                label = "Zoom / FOV",
+                label = "Zoom",
                 prop = cd.zoom,
-                timeMs = state.playheadMs,
-                range = 0.35f..3.0f,
+                timeMs = playheadMs,
+                range = 0.25f..4.0f,
                 unit = "x",
-                onValueChange = { v -> viewModel.updateSelectedLayer(false) { l -> val cur = l.cameraData ?: CameraLayerData(); l.copy(cameraData = cur.copy(zoom = cur.zoom.setValueAt(state.playheadMs, v))) } },
-                onToggleKf = { viewModel.updateSelectedLayer { l -> val cur = l.cameraData ?: CameraLayerData(); l.copy(cameraData = cur.copy(zoom = cur.zoom.toggleKeyframeAt(state.playheadMs))) } },
+                onValueChange = { v -> viewModel.updateSelectedLayer(false) { l -> val cur = l.cameraData ?: CameraLayerData(); l.copy(cameraData = cur.copy(zoom = cur.zoom.setValueAt(playheadMs, v))) } },
+                onToggleKf = { viewModel.updateSelectedLayer { l -> val cur = l.cameraData ?: CameraLayerData(); l.copy(cameraData = cur.copy(zoom = cur.zoom.toggleKeyframeAt(playheadMs))) } },
                 onJumpTime = { viewModel.setPlayhead(it, false) },
                 onOpenEasing = { kf ->
                     viewModel.openEasingEditor("Camera Zoom Easing", kf.easingToNext) { curve ->
                         viewModel.updateSelectedLayer { l -> val cur = l.cameraData ?: CameraLayerData(); l.copy(cameraData = cur.copy(zoom = cur.zoom.updateEasing(kf.id, curve))) }
                     }
-                }
+                },
+                onDragStart = { viewModel.beginInteractiveDrag() },
+                onDragFinished = { viewModel.endInteractiveDrag() },
+                testTagPrefix = "camera_zoom"
             )
             KeyframeSliderRow(
-                label = "Focus Distance (Z)",
-                prop = cd.focusDistance,
-                timeMs = state.playheadMs,
-                range = -500f..400f,
-                unit = "z",
-                onValueChange = { v -> viewModel.updateSelectedLayer(false) { l -> val cur = l.cameraData ?: CameraLayerData(); l.copy(cameraData = cur.copy(focusDistance = cur.focusDistance.setValueAt(state.playheadMs, v))) } },
-                onToggleKf = { viewModel.updateSelectedLayer { l -> val cur = l.cameraData ?: CameraLayerData(); l.copy(cameraData = cur.copy(focusDistance = cur.focusDistance.toggleKeyframeAt(state.playheadMs))) } },
+                label = "Field of View (FOV)",
+                prop = cd.fovDeg,
+                timeMs = playheadMs,
+                range = 15f..120f,
+                unit = "°",
+                onValueChange = { v -> viewModel.updateSelectedLayer(false) { l -> val cur = l.cameraData ?: CameraLayerData(); l.copy(cameraData = cur.copy(fovDeg = cur.fovDeg.setValueAt(playheadMs, v))) } },
+                onToggleKf = { viewModel.updateSelectedLayer { l -> val cur = l.cameraData ?: CameraLayerData(); l.copy(cameraData = cur.copy(fovDeg = cur.fovDeg.toggleKeyframeAt(playheadMs))) } },
                 onJumpTime = { viewModel.setPlayhead(it, false) },
                 onOpenEasing = { kf ->
-                    viewModel.openEasingEditor("Focus Distance", kf.easingToNext) { curve ->
-                        viewModel.updateSelectedLayer { l -> val cur = l.cameraData ?: CameraLayerData(); l.copy(cameraData = cur.copy(focusDistance = cur.focusDistance.updateEasing(kf.id, curve))) }
+                    viewModel.openEasingEditor("Camera FOV Easing", kf.easingToNext) { curve ->
+                        viewModel.updateSelectedLayer { l -> val cur = l.cameraData ?: CameraLayerData(); l.copy(cameraData = cur.copy(fovDeg = cur.fovDeg.updateEasing(kf.id, curve))) }
                     }
-                }
+                },
+                onDragStart = { viewModel.beginInteractiveDrag() },
+                onDragFinished = { viewModel.endInteractiveDrag() },
+                testTagPrefix = "camera_fov"
             )
+
+            Text("CAMERA POSITION (X / Y / Z)", style = MaterialTheme.typography.labelSmall, color = TrackCameraColor)
             KeyframeSliderRow(
-                label = "Depth-of-Field Blur",
-                prop = cd.dofBlur,
-                timeMs = state.playheadMs,
-                range = 0f..28f,
+                label = "Camera X",
+                prop = t.posX,
+                timeMs = playheadMs,
+                range = -900f..900f,
                 unit = "px",
-                onValueChange = { v -> viewModel.updateSelectedLayer(false) { l -> val cur = l.cameraData ?: CameraLayerData(); l.copy(cameraData = cur.copy(dofBlur = cur.dofBlur.setValueAt(state.playheadMs, v))) } },
-                onToggleKf = { viewModel.updateSelectedLayer { l -> val cur = l.cameraData ?: CameraLayerData(); l.copy(cameraData = cur.copy(dofBlur = cur.dofBlur.toggleKeyframeAt(state.playheadMs))) } },
+                onValueChange = { v -> viewModel.updateSelectedLayer(false) { it.copy(transform = it.transform.copy(posX = it.transform.posX.setValueAt(playheadMs, v))) } },
+                onToggleKf = { viewModel.updateSelectedLayer { it.copy(transform = it.transform.copy(posX = it.transform.posX.toggleKeyframeAt(playheadMs))) } },
                 onJumpTime = { viewModel.setPlayhead(it, false) },
-                onOpenEasing = { kf ->
-                    viewModel.openEasingEditor("DOF Blur", kf.easingToNext) { curve ->
-                        viewModel.updateSelectedLayer { l -> val cur = l.cameraData ?: CameraLayerData(); l.copy(cameraData = cur.copy(dofBlur = cur.dofBlur.updateEasing(kf.id, curve))) }
-                    }
-                }
+                onOpenEasing = { kf -> viewModel.openEasingEditor("Camera X", kf.easingToNext) { c -> viewModel.updateSelectedLayer { it.copy(transform = it.transform.copy(posX = it.transform.posX.updateEasing(kf.id, c))) } } },
+                onDragStart = { viewModel.beginInteractiveDrag() },
+                onDragFinished = { viewModel.endInteractiveDrag() },
+                testTagPrefix = "camera_pos_x"
             )
+            KeyframeSliderRow(
+                label = "Camera Y",
+                prop = t.posY,
+                timeMs = playheadMs,
+                range = -900f..900f,
+                unit = "px",
+                onValueChange = { v -> viewModel.updateSelectedLayer(false) { it.copy(transform = it.transform.copy(posY = it.transform.posY.setValueAt(playheadMs, v))) } },
+                onToggleKf = { viewModel.updateSelectedLayer { it.copy(transform = it.transform.copy(posY = it.transform.posY.toggleKeyframeAt(playheadMs))) } },
+                onJumpTime = { viewModel.setPlayhead(it, false) },
+                onOpenEasing = { kf -> viewModel.openEasingEditor("Camera Y", kf.easingToNext) { c -> viewModel.updateSelectedLayer { it.copy(transform = it.transform.copy(posY = it.transform.posY.updateEasing(kf.id, c))) } } },
+                onDragStart = { viewModel.beginInteractiveDrag() },
+                onDragFinished = { viewModel.endInteractiveDrag() },
+                testTagPrefix = "camera_pos_y"
+            )
+            KeyframeSliderRow(
+                label = "Camera Z (Dolly)",
+                prop = t.posZ,
+                timeMs = playheadMs,
+                range = -800f..800f,
+                unit = "z",
+                onValueChange = { v -> viewModel.updateSelectedLayer(false) { it.copy(transform = it.transform.copy(posZ = it.transform.posZ.setValueAt(playheadMs, v))) } },
+                onToggleKf = { viewModel.updateSelectedLayer { it.copy(transform = it.transform.copy(posZ = it.transform.posZ.toggleKeyframeAt(playheadMs))) } },
+                onJumpTime = { viewModel.setPlayhead(it, false) },
+                onOpenEasing = { kf -> viewModel.openEasingEditor("Camera Z", kf.easingToNext) { c -> viewModel.updateSelectedLayer { it.copy(transform = it.transform.copy(posZ = it.transform.posZ.updateEasing(kf.id, c))) } } },
+                onDragStart = { viewModel.beginInteractiveDrag() },
+                onDragFinished = { viewModel.endInteractiveDrag() },
+                testTagPrefix = "camera_pos_z"
+            )
+
+            Text("POINT OF INTEREST (TARGET)", style = MaterialTheme.typography.labelSmall, color = TrackCameraColor)
+            ToggleRow("Auto-Orient Toward Target", cd.autoOrientToPoi) { auto ->
+                viewModel.updateSelectedLayer { it.copy(cameraData = (it.cameraData ?: CameraLayerData()).copy(autoOrientToPoi = auto)) }
+            }
+            if (cd.autoOrientToPoi) {
+                KeyframeSliderRow(
+                    label = "Target X",
+                    prop = cd.poiX,
+                    timeMs = playheadMs,
+                    range = -800f..800f,
+                    unit = "px",
+                    onValueChange = { v -> viewModel.updateSelectedLayer(false) { l -> val cur = l.cameraData ?: CameraLayerData(); l.copy(cameraData = cur.copy(poiX = cur.poiX.setValueAt(playheadMs, v))) } },
+                    onToggleKf = { viewModel.updateSelectedLayer { l -> val cur = l.cameraData ?: CameraLayerData(); l.copy(cameraData = cur.copy(poiX = cur.poiX.toggleKeyframeAt(playheadMs))) } },
+                    onJumpTime = { viewModel.setPlayhead(it, false) },
+                    onOpenEasing = { kf -> viewModel.openEasingEditor("Target X", kf.easingToNext) { c -> viewModel.updateSelectedLayer { l -> val cur = l.cameraData ?: CameraLayerData(); l.copy(cameraData = cur.copy(poiX = cur.poiX.updateEasing(kf.id, c))) } } },
+                    onDragStart = { viewModel.beginInteractiveDrag() },
+                    onDragFinished = { viewModel.endInteractiveDrag() },
+                    testTagPrefix = "camera_poi_x"
+                )
+                KeyframeSliderRow(
+                    label = "Target Y",
+                    prop = cd.poiY,
+                    timeMs = playheadMs,
+                    range = -800f..800f,
+                    unit = "px",
+                    onValueChange = { v -> viewModel.updateSelectedLayer(false) { l -> val cur = l.cameraData ?: CameraLayerData(); l.copy(cameraData = cur.copy(poiY = cur.poiY.setValueAt(playheadMs, v))) } },
+                    onToggleKf = { viewModel.updateSelectedLayer { l -> val cur = l.cameraData ?: CameraLayerData(); l.copy(cameraData = cur.copy(poiY = cur.poiY.toggleKeyframeAt(playheadMs))) } },
+                    onJumpTime = { viewModel.setPlayhead(it, false) },
+                    onOpenEasing = { kf -> viewModel.openEasingEditor("Target Y", kf.easingToNext) { c -> viewModel.updateSelectedLayer { l -> val cur = l.cameraData ?: CameraLayerData(); l.copy(cameraData = cur.copy(poiY = cur.poiY.updateEasing(kf.id, c))) } } },
+                    onDragStart = { viewModel.beginInteractiveDrag() },
+                    onDragFinished = { viewModel.endInteractiveDrag() },
+                    testTagPrefix = "camera_poi_y"
+                )
+                KeyframeSliderRow(
+                    label = "Target Z",
+                    prop = cd.poiZ,
+                    timeMs = playheadMs,
+                    range = -800f..600f,
+                    unit = "z",
+                    onValueChange = { v -> viewModel.updateSelectedLayer(false) { l -> val cur = l.cameraData ?: CameraLayerData(); l.copy(cameraData = cur.copy(poiZ = cur.poiZ.setValueAt(playheadMs, v))) } },
+                    onToggleKf = { viewModel.updateSelectedLayer { l -> val cur = l.cameraData ?: CameraLayerData(); l.copy(cameraData = cur.copy(poiZ = cur.poiZ.toggleKeyframeAt(playheadMs))) } },
+                    onJumpTime = { viewModel.setPlayhead(it, false) },
+                    onOpenEasing = { kf -> viewModel.openEasingEditor("Target Z", kf.easingToNext) { c -> viewModel.updateSelectedLayer { l -> val cur = l.cameraData ?: CameraLayerData(); l.copy(cameraData = cur.copy(poiZ = cur.poiZ.updateEasing(kf.id, c))) } } },
+                    onDragStart = { viewModel.beginInteractiveDrag() },
+                    onDragFinished = { viewModel.endInteractiveDrag() },
+                    testTagPrefix = "camera_poi_z"
+                )
+            }
+
+            Text("CAMERA ROTATION (X / Y / Z)", style = MaterialTheme.typography.labelSmall, color = TrackCameraColor)
+            KeyframeSliderRow(
+                label = "Rotation X (Tilt)",
+                prop = t.rotationX,
+                timeMs = playheadMs,
+                range = -180f..180f,
+                unit = "°",
+                onValueChange = { v -> viewModel.updateSelectedLayer(false) { it.copy(transform = it.transform.copy(rotationX = it.transform.rotationX.setValueAt(playheadMs, v))) } },
+                onToggleKf = { viewModel.updateSelectedLayer { it.copy(transform = it.transform.copy(rotationX = it.transform.rotationX.toggleKeyframeAt(playheadMs))) } },
+                onJumpTime = { viewModel.setPlayhead(it, false) },
+                onOpenEasing = { kf -> viewModel.openEasingEditor("Camera Rot X", kf.easingToNext) { c -> viewModel.updateSelectedLayer { it.copy(transform = it.transform.copy(rotationX = it.transform.rotationX.updateEasing(kf.id, c))) } } },
+                onDragStart = { viewModel.beginInteractiveDrag() },
+                onDragFinished = { viewModel.endInteractiveDrag() },
+                testTagPrefix = "camera_rot_x"
+            )
+            KeyframeSliderRow(
+                label = "Rotation Y (Pan)",
+                prop = t.rotationY,
+                timeMs = playheadMs,
+                range = -180f..180f,
+                unit = "°",
+                onValueChange = { v -> viewModel.updateSelectedLayer(false) { it.copy(transform = it.transform.copy(rotationY = it.transform.rotationY.setValueAt(playheadMs, v))) } },
+                onToggleKf = { viewModel.updateSelectedLayer { it.copy(transform = it.transform.copy(rotationY = it.transform.rotationY.toggleKeyframeAt(playheadMs))) } },
+                onJumpTime = { viewModel.setPlayhead(it, false) },
+                onOpenEasing = { kf -> viewModel.openEasingEditor("Camera Rot Y", kf.easingToNext) { c -> viewModel.updateSelectedLayer { it.copy(transform = it.transform.copy(rotationY = it.transform.rotationY.updateEasing(kf.id, c))) } } },
+                onDragStart = { viewModel.beginInteractiveDrag() },
+                onDragFinished = { viewModel.endInteractiveDrag() },
+                testTagPrefix = "camera_rot_y"
+            )
+            KeyframeSliderRow(
+                label = "Rotation Z (Roll)",
+                prop = t.rotation,
+                timeMs = playheadMs,
+                range = -180f..180f,
+                unit = "°",
+                onValueChange = { v -> viewModel.updateSelectedLayer(false) { it.copy(transform = it.transform.copy(rotation = it.transform.rotation.setValueAt(playheadMs, v))) } },
+                onToggleKf = { viewModel.updateSelectedLayer { it.copy(transform = it.transform.copy(rotation = it.transform.rotation.toggleKeyframeAt(playheadMs))) } },
+                onJumpTime = { viewModel.setPlayhead(it, false) },
+                onOpenEasing = { kf -> viewModel.openEasingEditor("Camera Rot Z", kf.easingToNext) { c -> viewModel.updateSelectedLayer { it.copy(transform = it.transform.copy(rotation = it.transform.rotation.updateEasing(kf.id, c))) } } },
+                onDragStart = { viewModel.beginInteractiveDrag() },
+                onDragFinished = { viewModel.endInteractiveDrag() },
+                testTagPrefix = "camera_rot_z"
+            )
+
+            Text("DEPTH OF FIELD (DOF)", style = MaterialTheme.typography.labelSmall, color = TrackCameraColor)
+            ToggleRow("Enable Depth of Field", cd.dofEnabled) { en ->
+                viewModel.updateSelectedLayer { it.copy(cameraData = (it.cameraData ?: CameraLayerData()).copy(dofEnabled = en)) }
+            }
+            if (cd.dofEnabled) {
+                KeyframeSliderRow(
+                    label = "Focus Distance (Z)",
+                    prop = cd.focusDistance,
+                    timeMs = playheadMs,
+                    range = -600f..500f,
+                    unit = "z",
+                    onValueChange = { v -> viewModel.updateSelectedLayer(false) { l -> val cur = l.cameraData ?: CameraLayerData(); l.copy(cameraData = cur.copy(focusDistance = cur.focusDistance.setValueAt(playheadMs, v))) } },
+                    onToggleKf = { viewModel.updateSelectedLayer { l -> val cur = l.cameraData ?: CameraLayerData(); l.copy(cameraData = cur.copy(focusDistance = cur.focusDistance.toggleKeyframeAt(playheadMs))) } },
+                    onJumpTime = { viewModel.setPlayhead(it, false) },
+                    onOpenEasing = { kf ->
+                        viewModel.openEasingEditor("Focus Distance", kf.easingToNext) { curve ->
+                            viewModel.updateSelectedLayer { l -> val cur = l.cameraData ?: CameraLayerData(); l.copy(cameraData = cur.copy(focusDistance = cur.focusDistance.updateEasing(kf.id, curve))) }
+                        }
+                    },
+                    onDragStart = { viewModel.beginInteractiveDrag() },
+                    onDragFinished = { viewModel.endInteractiveDrag() },
+                    testTagPrefix = "camera_focus_distance"
+                )
+                KeyframeSliderRow(
+                    label = "Aperture / Blur Level",
+                    prop = cd.aperture,
+                    timeMs = playheadMs,
+                    range = 0f..100f,
+                    unit = "%",
+                    onValueChange = { v -> viewModel.updateSelectedLayer(false) { l -> val cur = l.cameraData ?: CameraLayerData(); l.copy(cameraData = cur.copy(aperture = cur.aperture.setValueAt(playheadMs, v))) } },
+                    onToggleKf = { viewModel.updateSelectedLayer { l -> val cur = l.cameraData ?: CameraLayerData(); l.copy(cameraData = cur.copy(aperture = cur.aperture.toggleKeyframeAt(playheadMs))) } },
+                    onJumpTime = { viewModel.setPlayhead(it, false) },
+                    onOpenEasing = { kf ->
+                        viewModel.openEasingEditor("Aperture Easing", kf.easingToNext) { curve ->
+                            viewModel.updateSelectedLayer { l -> val cur = l.cameraData ?: CameraLayerData(); l.copy(cameraData = cur.copy(aperture = cur.aperture.updateEasing(kf.id, curve))) }
+                        }
+                    },
+                    onDragStart = { viewModel.beginInteractiveDrag() },
+                    onDragFinished = { viewModel.endInteractiveDrag() },
+                    testTagPrefix = "camera_aperture"
+                )
+            }
+
             ToggleRow("Atmospheric Fog", cd.fogEnabled) { en ->
                 viewModel.updateSelectedLayer { it.copy(cameraData = (it.cameraData ?: CameraLayerData()).copy(fogEnabled = en)) }
             }
@@ -1708,11 +2455,11 @@ private fun ContextContentSection(
                 KeyframeSliderRow(
                     label = "Fog Density",
                     prop = cd.fogDensity,
-                    timeMs = state.playheadMs,
+                    timeMs = playheadMs,
                     range = 0f..1f,
                     unit = "",
-                    onValueChange = { v -> viewModel.updateSelectedLayer(false) { l -> val cur = l.cameraData ?: CameraLayerData(); l.copy(cameraData = cur.copy(fogDensity = cur.fogDensity.setValueAt(state.playheadMs, v))) } },
-                    onToggleKf = { viewModel.updateSelectedLayer { l -> val cur = l.cameraData ?: CameraLayerData(); l.copy(cameraData = cur.copy(fogDensity = cur.fogDensity.toggleKeyframeAt(state.playheadMs))) } },
+                    onValueChange = { v -> viewModel.updateSelectedLayer(false) { l -> val cur = l.cameraData ?: CameraLayerData(); l.copy(cameraData = cur.copy(fogDensity = cur.fogDensity.setValueAt(playheadMs, v))) } },
+                    onToggleKf = { viewModel.updateSelectedLayer { l -> val cur = l.cameraData ?: CameraLayerData(); l.copy(cameraData = cur.copy(fogDensity = cur.fogDensity.toggleKeyframeAt(playheadMs))) } },
                     onJumpTime = { viewModel.setPlayhead(it, false) },
                     onOpenEasing = { kf ->
                         viewModel.openEasingEditor("Fog Density", kf.easingToNext) { curve ->
@@ -1720,6 +2467,211 @@ private fun ContextContentSection(
                         }
                     }
                 )
+            }
+        }
+
+        LayerType.LIGHT -> {
+            val ld = layer.lightData ?: LightLayerData()
+            val playheadMs = state.playheadMs
+            val proj = state.activeProject
+
+            Text("3D LIGHT TYPE", style = MaterialTheme.typography.labelSmall, color = TrackLightColor)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                LightType.entries.forEach { lType ->
+                    StudioChoiceChip(
+                        label = lType.label,
+                        selected = ld.lightType == lType,
+                        modifier = Modifier.weight(1f).testTag("light_type_${lType.name}"),
+                        onClick = {
+                            viewModel.updateSelectedLayer { l ->
+                                val cur = l.lightData ?: LightLayerData()
+                                l.copy(lightData = cur.copy(lightType = lType))
+                            }
+                        }
+                    )
+                }
+            }
+
+            UniversalColorPickerRow(
+                label = "Light Color",
+                selectedColor = ld.color,
+                onColorSelected = { c ->
+                    viewModel.updateSelectedLayer { l ->
+                        val cur = l.lightData ?: LightLayerData()
+                        l.copy(lightData = cur.copy(color = c))
+                    }
+                },
+                showAlpha = false
+            )
+
+            KeyframeSliderRow(
+                label = "Intensity",
+                prop = ld.intensity,
+                timeMs = playheadMs,
+                range = 0f..300f,
+                unit = "%",
+                onValueChange = { v -> viewModel.updateSelectedLayer(false) { l -> val cur = l.lightData ?: LightLayerData(); l.copy(lightData = cur.copy(intensity = cur.intensity.setValueAt(playheadMs, v))) } },
+                onToggleKf = { viewModel.updateSelectedLayer { l -> val cur = l.lightData ?: LightLayerData(); l.copy(lightData = cur.copy(intensity = cur.intensity.toggleKeyframeAt(playheadMs))) } },
+                onJumpTime = { viewModel.setPlayhead(it, false) },
+                onOpenEasing = { kf -> viewModel.openEasingEditor("Light Intensity", kf.easingToNext) { c -> viewModel.updateSelectedLayer { l -> val cur = l.lightData ?: LightLayerData(); l.copy(lightData = cur.copy(intensity = cur.intensity.updateEasing(kf.id, c))) } } },
+                onDragStart = { viewModel.beginInteractiveDrag() },
+                onDragFinished = { viewModel.endInteractiveDrag() },
+                testTagPrefix = "light_intensity"
+            )
+
+            if (ld.lightType == LightType.SPOT) {
+                KeyframeSliderRow(
+                    label = "Cone Angle",
+                    prop = ld.coneAngle,
+                    timeMs = playheadMs,
+                    range = 10f..150f,
+                    unit = "°",
+                    onValueChange = { v -> viewModel.updateSelectedLayer(false) { l -> val cur = l.lightData ?: LightLayerData(); l.copy(lightData = cur.copy(coneAngle = cur.coneAngle.setValueAt(playheadMs, v))) } },
+                    onToggleKf = { viewModel.updateSelectedLayer { l -> val cur = l.lightData ?: LightLayerData(); l.copy(lightData = cur.copy(coneAngle = cur.coneAngle.toggleKeyframeAt(playheadMs))) } },
+                    onJumpTime = { viewModel.setPlayhead(it, false) },
+                    onOpenEasing = { kf -> viewModel.openEasingEditor("Cone Angle", kf.easingToNext) { c -> viewModel.updateSelectedLayer { l -> val cur = l.lightData ?: LightLayerData(); l.copy(lightData = cur.copy(coneAngle = cur.coneAngle.updateEasing(kf.id, c))) } } },
+                    onDragStart = { viewModel.beginInteractiveDrag() },
+                    onDragFinished = { viewModel.endInteractiveDrag() },
+                    testTagPrefix = "light_cone_angle"
+                )
+                KeyframeSliderRow(
+                    label = "Cone Feather",
+                    prop = ld.coneFeather,
+                    timeMs = playheadMs,
+                    range = 0f..100f,
+                    unit = "%",
+                    onValueChange = { v -> viewModel.updateSelectedLayer(false) { l -> val cur = l.lightData ?: LightLayerData(); l.copy(lightData = cur.copy(coneFeather = cur.coneFeather.setValueAt(playheadMs, v))) } },
+                    onToggleKf = { viewModel.updateSelectedLayer { l -> val cur = l.lightData ?: LightLayerData(); l.copy(lightData = cur.copy(coneFeather = cur.coneFeather.toggleKeyframeAt(playheadMs))) } },
+                    onJumpTime = { viewModel.setPlayhead(it, false) },
+                    onOpenEasing = { kf -> viewModel.openEasingEditor("Cone Feather", kf.easingToNext) { c -> viewModel.updateSelectedLayer { l -> val cur = l.lightData ?: LightLayerData(); l.copy(lightData = cur.copy(coneFeather = cur.coneFeather.updateEasing(kf.id, c))) } } },
+                    onDragStart = { viewModel.beginInteractiveDrag() },
+                    onDragFinished = { viewModel.endInteractiveDrag() },
+                    testTagPrefix = "light_cone_feather"
+                )
+            }
+
+            if (ld.lightType != LightType.AMBIENT) {
+                Text("CAST SHADOWS", style = MaterialTheme.typography.labelSmall, color = TrackLightColor)
+                ToggleRow("Cast Shadows onto Background Layers", ld.castShadows) { cs ->
+                    viewModel.updateSelectedLayer { l ->
+                        val cur = l.lightData ?: LightLayerData()
+                        l.copy(lightData = cur.copy(castShadows = cs))
+                    }
+                }
+                if (ld.castShadows) {
+                    KeyframeSliderRow(
+                        label = "Shadow Darkness",
+                        prop = ld.shadowDarkness,
+                        timeMs = playheadMs,
+                        range = 0f..100f,
+                        unit = "%",
+                        onValueChange = { v -> viewModel.updateSelectedLayer(false) { l -> val cur = l.lightData ?: LightLayerData(); l.copy(lightData = cur.copy(shadowDarkness = cur.shadowDarkness.setValueAt(playheadMs, v))) } },
+                        onToggleKf = { viewModel.updateSelectedLayer { l -> val cur = l.lightData ?: LightLayerData(); l.copy(lightData = cur.copy(shadowDarkness = cur.shadowDarkness.toggleKeyframeAt(playheadMs))) } },
+                        onJumpTime = { viewModel.setPlayhead(it, false) },
+                        onOpenEasing = { kf -> viewModel.openEasingEditor("Shadow Darkness", kf.easingToNext) { c -> viewModel.updateSelectedLayer { l -> val cur = l.lightData ?: LightLayerData(); l.copy(lightData = cur.copy(shadowDarkness = cur.shadowDarkness.updateEasing(kf.id, c))) } } },
+                        onDragStart = { viewModel.beginInteractiveDrag() },
+                        onDragFinished = { viewModel.endInteractiveDrag() },
+                        testTagPrefix = "light_shadow_darkness"
+                    )
+                    KeyframeSliderRow(
+                        label = "Shadow Diffusion (Softness)",
+                        prop = ld.shadowDiffusion,
+                        timeMs = playheadMs,
+                        range = 0f..60f,
+                        unit = "px",
+                        onValueChange = { v -> viewModel.updateSelectedLayer(false) { l -> val cur = l.lightData ?: LightLayerData(); l.copy(lightData = cur.copy(shadowDiffusion = cur.shadowDiffusion.setValueAt(playheadMs, v))) } },
+                        onToggleKf = { viewModel.updateSelectedLayer { l -> val cur = l.lightData ?: LightLayerData(); l.copy(lightData = cur.copy(shadowDiffusion = cur.shadowDiffusion.toggleKeyframeAt(playheadMs))) } },
+                        onJumpTime = { viewModel.setPlayhead(it, false) },
+                        onOpenEasing = { kf -> viewModel.openEasingEditor("Shadow Diffusion", kf.easingToNext) { c -> viewModel.updateSelectedLayer { l -> val cur = l.lightData ?: LightLayerData(); l.copy(lightData = cur.copy(shadowDiffusion = cur.shadowDiffusion.updateEasing(kf.id, c))) } } },
+                        onDragStart = { viewModel.beginInteractiveDrag() },
+                        onDragFinished = { viewModel.endInteractiveDrag() },
+                        testTagPrefix = "light_shadow_diffusion"
+                    )
+                }
+
+                if (proj != null) {
+                    val rigCandidates = remember(proj.layers, layer.id) {
+                        proj.layers.filter { it.id != layer.id && it.type != LayerType.AUDIO }
+                            .sortedBy { if (it.type == LayerType.NULL_ADJUSTMENT) 0 else 1 }
+                    }
+                    Text("LIGHT PARENT (3D NULL RIG)", style = MaterialTheme.typography.labelSmall, color = StudioTextSecondary)
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        item {
+                            StudioChoiceChip("None", layer.parentId == null) { viewModel.setParentForSelected(null) }
+                        }
+                        items(rigCandidates, key = { it.id }) { cand ->
+                            StudioChoiceChip(
+                                label = if (cand.type == LayerType.NULL_ADJUSTMENT) "◎ ${cand.name.take(14)}" else cand.name.take(15),
+                                selected = layer.parentId == cand.id,
+                                onClick = { viewModel.setParentForSelected(cand.id) }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        LayerType.NULL_ADJUSTMENT -> {
+            val proj = state.activeProject
+            val linkedChildren = remember(proj?.layers, layer.id) {
+                proj?.layers?.filter { it.parentId == layer.id }.orEmpty()
+            }
+            Surface(
+                color = StudioBackground,
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, TrackNullColor.copy(alpha = 0.55f)),
+                modifier = Modifier.fillMaxWidth().testTag("null_rig_info_card")
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "3D NULL OBJECT RIG (${linkedChildren.size} LINKED)",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = TrackNullColor
+                    )
+                    Text(
+                        text = "Invisible 3D parent controller. Shows a wireframe rig cube on preview only when selected and never renders into exported video.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = StudioTextSecondary
+                    )
+                    if (linkedChildren.isNotEmpty()) {
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            items(linkedChildren, key = { it.id }) { child ->
+                                Surface(
+                                    color = StudioPanelElevated,
+                                    shape = RoundedCornerShape(8.dp),
+                                    border = BorderStroke(1.dp, trackColorFor(child.type).copy(alpha = 0.6f))
+                                ) {
+                                    Text(
+                                        text = child.name.take(18),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = StudioTextPrimary,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        Text(
+                            text = "Tip: Select any 3D layer, 3D Camera, or 3D Light and choose \"${layer.name}\" in its Parent Layer picker.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = StudioTextMuted
+                        )
+                    }
+                    Button(
+                        onClick = { viewModel.setInspectorTab(InspectorTab.TRANSFORM) },
+                        colors = ButtonDefaults.buttonColors(containerColor = TrackNullColor, contentColor = StudioBackground),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth().testTag("btn_open_null_transform")
+                    ) {
+                        Icon(Icons.Outlined.OpenWith, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Animate 3D Null Position / Scale / Rotation", fontWeight = FontWeight.Bold)
+                    }
+                }
             }
         }
 

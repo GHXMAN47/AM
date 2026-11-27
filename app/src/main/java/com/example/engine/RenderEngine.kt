@@ -86,21 +86,36 @@ class RenderEngine(
             project.background == BackgroundStyle.WHITE -> masterCanvas.drawColor(Color.WHITE)
         }
 
-        // 2. Active Virtual Camera 3D (toggleable via preview HUD)
+        // 2. Active Virtual Camera 3D (toggleable via preview HUD) & 3D Scene Lights
         val activeCamera = if (useCamera) {
             VirtualCamera3D.resolveActiveCamera(project.layers, timeMs)
         } else {
             ActiveCameraState(enabled = false)
         }
         val layerMap = project.layers.associateBy { it.id }
+        val sceneLighting = SceneLighting3DEngine.resolveSceneLighting(project.layers, layerMap, timeMs)
 
-        // 3. Render bottom-to-top (list order 0 = bottommost, last = topmost)
-        for (layer in project.layers) {
+        // 3. Render bottom-to-top with AE Painter's Algorithm Z-depth sorting for 3D layers
+        val orderedLayers = RiggingSolver.sortRenderLayersByDepth3D(
+            layers = project.layers,
+            layerMap = layerMap,
+            timeMs = timeMs,
+            activeCamera = activeCamera
+        )
+        val rendered3DDepths = ArrayList<Float>(orderedLayers.size)
+        var hasRenderedBackdrop = project.background != BackgroundStyle.TRANSPARENT || project.customBackgroundColor != null
+
+        for (layer in orderedLayers) {
             if (shouldCancel()) break
-            if (!layer.isActiveAt(timeMs)) continue
-            if (layer.type == LayerType.AUDIO || layer.type == LayerType.NULL_ADJUSTMENT || layer.type == LayerType.CAMERA) {
-                continue
+            var shadowReceiverZ: Float? = null
+            if (layer.is3D && sceneLighting.hasShadowCasters) {
+                val casterWorld = RiggingSolver.resolveWorldTransform(layer, layerMap, timeMs, computeVelocity = false)
+                val nearestBehind3D = rendered3DDepths.filter { it < casterWorld.z - 4f }.maxOrNull()
+                shadowReceiverZ = nearestBehind3D ?: if (hasRenderedBackdrop) {
+                    min(casterWorld.z - 140f, -140f)
+                } else null
             }
+
             renderLayerIntoCanvas(
                 targetCanvas = masterCanvas,
                 targetBitmapSnapshot = masterBitmap,
@@ -110,6 +125,8 @@ class RenderEngine(
                 timeMs = timeMs,
                 scaleToProject = scaleToProject,
                 activeCamera = activeCamera,
+                sceneLighting = sceneLighting,
+                shadowReceiverZ = shadowReceiverZ,
                 canvasW = w,
                 canvasH = h,
                 interactiveFastPath = interactiveFastPath,
@@ -118,6 +135,13 @@ class RenderEngine(
                 timeUs = timeUs,
                 bypassTopazEnhancer = bypassTopazEnhancer
             )
+
+            if (layer.is3D) {
+                val lw = RiggingSolver.resolveWorldTransform(layer, layerMap, timeMs, computeVelocity = false)
+                rendered3DDepths.add(lw.z)
+            } else {
+                hasRenderedBackdrop = true
+            }
         }
 
         return masterBitmap
@@ -138,6 +162,9 @@ class RenderEngine(
         if (s.strokeWidth.keyframes.isNotEmpty() || s.shadowBlur.keyframes.isNotEmpty() ||
             s.outerGlowRadius.keyframes.isNotEmpty() || s.innerGlowRadius.keyframes.isNotEmpty()
         ) return false
+        if (layer.is3D && (layer.geometry3D.extrusionDepth.keyframes.isNotEmpty() || layer.geometry3D.bevelDepth.keyframes.isNotEmpty())) {
+            return false
+        }
         return true
     }
 
@@ -156,7 +183,11 @@ class RenderEngine(
                     fx.definitionId in TIME_DEPENDENT_EFFECT_IDS
                 )
         }
-        val effectiveTimeBucket = if (hasTimeDepText || hasTimeDepFx) timeMs else -1L
+        val hasTimeDep3D = layer.is3D && (
+            layer.geometry3D.extrusionDepth.keyframes.isNotEmpty() ||
+                layer.geometry3D.bevelDepth.keyframes.isNotEmpty()
+            )
+        val effectiveTimeBucket = if (hasTimeDepText || hasTimeDepFx || hasTimeDep3D) timeMs else -1L
         val contentHash = arrayOf(
             layer.type,
             layer.baseWidth,
@@ -170,7 +201,9 @@ class RenderEngine(
             layer.mediaData,
             layer.groupMaskMode,
             layer.children,
-            layer.effects
+            layer.effects,
+            layer.is3D,
+            layer.geometry3D
         ).contentHashCode()
         return "${layer.id}_${effectiveTimeBucket}_${qScale}_${canvasW}x${canvasH}_$contentHash"
     }
@@ -184,6 +217,8 @@ class RenderEngine(
         timeMs: Long,
         scaleToProject: Float,
         activeCamera: ActiveCameraState,
+        sceneLighting: SceneLightingState = SceneLightingState(),
+        shadowReceiverZ: Float? = null,
         canvasW: Int,
         canvasH: Int,
         interactiveFastPath: Boolean = false,
@@ -202,11 +237,27 @@ class RenderEngine(
         val hasDeepGlow = layer.effects.any { it.enabled && it.definitionId == "ae_deep_glow" }
         val useFullFrameTextExplosion = hasTextExplosion && layer.type == LayerType.TEXT
         val useFullFrameDeepGlow = hasDeepGlow && !hasCopyBg && layer.type != LayerType.GROUP
+        val isPerChar3DText = layer.type == LayerType.TEXT &&
+            layer.textData != null &&
+            (layer.textData.enablePerChar3D || layer.textData.animators.any { it.enabled && it.enable3D })
+        val hasExtrusionGeometry = layer.is3D &&
+            layer.type.supports3DExtrusion() &&
+            !isPerChar3DText &&
+            !hasCopyBg &&
+            !useFullFrameTextExplosion &&
+            (layer.geometry3D.extrusionDepth.evaluate(timeMs) > 0.5f ||
+                (layer.geometry3D.bevelStyle != BevelStyle.NONE && layer.geometry3D.bevelDepth.evaluate(timeMs) > 0.5f))
+        val hasActivePixelEffects = layer.effects.any { fx ->
+            fx.enabled && fx.definitionId !in SKIP_PIXEL_EFFECTS &&
+                !(fx.definitionId == "drawing_progress" && layer.type == LayerType.VECTOR_PATH)
+        }
+        val preBakeExtrusionBeforeEffects = hasExtrusionGeometry && (hasActivePixelEffects || proj.dofBlurRadius > 1.2f || proj.fogFactor > 0.02f)
+
         val dgPad = if (hasDeepGlow) {
             if (isExport) (min(canvasW, canvasH) * 0.22f).roundToInt().coerceIn(72, 260)
             else (min(canvasW, canvasH) * 0.16f).roundToInt().coerceIn(48, 128)
         } else 0
-        val canUseCache = !bypassTopazEnhancer && !hasCopyBg && layer.type != LayerType.VIDEO &&
+        val canUseCache = !bypassTopazEnhancer && !hasCopyBg && !preBakeExtrusionBeforeEffects && layer.type != LayerType.VIDEO &&
             proj.dofBlurRadius <= 1.2f && proj.fogFactor <= 0.02f &&
             (if (isExport) isLayerStrictlyStatic(layer) && canvasW <= 2160 && canvasH <= 2160 else canvasW <= 1920 && canvasH <= 1920)
         val cacheKey = if (canUseCache) {
@@ -334,6 +385,51 @@ class RenderEngine(
                 return
             }
 
+            // When 3D Extruded Text/Shape ALSO has pixel effects (Deep Glow, Electric Edge, Blur, CC, etc.),
+            // project the full volumetric 3D mesh into a pooled buffer first so effects wrap cleanly around the 3D volume.
+            if (preBakeExtrusionBeforeEffects) {
+                val extPad = dgPad
+                val extW = (canvasW + extPad * 2).coerceAtMost(canvasW * 2 + 520)
+                val extH = (canvasH + extPad * 2).coerceAtMost(canvasH * 2 + 520)
+                val extBmp = ExportBufferPool.obtainBitmap(extW, extH, clearTransparent = true)
+                val extCanvas = Canvas(extBmp)
+                val cx = canvasW / 2f + proj.screenX * scaleToProject + extPad
+                val cy = canvasH / 2f + proj.screenY * scaleToProject + extPad
+                val effPersp = if (activeCamera.enabled) activeCamera.effectiveFocalLength else world.perspective
+                Extrusion3DRenderer.drawExtruded3DLayer(
+                    targetCanvas = extCanvas,
+                    frontBitmap = renderedBmp,
+                    geometry = layer.geometry3D,
+                    frontBaseColor = layer.fillStyle.primaryColor.evaluate(timeMs).toInt(),
+                    timeMs = timeMs,
+                    scaleToProject = scaleToProject,
+                    opacity = 1f,
+                    blendXfermode = null,
+                    blendModeObj = null,
+                    cx = cx,
+                    cy = cy,
+                    pivotPxX = layer.transform.pivotX * scaleToProject,
+                    pivotPxY = layer.transform.pivotY * scaleToProject,
+                    pivotZPx = world.pivotZ * scaleToProject,
+                    rotXDeg = world.rotationXDeg + proj.rotXDelta,
+                    rotYDeg = world.rotationYDeg + proj.rotYDelta,
+                    rotZDeg = world.rotationDeg + proj.rotationDelta,
+                    scaleX = world.scaleX * proj.perspectiveScale,
+                    scaleY = world.scaleY * proj.perspectiveScale,
+                    skewXDeg = world.skewXDeg,
+                    skewYDeg = world.skewYDeg,
+                    perspectivePx = effPersp * scaleToProject,
+                    interactiveFastPath = interactiveFastPath,
+                    isExport = isExport,
+                    sceneLighting = sceneLighting,
+                    worldX = world.x,
+                    worldY = world.y,
+                    worldZ = world.z
+                )
+                ExportBufferPool.releaseBitmap(renderedBmp)
+                renderedBmp = extBmp
+            }
+
             // Apply stacked 12-Category Effects in exact order
             for (fx in layer.effects) {
                 if (shouldCancel()) {
@@ -392,9 +488,14 @@ class RenderEngine(
                 }
             }
 
-            // Apply Camera Depth-of-Field blur if out of focus plane
+            // Apply Camera Depth-of-Field blur via fast downsampled pooled pass if out of focus plane
             if (proj.dofBlurRadius > 1.2f && !hasCopyBg) {
-                val dofBlurred = EffectProcessorCore.fastBoxBlur(renderedBmp, proj.dofBlurRadius.toInt(), passes = 2)
+                val dofBlurred = applyFastDownsampledDofBlur(
+                    src = renderedBmp,
+                    radiusPx = proj.dofBlurRadius * scaleToProject,
+                    interactiveFastPath = interactiveFastPath,
+                    isExport = isExport
+                )
                 if (dofBlurred !== renderedBmp) {
                     ExportBufferPool.releaseBitmap(renderedBmp)
                     renderedBmp = dofBlurred
@@ -421,6 +522,27 @@ class RenderEngine(
         }
 
         val finalBmp = layerBmp
+        // Project soft directional 3D Cast Shadows onto background layers behind this 3D caster
+        if (world.is3D && !hasCopyBg && shadowReceiverZ != null && sceneLighting.hasShadowCasters && !preBakeExtrusionBeforeEffects) {
+            val isCenteredFull = layer.type == LayerType.GROUP || useFullFrameTextExplosion
+            SceneLighting3DEngine.drawCastShadowsForLayer(
+                targetCanvas = targetCanvas,
+                casterBitmap = finalBmp,
+                lighting = sceneLighting,
+                world = world,
+                receiverZ = shadowReceiverZ,
+                proj = proj,
+                pivotPxX = if (isCenteredFull) 0f else layer.transform.pivotX * scaleToProject,
+                pivotPxY = if (isCenteredFull) 0f else layer.transform.pivotY * scaleToProject,
+                pivotZPx = world.pivotZ * scaleToProject,
+                scaleToProject = scaleToProject,
+                canvasW = canvasW,
+                canvasH = canvasH,
+                interactiveFastPath = interactiveFastPath,
+                isExport = isExport
+            )
+        }
+
         // Composite onto targetCanvas with transform, pivot, blend mode, and opacity
         val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
             alpha = (world.opacity * 255f).toInt().coerceIn(0, 255)
@@ -431,7 +553,82 @@ class RenderEngine(
         val skewXRad = Math.toRadians(world.skewXDeg.toDouble())
         val skewYRad = Math.toRadians(world.skewYDeg.toDouble())
         val hasSkew = abs(world.skewXDeg) > 0.05f || abs(world.skewYDeg) > 0.05f
-        if (hasCopyBg || layer.type == LayerType.GROUP || useFullFrameTextExplosion) {
+        val blendObj = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) paint.blendMode else null
+        val effectivePerspPx = (if (activeCamera.enabled) activeCamera.effectiveFocalLength else world.perspective) * scaleToProject
+
+        if (preBakeExtrusionBeforeEffects) {
+            // Already projected in true 3D perspective into canvas space before pixel effects ran
+            targetCanvas.drawBitmap(
+                finalBmp,
+                (canvasW - finalBmp.width) * 0.5f,
+                (canvasH - finalBmp.height) * 0.5f,
+                paint
+            )
+        } else if (hasExtrusionGeometry) {
+            // Fast 60fps direct Cinema 4D volumetric 3D extrusion onto targetCanvas
+            val cx = canvasW / 2f + proj.screenX * scaleToProject
+            val cy = canvasH / 2f + proj.screenY * scaleToProject
+            Extrusion3DRenderer.drawExtruded3DLayer(
+                targetCanvas = targetCanvas,
+                frontBitmap = finalBmp,
+                geometry = layer.geometry3D,
+                frontBaseColor = layer.fillStyle.primaryColor.evaluate(timeMs).toInt(),
+                timeMs = timeMs,
+                scaleToProject = scaleToProject,
+                opacity = world.opacity,
+                blendXfermode = paint.xfermode,
+                blendModeObj = blendObj,
+                cx = cx,
+                cy = cy,
+                pivotPxX = layer.transform.pivotX * scaleToProject,
+                pivotPxY = layer.transform.pivotY * scaleToProject,
+                pivotZPx = world.pivotZ * scaleToProject,
+                rotXDeg = world.rotationXDeg + proj.rotXDelta,
+                rotYDeg = world.rotationYDeg + proj.rotYDelta,
+                rotZDeg = world.rotationDeg + proj.rotationDelta,
+                scaleX = world.scaleX * proj.perspectiveScale,
+                scaleY = world.scaleY * proj.perspectiveScale,
+                skewXDeg = world.skewXDeg,
+                skewYDeg = world.skewYDeg,
+                perspectivePx = effectivePerspPx,
+                interactiveFastPath = interactiveFastPath,
+                isExport = isExport,
+                sceneLighting = sceneLighting,
+                worldX = world.x,
+                worldY = world.y,
+                worldZ = world.z
+            )
+        } else if (world.is3D && !hasCopyBg) {
+            // True 3D Layer Perspective Plane (Image, Video, or non-extruded Text/Shape)
+            val cx = canvasW / 2f + proj.screenX * scaleToProject
+            val cy = canvasH / 2f + proj.screenY * scaleToProject
+            val isCenteredFull = layer.type == LayerType.GROUP || useFullFrameTextExplosion
+            val pivotPxX = if (isCenteredFull) 0f else layer.transform.pivotX * scaleToProject
+            val pivotPxY = if (isCenteredFull) 0f else layer.transform.pivotY * scaleToProject
+            Extrusion3DRenderer.draw3DPlaneBitmap(
+                targetCanvas = targetCanvas,
+                bitmap = finalBmp,
+                paint = paint,
+                cx = cx,
+                cy = cy,
+                pivotPxX = pivotPxX,
+                pivotPxY = pivotPxY,
+                pivotZPx = world.pivotZ * scaleToProject,
+                rotXDeg = world.rotationXDeg + proj.rotXDelta,
+                rotYDeg = world.rotationYDeg + proj.rotYDelta,
+                rotZDeg = world.rotationDeg + proj.rotationDelta,
+                scaleX = world.scaleX * proj.perspectiveScale,
+                scaleY = world.scaleY * proj.perspectiveScale,
+                skewXDeg = world.skewXDeg,
+                skewYDeg = world.skewYDeg,
+                perspectivePx = effectivePerspPx,
+                sceneLighting = sceneLighting,
+                worldX = world.x,
+                worldY = world.y,
+                worldZ = world.z,
+                metallicShine = layer.geometry3D.metallicShine * 0.5f
+            )
+        } else if (hasCopyBg || layer.type == LayerType.GROUP || useFullFrameTextExplosion) {
             val cx = canvasW / 2f + proj.screenX * scaleToProject
             val cy = canvasH / 2f + proj.screenY * scaleToProject
             targetCanvas.translate(cx, cy)
@@ -456,6 +653,44 @@ class RenderEngine(
         targetCanvas.restore()
         if (!fromCache) {
             ExportBufferPool.releaseBitmap(finalBmp)
+        }
+    }
+
+    /**
+     * Fast downsampled pooled Depth-of-Field blur pass so out-of-focus foreground and background
+     * 3D layers blur organically in <2ms during 60fps Preview Proxy & Hardware Surface Export.
+     */
+    private fun applyFastDownsampledDofBlur(
+        src: Bitmap,
+        radiusPx: Float,
+        interactiveFastPath: Boolean,
+        isExport: Boolean
+    ): Bitmap {
+        val safeRadius = radiusPx.coerceIn(1f, 36f)
+        val downDiv = when {
+            interactiveFastPath && !isExport -> if (safeRadius > 6f) 4 else 2
+            safeRadius >= 8f -> 3
+            safeRadius >= 3.5f -> 2
+            else -> 1
+        }
+        if (downDiv == 1) {
+            return EffectProcessorCore.fastBoxBlur(src, safeRadius.roundToInt().coerceAtLeast(1), passes = 2)
+        }
+        val dw = (src.width / downDiv).coerceAtLeast(16)
+        val dh = (src.height / downDiv).coerceAtLeast(16)
+        val down = ExportBufferPool.obtainBitmap(dw, dh, clearTransparent = true)
+        val out = ExportBufferPool.obtainBitmap(src.width, src.height, clearTransparent = true)
+        var blurredDown: Bitmap = down
+        try {
+            val p = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+            Canvas(down).drawBitmap(src, null, Rect(0, 0, dw, dh), p)
+            val smallRad = (safeRadius / downDiv).roundToInt().coerceIn(1, 14)
+            blurredDown = EffectProcessorCore.fastBoxBlur(down, smallRad, passes = 2)
+            Canvas(out).drawBitmap(blurredDown, null, Rect(0, 0, src.width, src.height), p)
+            return out
+        } finally {
+            if (blurredDown !== down) ExportBufferPool.releaseBitmap(blurredDown)
+            ExportBufferPool.releaseBitmap(down)
         }
     }
 
@@ -700,7 +935,17 @@ class RenderEngine(
                 }
             }
             LayerType.TEXT -> {
-                drawTextContent(canvas, layer, timeMs, w, h, scaleToProject, paint)
+                drawTextContent(
+                    canvas = canvas,
+                    layer = layer,
+                    timeMs = timeMs,
+                    w = w,
+                    h = h,
+                    scaleToProject = scaleToProject,
+                    basePaint = paint,
+                    interactiveFastPath = interactiveFastPath,
+                    isExport = isExport
+                )
             }
             LayerType.IMAGE -> {
                 if (!isStroke) {
@@ -908,7 +1153,9 @@ class RenderEngine(
         w: Float,
         h: Float,
         scaleToProject: Float,
-        basePaint: Paint
+        basePaint: Paint,
+        interactiveFastPath: Boolean = false,
+        isExport: Boolean = false
     ) {
         // Pro-Grade Text Explosion (Per-Character, Per-Word, Shatter Fragments + Independent After-Blast Flicker)
         val explosionFx = layer.effects.firstOrNull { it.enabled && it.definitionId == "ae_text_explosion" }
@@ -982,7 +1229,9 @@ class RenderEngine(
                 scaleToProject = scaleToProject,
                 baseTrackingEm = combinedTrackingEm,
                 lineMult = lineMult,
-                basePaint = basePaint
+                basePaint = basePaint,
+                interactiveFastPath = interactiveFastPath,
+                isExport = isExport
             )
         } else if (transformFx == null) {
             for (line in lines) {
@@ -1056,7 +1305,9 @@ class RenderEngine(
         scaleToProject: Float,
         baseTrackingEm: Float,
         lineMult: Float,
-        basePaint: Paint
+        basePaint: Paint,
+        interactiveFastPath: Boolean = false,
+        isExport: Boolean = false
     ) {
         // Explicit glyph measurement paint with letterSpacing=0f so horizontal tracking is 100% deterministic
         val glyphMeasurePaint = Paint(tp).apply { letterSpacing = 0f }
@@ -1393,8 +1644,45 @@ class RenderEngine(
                 strokeGlyphPaint.xfermode = if (useDirectionalBlur) null else interXfer
             }
 
-            canvas.save()
             val hasSkew = abs(a.skewDeg) > 0.1f
+            // Volumetric 3D per-character extrusion for 3D Text Layers with Per-Character 3D Flip/Tumble
+            val extrudePerGlyph = use3D && layer.is3D && basePaint.style != Paint.Style.STROKE &&
+                (layer.geometry3D.extrusionDepth.evaluate(timeMs) > 0.5f ||
+                    (layer.geometry3D.bevelStyle != BevelStyle.NONE && layer.geometry3D.bevelDepth.evaluate(timeMs) > 0.5f))
+            if (extrudePerGlyph && fillGlyphPaint.alpha > 0) {
+                val camDist = (-7.5f * scaleToProject).coerceIn(-10.5f, -3.5f)
+                val zScaleBoost = a.scaleZ.coerceIn(0.2f, 12f)
+                val effectiveZ = if (abs(dz) > 0.5f) dz * zScaleBoost else (zScaleBoost - 1f) * 140f * scaleToProject
+                Extrusion3DRenderer.drawExtrudedGlyphSlices(
+                    canvas = canvas,
+                    glyph = u.glyph,
+                    drawX = u.drawX,
+                    baselineY = u.baselineY,
+                    anchorX = u.anchorX,
+                    anchorY = u.anchorY,
+                    basePaint = fillGlyphPaint,
+                    geometry = layer.geometry3D,
+                    frontBaseColor = (a.fillColorOverride ?: baseColor).toInt(),
+                    timeMs = timeMs,
+                    scaleToProject = scaleToProject,
+                    dx = dx,
+                    dy = dy,
+                    dz = effectiveZ,
+                    rotX = a.rotX,
+                    rotY = a.rotY,
+                    rotZ = totalRotZ,
+                    scaleX = a.scaleX,
+                    scaleY = a.scaleY,
+                    skewDeg = a.skewDeg,
+                    skewAxisDeg = a.skewAxisDeg,
+                    opacityMult = a.opacityMult,
+                    camDistUnits = camDist,
+                    interactiveFastPath = interactiveFastPath,
+                    isExport = isExport
+                )
+            }
+
+            canvas.save()
             if (use3D) {
                 camera3D.save()
                 val camDist = (-7.5f * scaleToProject).coerceIn(-10.5f, -3.5f)
@@ -2162,9 +2450,12 @@ class RenderEngine(
                 } else if (td.enablePerChar3D || td.animators.any { it.enabled } || td.pathOptions.pathShape != TextPathShape.NONE || abs(td.letterSpacing) > 0.1f || layer.effects.any { it.enabled && it.definitionId == "text_spacing" }) {
                     pad += 155f * scale
                 }
+                if (layer.is3D) {
+                    pad += (layer.geometry3D.extrusionDepth.evaluate(timeMs) * 0.9f * scale).coerceIn(0f, 140f * scale)
+                }
             }
         }
-        val maxPad = if (deepGlowFx != null || electricSaberFx != null || hasExtremeTextAnim) 520f else 260f
+        val maxPad = if (deepGlowFx != null || electricSaberFx != null || hasExtremeTextAnim) 520f else 280f
         return pad.coerceAtMost(maxPad)
     }
 

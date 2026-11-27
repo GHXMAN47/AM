@@ -14,7 +14,12 @@ data class ResolvedTransform(
     val skewXDeg: Float = 0f,
     val skewYDeg: Float = 0f,
     val velocityX: Float = 0f,
-    val velocityY: Float = 0f
+    val velocityY: Float = 0f,
+    val rotationXDeg: Float = 0f,
+    val rotationYDeg: Float = 0f,
+    val pivotZ: Float = 0f,
+    val perspective: Float = 1200f,
+    val is3D: Boolean = false
 )
 
 data class ActiveCameraState(
@@ -22,20 +27,33 @@ data class ActiveCameraState(
     val camX: Float = 0f,
     val camY: Float = 0f,
     val camZ: Float = 0f,
+    val camRotX: Float = 0f,
+    val camRotY: Float = 0f,
+    val camRotZ: Float = 0f,
     val zoom: Float = 1f,
+    val fovDeg: Float = 50f,
+    val autoOrientToPoi: Boolean = true,
+    val poiX: Float = 0f,
+    val poiY: Float = 0f,
+    val poiZ: Float = 0f,
     val rotationDeg: Float = 0f,
+    val dofEnabled: Boolean = false,
     val focusDistance: Float = 0f,
+    val aperture: Float = 45f,
     val dofBlurStrength: Float = 0f,
     val fogEnabled: Boolean = false,
     val fogColor: Long = 0xFF121218,
     val fogStartDistance: Float = 300f,
     val fogDensity: Float = 0f
-)
+) {
+    val effectiveFocalLength: Float
+        get() = (900f * (50f / fovDeg.coerceIn(15f, 120f))).coerceIn(280f, 3600f)
+}
 
 object RiggingSolver {
 
     /**
-     * Resolves full world transform including parent/Null hierarchy and Cat-7 Move & Transform effects,
+     * Resolves full world transform including 2D & 3D parent/Null hierarchy and Cat-7 Move & Transform effects,
      * with cycle protection so circular parenting never hangs.
      */
     fun resolveWorldTransform(
@@ -61,12 +79,17 @@ object RiggingSolver {
         visited: MutableSet<String>
     ): ResolvedTransform {
         val t = layer.transform
+        val layerIs3D = layer.is3D || layer.type.is3DSceneController()
         var lx = t.posX.evaluate(timeMs)
         var ly = t.posY.evaluate(timeMs)
         val lz = t.posZ.evaluate(timeMs)
         var sx = t.scaleX.evaluate(timeMs).coerceAtLeast(0.01f)
         var sy = t.scaleY.evaluate(timeMs).coerceAtLeast(0.01f)
         var rot = t.rotation.evaluate(timeMs)
+        val rotX = if (layerIs3D) t.rotationX.evaluate(timeMs) else 0f
+        val rotY = if (layerIs3D) t.rotationY.evaluate(timeMs) else 0f
+        val pivotZ = if (layerIs3D) t.pivotZ else 0f
+        val persp = t.perspective.evaluate(timeMs).coerceIn(320f, 4000f)
         val skewX = t.skewX.evaluate(timeMs).coerceIn(-75f, 75f)
         val skewY = t.skewY.evaluate(timeMs).coerceIn(-75f, 75f)
         var op = t.opacity.evaluate(timeMs).coerceIn(0f, 1f)
@@ -162,30 +185,162 @@ object RiggingSolver {
 
         val parentId = layer.parentId
         if (parentId == null || !visited.add(layer.id)) {
-            return ResolvedTransform(lx, ly, lz, sx, sy, rot, op, skewX, skewY)
+            return ResolvedTransform(
+                x = lx,
+                y = ly,
+                z = lz,
+                scaleX = sx,
+                scaleY = sy,
+                rotationDeg = rot,
+                opacity = op,
+                skewXDeg = skewX,
+                skewYDeg = skewY,
+                rotationXDeg = rotX,
+                rotationYDeg = rotY,
+                pivotZ = pivotZ,
+                perspective = persp,
+                is3D = layerIs3D
+            )
         }
-        val parent = layerMap[parentId] ?: return ResolvedTransform(lx, ly, lz, sx, sy, rot, op, skewX, skewY)
+        val parent = layerMap[parentId] ?: return ResolvedTransform(
+            x = lx,
+            y = ly,
+            z = lz,
+            scaleX = sx,
+            scaleY = sy,
+            rotationDeg = rot,
+            opacity = op,
+            skewXDeg = skewX,
+            skewYDeg = skewY,
+            rotationXDeg = rotX,
+            rotationYDeg = rotY,
+            pivotZ = pivotZ,
+            perspective = persp,
+            is3D = layerIs3D
+        )
         val p = resolveAt(parent, layerMap, timeMs, visited)
 
-        val rad = Math.toRadians(p.rotationDeg.toDouble())
-        val cosR = cos(rad).toFloat()
-        val sinR = sin(rad).toFloat()
         val scaledX = lx * p.scaleX
         val scaledY = ly * p.scaleY
-        val worldX = p.x + (scaledX * cosR - scaledY * sinR)
-        val worldY = p.y + (scaledX * sinR + scaledY * cosR)
+        val pScaleZ = (p.scaleX + p.scaleY) * 0.5f
+        val scaledZ = lz * pScaleZ
 
+        // Full 3D Euler parent-child rotation composition (Z roll -> Y yaw -> X pitch)
+        val radZ = Math.toRadians(p.rotationDeg.toDouble())
+        val cosZ = cos(radZ).toFloat()
+        val sinZ = sin(radZ).toFloat()
+        val x1 = scaledX * cosZ - scaledY * sinZ
+        val y1 = scaledX * sinZ + scaledY * cosZ
+        val z1 = scaledZ
+
+        val worldX: Float
+        val worldY: Float
+        val worldZ: Float
+        if (p.is3D && (abs(p.rotationXDeg) > 0.001f || abs(p.rotationYDeg) > 0.001f)) {
+            val radY = Math.toRadians(p.rotationYDeg.toDouble())
+            val cosY = cos(radY).toFloat()
+            val sinY = sin(radY).toFloat()
+            val x2 = x1 * cosY + z1 * sinY
+            val y2 = y1
+            val z2 = -x1 * sinY + z1 * cosY
+
+            val radX = Math.toRadians(p.rotationXDeg.toDouble())
+            val cosX = cos(radX).toFloat()
+            val sinX = sin(radX).toFloat()
+            val x3 = x2
+            val y3 = y2 * cosX - z2 * sinX
+            val z3 = y2 * sinX + z2 * cosX
+
+            worldX = p.x + x3
+            worldY = p.y + y3
+            worldZ = p.z + z3
+        } else {
+            worldX = p.x + x1
+            worldY = p.y + y1
+            worldZ = p.z + z1
+        }
+
+        // Preserve AE rule: 2D visual layers stay 2D unless enabled as 3D (or scene controller),
+        // while 3D layers / Camera / Lights / 3D Nulls inherit full 3D orientation from 3D parents.
+        val childIs3D = layerIs3D
         return ResolvedTransform(
             x = worldX,
             y = worldY,
-            z = p.z + lz,
+            z = worldZ,
             scaleX = sx * p.scaleX,
             scaleY = sy * p.scaleY,
             rotationDeg = rot + p.rotationDeg,
             opacity = op * p.opacity,
             skewXDeg = skewX,
-            skewYDeg = skewY
+            skewYDeg = skewY,
+            rotationXDeg = if (childIs3D) rotX + p.rotationXDeg else 0f,
+            rotationYDeg = if (childIs3D) rotY + p.rotationYDeg else 0f,
+            pivotZ = pivotZ,
+            perspective = persp,
+            is3D = childIs3D
         )
+    }
+
+    /**
+     * After Effects Painter's Algorithm Z-Depth Layer Sorter.
+     *
+     * Contiguous runs of 3D layers (`layer.is3D == true`) are sorted back-to-front by camera-space view Z
+     * (smaller/farther Z renders first; larger/closer Z renders on top). 2D layers preserve their explicit
+     * stack order and stay pinned to screen space, acting as 2D compositing planes separating 3D groups
+     * so Adjustment/Copy-BG layers and 2D backgrounds stay exact.
+     */
+    fun sortRenderLayersByDepth3D(
+        layers: List<LayerNode>,
+        layerMap: Map<String, LayerNode>,
+        timeMs: Long,
+        activeCamera: ActiveCameraState
+    ): List<LayerNode> {
+        val visibleRenderable = layers.filter { layer ->
+            layer.isActiveAt(timeMs) &&
+                layer.type != LayerType.AUDIO &&
+                layer.type != LayerType.NULL_ADJUSTMENT &&
+                layer.type != LayerType.CAMERA &&
+                layer.type != LayerType.LIGHT
+        }
+        if (visibleRenderable.size <= 1 || visibleRenderable.none { it.is3D }) {
+            return visibleRenderable
+        }
+
+        val result = ArrayList<LayerNode>(visibleRenderable.size)
+        var i = 0
+        while (i < visibleRenderable.size) {
+            val cur = visibleRenderable[i]
+            if (!cur.is3D) {
+                result.add(cur)
+                i++
+                continue
+            }
+            // Collect contiguous 3D run (layers with copy_background stay as 2D breakers)
+            val runStart = i
+            while (i < visibleRenderable.size &&
+                visibleRenderable[i].is3D &&
+                visibleRenderable[i].effects.none { it.enabled && it.definitionId == "copy_background" }
+            ) {
+                i++
+            }
+            if (i == runStart) {
+                result.add(visibleRenderable[i])
+                i++
+                continue
+            }
+            if (i - runStart == 1) {
+                result.add(visibleRenderable[runStart])
+            } else {
+                val runWithDepth = (runStart until i).map { idx ->
+                    val l = visibleRenderable[idx]
+                    val w = resolveWorldTransform(l, layerMap, timeMs, computeVelocity = false)
+                    val proj = VirtualCamera3D.project(w, activeCamera)
+                    Triple(l, proj.viewZ, idx)
+                }.sortedWith(compareBy<Triple<LayerNode, Float, Int>> { it.second }.thenBy { it.third })
+                runWithDepth.forEach { result.add(it.first) }
+            }
+        }
+        return result
     }
 
     fun wouldCreateCycle(childId: String, candidateParentId: String?, layers: List<LayerNode>): Boolean {
@@ -211,7 +366,7 @@ object RiggingSolver {
 
 object VirtualCamera3D {
 
-    private const val FOCAL_LENGTH = 900f
+    private const val BASE_FOCAL_LENGTH = 900f
 
     fun resolveActiveCamera(layers: List<LayerNode>, timeMs: Long): ActiveCameraState {
         val layerMap = layers.associateBy { it.id }
@@ -221,15 +376,54 @@ object VirtualCamera3D {
 
         val cd = camLayer.cameraData ?: CameraLayerData()
         val world = RiggingSolver.resolveWorldTransform(camLayer, layerMap, timeMs, computeVelocity = false)
+        val fov = cd.fovDeg.evaluate(timeMs).coerceIn(15f, 120f)
+        val zoom = cd.zoom.evaluate(timeMs).coerceIn(0.25f, 4.0f)
+        val focal = (BASE_FOCAL_LENGTH * (50f / fov)).coerceIn(280f, 3600f)
+
+        val poiX = cd.poiX.evaluate(timeMs)
+        val poiY = cd.poiY.evaluate(timeMs)
+        val poiZ = cd.poiZ.evaluate(timeMs)
+
+        // Auto-Orient toward Point of Interest (POI) when enabled:
+        // Camera eye sits at (camX, camY, camZ + focal) looking along -Z toward (poiX, poiY, poiZ).
+        var autoPitchDeg = 0f
+        var autoYawDeg = 0f
+        if (cd.autoOrientToPoi) {
+            val toX = poiX - world.x
+            val toY = poiY - world.y
+            val forwardDist = ((world.z + focal) - poiZ).coerceAtLeast(120f)
+            autoYawDeg = Math.toDegrees(atan2(toX.toDouble(), forwardDist.toDouble())).toFloat().coerceIn(-82f, 82f)
+            val horizDist = sqrt(toX * toX + forwardDist * forwardDist).coerceAtLeast(120f)
+            autoPitchDeg = Math.toDegrees(atan2(toY.toDouble(), horizDist.toDouble())).toFloat().coerceIn(-75f, 75f)
+        }
+
+        val totalRotX = world.rotationXDeg + autoPitchDeg
+        val totalRotY = world.rotationYDeg + autoYawDeg
+        val totalRotZ = world.rotationDeg
+
+        val apertureVal = cd.aperture.evaluate(timeMs).coerceIn(0f, 100f)
+        val legacyBlur = cd.dofBlur.evaluate(timeMs).coerceIn(0f, 35f)
+        val effectiveDofEnabled = cd.dofEnabled || legacyBlur > 0.5f
+
         return ActiveCameraState(
             enabled = true,
             camX = world.x,
             camY = world.y,
             camZ = world.z,
-            zoom = cd.zoom.evaluate(timeMs).coerceIn(0.25f, 4.0f),
-            rotationDeg = world.rotationDeg,
+            camRotX = totalRotX,
+            camRotY = totalRotY,
+            camRotZ = totalRotZ,
+            zoom = zoom,
+            fovDeg = fov,
+            autoOrientToPoi = cd.autoOrientToPoi,
+            poiX = poiX,
+            poiY = poiY,
+            poiZ = poiZ,
+            rotationDeg = totalRotZ,
+            dofEnabled = effectiveDofEnabled,
             focusDistance = cd.focusDistance.evaluate(timeMs),
-            dofBlurStrength = cd.dofBlur.evaluate(timeMs).coerceIn(0f, 35f),
+            aperture = apertureVal,
+            dofBlurStrength = legacyBlur,
             fogEnabled = cd.fogEnabled,
             fogColor = cd.fogColor,
             fogStartDistance = cd.fogStartDistance.evaluate(timeMs).coerceAtLeast(10f),
@@ -243,41 +437,90 @@ object VirtualCamera3D {
         val perspectiveScale: Float,
         val rotationDelta: Float,
         val dofBlurRadius: Float,
-        val fogFactor: Float
+        val fogFactor: Float,
+        val rotXDelta: Float = 0f,
+        val rotYDelta: Float = 0f,
+        val viewZ: Float = 0f
     )
 
     fun project(world: ResolvedTransform, cam: ActiveCameraState): CameraProjection {
+        // 2D layers always stay pinned to screen space even when a 3D Virtual Camera moves, zooms, or rotates!
+        if (!world.is3D) {
+            return CameraProjection(
+                screenX = world.x,
+                screenY = world.y,
+                perspectiveScale = 1f,
+                rotationDelta = 0f,
+                dofBlurRadius = 0f,
+                fogFactor = 0f,
+                rotXDelta = 0f,
+                rotYDelta = 0f,
+                viewZ = world.z
+            )
+        }
+
         if (!cam.enabled) {
-            val zScale = (FOCAL_LENGTH / (FOCAL_LENGTH - world.z).coerceAtLeast(140f)).coerceIn(0.2f, 4.5f)
+            val zScale = (BASE_FOCAL_LENGTH / (BASE_FOCAL_LENGTH - world.z).coerceAtLeast(140f)).coerceIn(0.2f, 4.5f)
             return CameraProjection(
                 screenX = world.x * zScale,
                 screenY = world.y * zScale,
                 perspectiveScale = zScale,
                 rotationDelta = 0f,
                 dofBlurRadius = 0f,
-                fogFactor = 0f
+                fogFactor = 0f,
+                rotXDelta = 0f,
+                rotYDelta = 0f,
+                viewZ = world.z
             )
         }
 
-        val relZ = world.z - cam.camZ
-        val persp = (FOCAL_LENGTH / (FOCAL_LENGTH - relZ).coerceAtLeast(160f)).coerceIn(0.18f, 4.5f)
-        val totalScale = persp * cam.zoom
-
-        // Translate relative to camera and apply inverse camera rotation
+        val focal = cam.effectiveFocalLength
+        // Translate world point relative to camera position
         val dx = world.x - cam.camX
         val dy = world.y - cam.camY
-        val invRad = Math.toRadians(-cam.rotationDeg.toDouble())
-        val rx = (dx * cos(invRad) - dy * sin(invRad)).toFloat() * totalScale
-        val ry = (dx * sin(invRad) + dy * cos(invRad)).toFloat() * totalScale
+        val dz = world.z - cam.camZ
 
-        // Depth of Field blur radius based on distance from focus plane
-        val focusDelta = abs(relZ - cam.focusDistance)
-        val dofRadius = if (cam.dofBlurStrength > 0.5f && focusDelta > 25f) {
-            ((focusDelta - 25f) / 260f * cam.dofBlurStrength).coerceIn(0f, 24f)
+        // Apply inverse 3D camera rotation (inverse X -> inverse Y -> inverse Z) to transform into camera view space
+        val invX = Math.toRadians(-cam.camRotX.toDouble())
+        val cosX = cos(invX).toFloat()
+        val sinX = sin(invX).toFloat()
+        val x1 = dx
+        val y1 = dy * cosX - dz * sinX
+        val z1 = dy * sinX + dz * cosX
+
+        val invY = Math.toRadians(-cam.camRotY.toDouble())
+        val cosY = cos(invY).toFloat()
+        val sinY = sin(invY).toFloat()
+        val x2 = x1 * cosY + z1 * sinY
+        val y2 = y1
+        val z2 = -x1 * sinY + z1 * cosY
+
+        val invZ = Math.toRadians(-cam.camRotZ.toDouble())
+        val cosZ = cos(invZ).toFloat()
+        val sinZ = sin(invZ).toFloat()
+        val vx = x2 * cosZ - y2 * sinZ
+        val vy = x2 * sinZ + y2 * cosZ
+        val vz = z2
+
+        // Perspective foreshortening using camera FOV-derived focal length + Zoom
+        val denom = (focal - vz).coerceAtLeast(160f)
+        val persp = (focal / denom).coerceIn(0.18f, 4.8f)
+        val totalScale = (persp * cam.zoom).coerceIn(0.12f, 6.0f)
+
+        val screenX = vx * totalScale
+        val screenY = vy * totalScale
+
+        // Depth of Field (DOF): layers at Focus Distance Z stay tack-sharp; foreground & background blur naturally
+        val focusDelta = abs(vz - cam.focusDistance)
+        val effectiveApertureBlur = if (cam.dofEnabled) {
+            max(cam.aperture * 0.28f, cam.dofBlurStrength)
+        } else 0f
+        val dofRadius = if (cam.dofEnabled && effectiveApertureBlur > 0.5f && focusDelta > 20f) {
+            ((focusDelta - 20f) / 210f * effectiveApertureBlur).coerceIn(0f, 26f)
         } else 0f
 
-        // Atmospheric fog factor for layers farther than fogStartDistance (negative relZ)
-        val depthBehind = (-relZ).coerceAtLeast(0f)
+        // Atmospheric fog factor for 3D layers farther behind camera focus
+        val depthBehind = (-vz).coerceAtLeast(0f)
         val fogFactor = if (cam.fogEnabled && depthBehind > cam.fogStartDistance * 0.25f) {
             val norm = ((depthBehind - cam.fogStartDistance * 0.25f) / cam.fogStartDistance.coerceAtLeast(60f))
                 .coerceIn(0f, 1.5f)
@@ -285,12 +528,15 @@ object VirtualCamera3D {
         } else 0f
 
         return CameraProjection(
-            screenX = rx,
-            screenY = ry,
+            screenX = screenX,
+            screenY = screenY,
             perspectiveScale = totalScale,
-            rotationDelta = -cam.rotationDeg,
+            rotationDelta = -cam.camRotZ,
             dofBlurRadius = dofRadius,
-            fogFactor = fogFactor
+            fogFactor = fogFactor,
+            rotXDelta = -cam.camRotX,
+            rotYDelta = -cam.camRotY,
+            viewZ = vz
         )
     }
 }

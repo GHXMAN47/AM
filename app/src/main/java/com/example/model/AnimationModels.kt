@@ -309,9 +309,13 @@ data class TransformData(
     val posZ: AnimatedProperty = AnimatedProperty(0f), // 3D depth (+ closer, - farther)
     val pivotX: Float = 0f,
     val pivotY: Float = 0f,
+    val pivotZ: Float = 0f, // 3D Anchor Point Z in project px
     val scaleX: AnimatedProperty = AnimatedProperty(1f),
     val scaleY: AnimatedProperty = AnimatedProperty(1f),
-    val rotation: AnimatedProperty = AnimatedProperty(0f), // Degrees
+    val rotation: AnimatedProperty = AnimatedProperty(0f), // Degrees (2D Rotation / 3D Rotation Z Roll)
+    val rotationX: AnimatedProperty = AnimatedProperty(0f), // 3D Rotation X (Pitch) in degrees
+    val rotationY: AnimatedProperty = AnimatedProperty(0f), // 3D Rotation Y (Yaw) in degrees
+    val perspective: AnimatedProperty = AnimatedProperty(1200f), // 3D Perspective / FOV focal distance px
     val skewX: AnimatedProperty = AnimatedProperty(0f),    // Degrees (-75..75)
     val skewY: AnimatedProperty = AnimatedProperty(0f),    // Degrees (-75..75)
     val opacity: AnimatedProperty = AnimatedProperty(1f), // 0f..1f
@@ -324,6 +328,9 @@ data class TransformData(
         scaleX.keyframes.forEach { add(it.timeMs) }
         scaleY.keyframes.forEach { add(it.timeMs) }
         rotation.keyframes.forEach { add(it.timeMs) }
+        rotationX.keyframes.forEach { add(it.timeMs) }
+        rotationY.keyframes.forEach { add(it.timeMs) }
+        perspective.keyframes.forEach { add(it.timeMs) }
         skewX.keyframes.forEach { add(it.timeMs) }
         skewY.keyframes.forEach { add(it.timeMs) }
         opacity.keyframes.forEach { add(it.timeMs) }

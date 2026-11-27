@@ -144,6 +144,8 @@ object ProjectSerializer {
         put("shapePreset", l.shapePreset.name)
         put("cornerRadius", l.cornerRadius.toDouble())
         put("groupMaskMode", l.groupMaskMode.name)
+        put("is3D", l.is3D)
+        put("geometry3D", encodeGeometry3D(l.geometry3D))
         l.vectorData?.let { vd ->
             put("vectorData", JSONObject().apply {
                 put("closed", vd.closed)
@@ -197,12 +199,32 @@ object ProjectSerializer {
             put("cameraData", JSONObject().apply {
                 put("active", cd.active)
                 put("zoom", encodeAnimProp(cd.zoom))
+                put("fovDeg", encodeAnimProp(cd.fovDeg))
+                put("autoOrientToPoi", cd.autoOrientToPoi)
+                put("poiX", encodeAnimProp(cd.poiX))
+                put("poiY", encodeAnimProp(cd.poiY))
+                put("poiZ", encodeAnimProp(cd.poiZ))
+                put("dofEnabled", cd.dofEnabled)
                 put("focusDistance", encodeAnimProp(cd.focusDistance))
+                put("aperture", encodeAnimProp(cd.aperture))
                 put("dofBlur", encodeAnimProp(cd.dofBlur))
                 put("fogEnabled", cd.fogEnabled)
                 put("fogColor", cd.fogColor)
                 put("fogStartDistance", encodeAnimProp(cd.fogStartDistance))
                 put("fogDensity", encodeAnimProp(cd.fogDensity))
+            })
+        }
+        l.lightData?.let { ld ->
+            put("lightData", JSONObject().apply {
+                put("lightType", ld.lightType.name)
+                put("color", ld.color)
+                put("intensity", encodeAnimProp(ld.intensity))
+                put("coneAngle", encodeAnimProp(ld.coneAngle))
+                put("coneFeather", encodeAnimProp(ld.coneFeather))
+                put("castShadows", ld.castShadows)
+                put("shadowDarkness", encodeAnimProp(ld.shadowDarkness))
+                put("shadowDiffusion", encodeAnimProp(ld.shadowDiffusion))
+                put("falloffDistance", ld.falloffDistance.toDouble())
             })
         }
         l.mediaData?.let { md ->
@@ -330,15 +352,37 @@ object ProjectSerializer {
             )
         }
         val cd = o.optJSONObject("cameraData")?.let { c ->
+            val decodedDofBlur = decodeAnimProp(c.optJSONObject("dofBlur"), 0f)
+            val hasExplicitDofEnabled = c.has("dofEnabled")
             CameraLayerData(
                 active = c.optBoolean("active", true),
                 zoom = decodeAnimProp(c.optJSONObject("zoom"), 1f),
+                fovDeg = decodeAnimProp(c.optJSONObject("fovDeg"), 50f),
+                autoOrientToPoi = c.optBoolean("autoOrientToPoi", true),
+                poiX = decodeAnimProp(c.optJSONObject("poiX"), 0f),
+                poiY = decodeAnimProp(c.optJSONObject("poiY"), 0f),
+                poiZ = decodeAnimProp(c.optJSONObject("poiZ"), 0f),
+                dofEnabled = if (hasExplicitDofEnabled) c.optBoolean("dofEnabled", false) else (decodedDofBlur.baseValue > 0.5f || decodedDofBlur.keyframes.isNotEmpty()),
                 focusDistance = decodeAnimProp(c.optJSONObject("focusDistance"), 0f),
-                dofBlur = decodeAnimProp(c.optJSONObject("dofBlur"), 0f),
+                aperture = decodeAnimProp(c.optJSONObject("aperture"), 45f),
+                dofBlur = decodedDofBlur,
                 fogEnabled = c.optBoolean("fogEnabled", false),
                 fogColor = c.optLong("fogColor", 0xFF121218),
                 fogStartDistance = decodeAnimProp(c.optJSONObject("fogStartDistance"), 300f),
                 fogDensity = decodeAnimProp(c.optJSONObject("fogDensity"), 0.45f)
+            )
+        }
+        val ld = o.optJSONObject("lightData")?.let { l ->
+            LightLayerData(
+                lightType = enumOrDefault(l.optString("lightType"), LightType.POINT),
+                color = l.optLong("color", 0xFFFFFFFF),
+                intensity = decodeAnimProp(l.optJSONObject("intensity"), 120f),
+                coneAngle = decodeAnimProp(l.optJSONObject("coneAngle"), 60f),
+                coneFeather = decodeAnimProp(l.optJSONObject("coneFeather"), 50f),
+                castShadows = l.optBoolean("castShadows", false),
+                shadowDarkness = decodeAnimProp(l.optJSONObject("shadowDarkness"), 65f),
+                shadowDiffusion = decodeAnimProp(l.optJSONObject("shadowDiffusion"), 16f),
+                falloffDistance = l.optDouble("falloffDistance", 1600.0).toFloat().coerceAtLeast(100f)
             )
         }
         val md = o.optJSONObject("mediaData")?.let { m ->
@@ -454,10 +498,40 @@ object ProjectSerializer {
             vectorData = vd,
             textData = td,
             cameraData = cd,
+            lightData = ld,
             mediaData = md,
             groupMaskMode = enumOrDefault(o.optString("groupMaskMode"), GroupMaskMode.NONE),
             children = children,
-            effects = effects
+            effects = effects,
+            is3D = o.optBoolean("is3D", false),
+            geometry3D = decodeGeometry3D(o.optJSONObject("geometry3D"))
+        )
+    }
+
+    private fun encodeGeometry3D(g: Geometry3DData) = JSONObject().apply {
+        put("extrusionDepth", encodeAnimProp(g.extrusionDepth))
+        put("bevelStyle", g.bevelStyle.name)
+        put("bevelDepth", encodeAnimProp(g.bevelDepth))
+        put("bevelColor", g.bevelColor)
+        put("sideColor", g.sideColor)
+        put("useCustomSideColor", g.useCustomSideColor)
+        put("metallicShine", g.metallicShine.toDouble())
+        put("ambientShading", g.ambientShading.toDouble())
+        put("lightAngleDeg", g.lightAngleDeg.toDouble())
+    }
+
+    private fun decodeGeometry3D(o: JSONObject?): Geometry3DData {
+        if (o == null) return Geometry3DData()
+        return Geometry3DData(
+            extrusionDepth = decodeAnimProp(o.optJSONObject("extrusionDepth"), 0f),
+            bevelStyle = enumOrDefault(o.optString("bevelStyle"), BevelStyle.NONE),
+            bevelDepth = decodeAnimProp(o.optJSONObject("bevelDepth"), 0f),
+            bevelColor = o.optLong("bevelColor", 0xFFE2E8F0),
+            sideColor = o.optLong("sideColor", 0xFF283044),
+            useCustomSideColor = o.optBoolean("useCustomSideColor", true),
+            metallicShine = o.optDouble("metallicShine", 0.55).toFloat().coerceIn(0f, 1f),
+            ambientShading = o.optDouble("ambientShading", 0.65).toFloat().coerceIn(0f, 1f),
+            lightAngleDeg = o.optDouble("lightAngleDeg", 42.0).toFloat().coerceIn(-180f, 180f)
         )
     }
 
@@ -467,9 +541,13 @@ object ProjectSerializer {
         put("posZ", encodeAnimProp(t.posZ))
         put("pivotX", t.pivotX.toDouble())
         put("pivotY", t.pivotY.toDouble())
+        put("pivotZ", t.pivotZ.toDouble())
         put("scaleX", encodeAnimProp(t.scaleX))
         put("scaleY", encodeAnimProp(t.scaleY))
         put("rotation", encodeAnimProp(t.rotation))
+        put("rotationX", encodeAnimProp(t.rotationX))
+        put("rotationY", encodeAnimProp(t.rotationY))
+        put("perspective", encodeAnimProp(t.perspective))
         put("skewX", encodeAnimProp(t.skewX))
         put("skewY", encodeAnimProp(t.skewY))
         put("opacity", encodeAnimProp(t.opacity))
@@ -484,9 +562,13 @@ object ProjectSerializer {
             posZ = decodeAnimProp(o.optJSONObject("posZ"), 0f),
             pivotX = o.optDouble("pivotX", 0.0).toFloat(),
             pivotY = o.optDouble("pivotY", 0.0).toFloat(),
+            pivotZ = o.optDouble("pivotZ", 0.0).toFloat(),
             scaleX = decodeAnimProp(o.optJSONObject("scaleX"), 1f),
             scaleY = decodeAnimProp(o.optJSONObject("scaleY"), 1f),
             rotation = decodeAnimProp(o.optJSONObject("rotation"), 0f),
+            rotationX = decodeAnimProp(o.optJSONObject("rotationX"), 0f),
+            rotationY = decodeAnimProp(o.optJSONObject("rotationY"), 0f),
+            perspective = decodeAnimProp(o.optJSONObject("perspective"), 1200f),
             skewX = decodeAnimProp(o.optJSONObject("skewX"), 0f),
             skewY = decodeAnimProp(o.optJSONObject("skewY"), 0f),
             opacity = decodeAnimProp(o.optJSONObject("opacity"), 1f),

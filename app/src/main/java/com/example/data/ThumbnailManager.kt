@@ -42,7 +42,7 @@ object ThumbnailManager {
         preferredTimeMs: Long? = null,
         useCamera: Boolean = true
     ): String? = withContext(Dispatchers.Default) {
-        val visualLayers = project.layers.filter { it.visible && it.type != LayerType.AUDIO && it.type != LayerType.CAMERA && it.type != LayerType.NULL_ADJUSTMENT }
+        val visualLayers = project.layers.filter { it.visible && it.type != LayerType.AUDIO && it.type != LayerType.CAMERA && it.type != LayerType.NULL_ADJUSTMENT && it.type != LayerType.LIGHT }
         val sampleTimeMs = when {
             preferredTimeMs != null && visualLayers.any { it.isActiveAt(preferredTimeMs) } -> preferredTimeMs
             visualLayers.isNotEmpty() -> {

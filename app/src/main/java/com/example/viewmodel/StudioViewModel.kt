@@ -412,7 +412,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         params: CcPresetParams
     ): Project {
         val visualTarget = project.layers.firstOrNull {
-            it.id == selectedLayerId && it.type != LayerType.AUDIO && it.type != LayerType.CAMERA && it.type != LayerType.NULL_ADJUSTMENT
+            it.id == selectedLayerId && it.type != LayerType.AUDIO && it.type != LayerType.CAMERA && it.type != LayerType.NULL_ADJUSTMENT && it.type != LayerType.LIGHT
         } ?: project.layers.firstOrNull {
             it.type == LayerType.VIDEO || it.type == LayerType.IMAGE || it.type == LayerType.SHAPE || it.type == LayerType.TEXT
         } ?: return project
@@ -1460,10 +1460,13 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             )
         } else {
             LayerNode(
-                name = "Null Rig ${proj.layers.count { it.type == LayerType.NULL_ADJUSTMENT } + 1}",
+                name = "3D Null ${proj.layers.count { it.type == LayerType.NULL_ADJUSTMENT } + 1}",
                 type = LayerType.NULL_ADJUSTMENT,
                 startTimeMs = start,
-                endTimeMs = spanEnd
+                endTimeMs = spanEnd,
+                baseWidth = 180f,
+                baseHeight = 180f,
+                is3D = true
             )
         }
         insertLayer(layer)
@@ -1472,11 +1475,39 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     fun addCameraLayer() {
         val proj = _uiState.value.activeProject ?: return
         val layer = LayerNode(
-            name = "Camera ${proj.layers.count { it.type == LayerType.CAMERA } + 1}",
+            name = "3D Camera ${proj.layers.count { it.type == LayerType.CAMERA } + 1}",
             type = LayerType.CAMERA,
             startTimeMs = 0L,
             endTimeMs = proj.effectiveDurationMs,
-            cameraData = CameraLayerData(active = true)
+            is3D = true,
+            cameraData = CameraLayerData(active = true, autoOrientToPoi = true)
+        )
+        insertLayer(layer)
+    }
+
+    fun addLightLayer(lightType: LightType = LightType.POINT) {
+        val proj = _uiState.value.activeProject ?: return
+        val spanEnd = max(proj.effectiveDurationMs, _uiState.value.playheadMs.coerceAtLeast(0L) + 4000L)
+        val idx = proj.layers.count { it.type == LayerType.LIGHT } + 1
+        val layer = LayerNode(
+            name = "3D Light $idx",
+            type = LayerType.LIGHT,
+            startTimeMs = 0L,
+            endTimeMs = spanEnd,
+            baseWidth = 140f,
+            baseHeight = 140f,
+            is3D = true,
+            transform = TransformData(
+                posX = AnimatedProperty(-220f),
+                posY = AnimatedProperty(-260f),
+                posZ = AnimatedProperty(380f)
+            ),
+            lightData = LightLayerData(
+                lightType = lightType,
+                color = 0xFFFFFFFF,
+                intensity = AnimatedProperty(120f),
+                castShadows = lightType != LightType.AMBIENT
+            )
         )
         insertLayer(layer)
     }
@@ -1603,6 +1634,16 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         mutateCurrentLayers { list ->
             list.map { if (it.id == layerId) it.copy(visible = !it.visible) else it }
         }
+    }
+
+    fun toggleLayer3D(layerId: String) {
+        val current = _uiState.value.currentTimelineLayers.firstOrNull { it.id == layerId } ?: return
+        if (!current.type.supports3DLayer()) return
+        val next3D = !current.is3D
+        mutateCurrentLayers { list ->
+            list.map { if (it.id == layerId) it.copy(is3D = next3D) else it }
+        }
+        showSnackbar(if (next3D) "3D Layer ON: \"${current.name}\"" else "3D Layer OFF: \"${current.name}\"")
     }
 
     fun toggleLayerLocked(layerId: String) {

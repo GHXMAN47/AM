@@ -667,6 +667,7 @@ fun EditorWorkspaceScreen(
             onAddNull = { viewModel.addNullOrAdjustmentLayer(false) },
             onAddAdjustment = { viewModel.addNullOrAdjustmentLayer(true) },
             onAddCamera = { viewModel.addCameraLayer() },
+            onAddLight = { viewModel.addLightLayer() },
             onInsertElement = { viewModel.insertSavedElement(it) },
             onInsertTemplate = { idx -> viewModel.insertTemplateIntoActiveProject(idx) }
         )
@@ -1708,7 +1709,7 @@ private fun hitTestLayerAtPoint(
     // Test top-most rendered layer first
     for (layer in project.layers.asReversed()) {
         if (!layer.visible || !layer.isActiveAt(playheadMs)) continue
-        if (layer.type == LayerType.AUDIO || layer.type == LayerType.CAMERA) continue
+        if (layer.type == LayerType.AUDIO || layer.type == LayerType.CAMERA || layer.type == LayerType.LIGHT || layer.type == LayerType.NULL_ADJUSTMENT) continue
         val world = RiggingSolver.resolveWorldTransform(layer, layerMap, playheadMs, computeVelocity = false)
         val proj = VirtualCamera3D.project(world, activeCam)
         val totalRotDeg = world.rotationDeg + proj.rotationDelta
@@ -1766,7 +1767,7 @@ private fun SelectedLayerBoundingBoxOverlay(
     val otherVisibleLayerRects = remember(project.layers, layer.id, playheadMs, vpWPx, vpHPx, activeCam) {
         project.layers.mapNotNull { other ->
             if (other.id == layer.id || !other.visible || !other.isActiveAt(playheadMs)) return@mapNotNull null
-            if (other.type == LayerType.AUDIO || other.type == LayerType.CAMERA || other.type == LayerType.NULL_ADJUSTMENT) {
+            if (other.type == LayerType.AUDIO || other.type == LayerType.CAMERA || other.type == LayerType.NULL_ADJUSTMENT || other.type == LayerType.LIGHT) {
                 return@mapNotNull null
             }
             val ow = RiggingSolver.resolveWorldTransform(other, layerMap, playheadMs, computeVelocity = false)
@@ -2016,40 +2017,121 @@ private fun SelectedLayerBoundingBoxOverlay(
             translate(cx, cy)
             rotate(totalRotDeg, Offset.Zero)
         }) {
-            // Refined 1.5dp Pro Studio Bounding Box
-            drawRect(
-                color = EmeraldAccent,
-                topLeft = Offset(-halfW, -halfH),
-                size = Size(halfW * 2f, halfH * 2f),
-                style = Stroke(width = 1.5.dp.toPx())
-            )
-            // Rotation stem + knob
-            drawLine(
-                color = EmeraldAccent,
-                start = Offset(0f, -halfH),
-                end = Offset(0f, -halfH - 24f),
-                strokeWidth = 1.5.dp.toPx()
-            )
-            drawCircle(color = EmeraldAccent, radius = 5.5.dp.toPx(), center = Offset(0f, -halfH - 28f))
-            drawCircle(color = StudioBackground, radius = 2.5.dp.toPx(), center = Offset(0f, -halfH - 28f))
+            when (layer.type) {
+                LayerType.NULL_ADJUSTMENT -> {
+                    // Preview-only 3D Null Object Wireframe Cube & X/Y/Z Axis Rig Gizmo (never rendered into export!)
+                    val boxW = halfW.coerceIn(28f, 120f)
+                    val boxH = halfH.coerceIn(28f, 120f)
+                    val depthDx = boxW * 0.24f
+                    val depthDy = -boxH * 0.24f
+                    val dashEffect = androidx.compose.ui.graphics.PathEffect.dashPathEffect(floatArrayOf(10f, 7f), 0f)
 
-            // 4 Crisp Corner Scale Handles
-            val corners = listOf(
-                Offset(-halfW, -halfH),
-                Offset(halfW, -halfH),
-                Offset(halfW, halfH),
-                Offset(-halfW, halfH)
-            )
-            val handleR = 5.dp.toPx()
-            corners.forEach { corner ->
-                drawCircle(color = Color.White, radius = handleR, center = corner)
-                drawCircle(color = EmeraldAccent, radius = handleR, center = corner, style = Stroke(width = 1.5.dp.toPx()))
+                    // Back 3D wireframe face
+                    drawRect(
+                        color = TrackNullColor.copy(alpha = 0.42f),
+                        topLeft = Offset(-boxW + depthDx, -boxH + depthDy),
+                        size = Size(boxW * 2f, boxH * 2f),
+                        style = Stroke(width = 1.2.dp.toPx(), pathEffect = dashEffect)
+                    )
+                    // 4 depth struts connecting front & back faces of the 3D Null wireframe
+                    val frontCorners = listOf(
+                        Offset(-boxW, -boxH), Offset(boxW, -boxH),
+                        Offset(boxW, boxH), Offset(-boxW, boxH)
+                    )
+                    frontCorners.forEach { fc ->
+                        drawLine(
+                            color = TrackNullColor.copy(alpha = 0.45f),
+                            start = fc,
+                            end = Offset(fc.x + depthDx, fc.y + depthDy),
+                            strokeWidth = 1.dp.toPx()
+                        )
+                    }
+                    // Front dashed wireframe outline
+                    drawRect(
+                        color = TrackNullColor,
+                        topLeft = Offset(-boxW, -boxH),
+                        size = Size(boxW * 2f, boxH * 2f),
+                        style = Stroke(width = 1.6.dp.toPx(), pathEffect = dashEffect)
+                    )
+                    // Crisp RGB 3D Axis Triad (X = Red, Y = Emerald, Z = Cyan)
+                    val axisLen = kotlin.math.min(boxW, boxH) * 0.65f
+                    drawLine(Color(0xFFFF5252), Offset.Zero, Offset(axisLen, 0f), 2.dp.toPx())
+                    drawLine(EmeraldAccent, Offset.Zero, Offset(0f, -axisLen), 2.dp.toPx())
+                    drawLine(TrackNullColor, Offset.Zero, Offset(depthDx * 1.4f, depthDy * 1.4f), 2.dp.toPx())
+                    drawCircle(color = Color.White, radius = 4.dp.toPx(), center = Offset.Zero)
+                    drawCircle(color = TrackNullColor, radius = 4.dp.toPx(), center = Offset.Zero, style = Stroke(width = 1.5.dp.toPx()))
+                }
+                LayerType.LIGHT -> {
+                    // Preview-only 3D Light Gizmo (Sunburst + Spot Cone indicator, never rendered into export!)
+                    val ld = layer.lightData ?: LightLayerData()
+                    val gizmoColor = Color(ld.color.toInt()).let {
+                        if (it.red + it.green + it.blue < 0.4f) TrackLightColor else it
+                    }
+                    val coreR = 12.dp.toPx()
+                    val rayIn = 17.dp.toPx()
+                    val rayOut = 26.dp.toPx()
+                    drawCircle(color = gizmoColor.copy(alpha = 0.22f), radius = rayOut, center = Offset.Zero)
+                    drawCircle(color = gizmoColor, radius = coreR, center = Offset.Zero, style = Stroke(width = 2.dp.toPx()))
+                    drawCircle(color = gizmoColor, radius = 4.dp.toPx(), center = Offset.Zero)
+                    for (k in 0 until 8) {
+                        val a = k * (Math.PI / 4.0)
+                        val ca = cos(a).toFloat()
+                        val sa = sin(a).toFloat()
+                        drawLine(
+                            color = gizmoColor,
+                            start = Offset(ca * rayIn, sa * rayIn),
+                            end = Offset(ca * rayOut, sa * rayOut),
+                            strokeWidth = 1.8.dp.toPx()
+                        )
+                    }
+                    if (ld.lightType == LightType.SPOT) {
+                        val coneHalf = Math.toRadians((ld.coneAngle.evaluate(playheadMs).coerceIn(10f, 150f) * 0.5f).toDouble())
+                        val coneLen = 78.dp.toPx()
+                        val dash = androidx.compose.ui.graphics.PathEffect.dashPathEffect(floatArrayOf(8f, 6f), 0f)
+                        val leftEnd = Offset(-sin(coneHalf).toFloat() * coneLen, cos(coneHalf).toFloat() * coneLen)
+                        val rightEnd = Offset(sin(coneHalf).toFloat() * coneLen, cos(coneHalf).toFloat() * coneLen)
+                        drawLine(gizmoColor.copy(alpha = 0.75f), Offset.Zero, leftEnd, 1.4.dp.toPx(), pathEffect = dash)
+                        drawLine(gizmoColor.copy(alpha = 0.75f), Offset.Zero, rightEnd, 1.4.dp.toPx(), pathEffect = dash)
+                        drawLine(gizmoColor.copy(alpha = 0.45f), leftEnd, rightEnd, 1.1.dp.toPx(), pathEffect = dash)
+                    }
+                }
+                else -> {
+                    // Refined 1.5dp Pro Studio Bounding Box
+                    drawRect(
+                        color = EmeraldAccent,
+                        topLeft = Offset(-halfW, -halfH),
+                        size = Size(halfW * 2f, halfH * 2f),
+                        style = Stroke(width = 1.5.dp.toPx())
+                    )
+                    // Rotation stem + knob
+                    drawLine(
+                        color = EmeraldAccent,
+                        start = Offset(0f, -halfH),
+                        end = Offset(0f, -halfH - 24f),
+                        strokeWidth = 1.5.dp.toPx()
+                    )
+                    drawCircle(color = EmeraldAccent, radius = 5.5.dp.toPx(), center = Offset(0f, -halfH - 28f))
+                    drawCircle(color = StudioBackground, radius = 2.5.dp.toPx(), center = Offset(0f, -halfH - 28f))
+
+                    // 4 Crisp Corner Scale Handles
+                    val corners = listOf(
+                        Offset(-halfW, -halfH),
+                        Offset(halfW, -halfH),
+                        Offset(halfW, halfH),
+                        Offset(-halfW, halfH)
+                    )
+                    val handleR = 5.dp.toPx()
+                    corners.forEach { corner ->
+                        drawCircle(color = Color.White, radius = handleR, center = corner)
+                        drawCircle(color = EmeraldAccent, radius = handleR, center = corner, style = Stroke(width = 1.5.dp.toPx()))
+                    }
+
+                    // Center pivot crosshair
+                    val ch = 5.dp.toPx()
+                    drawLine(EmeraldAccent.copy(alpha = 0.85f), Offset(-ch, 0f), Offset(ch, 0f), 1.3.dp.toPx())
+                    drawLine(EmeraldAccent.copy(alpha = 0.85f), Offset(0f, -ch), Offset(0f, ch), 1.3.dp.toPx())
+                }
             }
-
-            // Center pivot crosshair
-            val ch = 5.dp.toPx()
-            drawLine(EmeraldAccent.copy(alpha = 0.85f), Offset(-ch, 0f), Offset(ch, 0f), 1.3.dp.toPx())
-            drawLine(EmeraldAccent.copy(alpha = 0.85f), Offset(0f, -ch), Offset(0f, ch), 1.3.dp.toPx())
         }
     }
 }
@@ -2604,7 +2686,7 @@ private fun MultiLayerTimelinePanel(
     state: StudioUiState,
     viewModel: StudioViewModel
 ) {
-    val eyeGutterW = 58.dp
+    val eyeGutterW = 88.dp
     val rulerHeightDp = 34.dp
     val trackRowHeightDp = 46.dp
     val durationMs = project.effectiveDurationMs.coerceAtLeast(ProjectDuration.MIN_PROJECT_DURATION_MS)
@@ -2700,23 +2782,45 @@ private fun MultiLayerTimelinePanel(
                 .background(Color(0xFF0E0E14))
                 .border(0.5.dp, StudioOutlineSubtle)
         ) {
-            // Top corner quick toggle between Eye Visibility and Multi-Select Checkboxes
-            Box(
+            // Top corner quick toggle between Eye Visibility and Multi-Select Checkboxes + AE 3D Cube column header
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(rulerHeightDp)
                     .background(if (showCheckboxes) EmeraldAccentContainer else Color(0xFF111119))
                     .border(0.5.dp, if (showCheckboxes) EmeraldAccent else StudioOutlineSubtle)
-                    .clickable { viewModel.toggleMultiSelect() }
-                    .testTag("gutter_multi_select_toggle"),
-                contentAlignment = Alignment.Center
+                    .padding(start = 14.dp, end = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(3.dp)
             ) {
-                Icon(
-                    imageVector = if (showCheckboxes) Icons.Filled.CheckBox else Icons.Outlined.Visibility,
-                    contentDescription = "Toggle multi-select checkboxes",
-                    tint = if (showCheckboxes) EmeraldAccent else StudioTextMuted,
-                    modifier = Modifier.size(16.dp)
-                )
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .clickable { viewModel.toggleMultiSelect() }
+                        .testTag("gutter_multi_select_toggle"),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = if (showCheckboxes) Icons.Filled.CheckBox else Icons.Outlined.Visibility,
+                        contentDescription = "Toggle multi-select checkboxes",
+                        tint = if (showCheckboxes) EmeraldAccent else StudioTextMuted,
+                        modifier = Modifier.size(15.dp)
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight(),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.ViewInAr,
+                        contentDescription = "3D Layer switch column",
+                        tint = EmeraldAccent.copy(alpha = 0.8f),
+                        modifier = Modifier.size(14.dp)
+                    )
+                }
             }
 
             // Rounded Eye visibility toggle button + slim drag-reorder grip aligned with each track row
@@ -2798,7 +2902,7 @@ private fun MultiLayerTimelinePanel(
                                 layer.visible -> Color(0xFF1A1A26)
                                 else -> Color(0xFF111118)
                             },
-                            shape = RoundedCornerShape(10.dp),
+                            shape = RoundedCornerShape(9.dp),
                             border = BorderStroke(
                                 width = if (isSel) 1.dp else 0.75.dp,
                                 color = when {
@@ -2810,7 +2914,7 @@ private fun MultiLayerTimelinePanel(
                             modifier = Modifier
                                 .weight(1f)
                                 .height(32.dp)
-                                .clip(RoundedCornerShape(10.dp))
+                                .clip(RoundedCornerShape(9.dp))
                                 .combinedClickable(
                                     onClick = {
                                         if (showCheckboxes) {
@@ -2831,17 +2935,52 @@ private fun MultiLayerTimelinePanel(
                                         imageVector = if (isSel) Icons.Filled.CheckCircle else Icons.Outlined.RadioButtonUnchecked,
                                         contentDescription = if (isSel) "Deselect layer" else "Select layer for grouping",
                                         tint = if (isSel) EmeraldAccent else StudioTextMuted,
-                                        modifier = Modifier.size(16.dp)
+                                        modifier = Modifier.size(15.dp)
                                     )
                                 } else {
                                     Icon(
                                         imageVector = if (layer.visible) Icons.Outlined.Visibility else Icons.Outlined.VisibilityOff,
                                         contentDescription = "Toggle layer visibility",
                                         tint = if (layer.visible) Color.White else StudioTextMuted.copy(alpha = 0.65f),
-                                        modifier = Modifier.size(16.dp)
+                                        modifier = Modifier.size(15.dp)
                                     )
                                 }
                             }
+                        }
+
+                        Spacer(Modifier.width(3.dp))
+
+                        // AE 3D Layer Cube Switch (for Text, Shape, Vector, Image, Video layers)
+                        if (layer.type.supports3DLayer()) {
+                            val is3DActive = layer.is3D
+                            Surface(
+                                color = if (is3DActive) Color(0xFF0B2B23) else Color(0xFF151520),
+                                shape = RoundedCornerShape(9.dp),
+                                border = BorderStroke(
+                                    width = if (is3DActive) 1.1.dp else 0.7.dp,
+                                    color = if (is3DActive) EmeraldAccent else StudioOutlineSubtle
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(32.dp)
+                                    .clip(RoundedCornerShape(9.dp))
+                                    .clickable {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        viewModel.toggleLayer3D(layer.id)
+                                    }
+                                    .testTag("cube_toggle_${layer.id}")
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = if (is3DActive) Icons.Filled.ViewInAr else Icons.Outlined.ViewInAr,
+                                        contentDescription = if (is3DActive) "Disable 3D layer" else "Enable 3D layer",
+                                        tint = if (is3DActive) EmeraldAccent else StudioTextMuted.copy(alpha = 0.72f),
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                }
+                            }
+                        } else {
+                            Spacer(Modifier.weight(1f))
                         }
                     }
                 }
@@ -3261,6 +3400,7 @@ private fun ScrollableTimelineTrackRow(
         LayerType.AUDIO -> Icons.Outlined.Audiotrack
         LayerType.NULL_ADJUSTMENT -> Icons.Outlined.ControlCamera
         LayerType.CAMERA -> Icons.Outlined.Videocam
+        LayerType.LIGHT -> Icons.Outlined.WbSunny
         LayerType.GROUP -> when (layer.groupMaskMode) {
             GroupMaskMode.CLIPPING_MASK -> Icons.Outlined.FilterCenterFocus
             GroupMaskMode.INVERTED_MASK -> Icons.Outlined.Contrast
@@ -3447,17 +3587,36 @@ private fun ScrollableTimelineTrackRow(
                                 maxLines = 1
                             )
                         }
-                        if (layer.textData?.enablePerChar3D == true) {
-                            Text(
-                                text = "3D",
-                                style = MaterialTheme.typography.labelSmall.copy(
-                                    fontFamily = InterFontFamily,
-                                    fontSize = 9.5.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    letterSpacing = 0.3.sp
-                                ),
-                                color = EmeraldAccent
-                            )
+                        if (layer.is3D || layer.textData?.enablePerChar3D == true) {
+                            val hasExt = layer.is3D && layer.type.supports3DExtrusion() && layer.geometry3D.extrusionDepth.baseValue > 0.5f
+                            Surface(
+                                color = EmeraldAccent.copy(alpha = 0.18f),
+                                shape = RoundedCornerShape(4.dp),
+                                border = BorderStroke(0.6.dp, EmeraldAccent.copy(alpha = 0.75f))
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.ViewInAr,
+                                        contentDescription = "3D Layer",
+                                        tint = EmeraldAccent,
+                                        modifier = Modifier.size(9.dp)
+                                    )
+                                    Text(
+                                        text = if (hasExt) "3D·EXT" else "3D",
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontFamily = InterFontFamily,
+                                            fontSize = 8.5.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            letterSpacing = 0.3.sp
+                                        ),
+                                        color = EmeraldAccent
+                                    )
+                                }
+                            }
                         }
                         if (layer.effects.isNotEmpty()) {
                             Text(
@@ -3639,4 +3798,5 @@ fun trackColorFor(type: LayerType): Color = when (type) {
     LayerType.GROUP -> TrackGroupColor
     LayerType.NULL_ADJUSTMENT -> TrackNullColor
     LayerType.CAMERA -> TrackCameraColor
+    LayerType.LIGHT -> TrackLightColor
 }

@@ -44,8 +44,9 @@ enum class LayerType(val label: String) {
     VECTOR_PATH("Vector"),
     TEXT("Text"),
     AUDIO("Audio"),
-    NULL_ADJUSTMENT("Null / Adj"),
-    CAMERA("Camera"),
+    NULL_ADJUSTMENT("3D Null"),
+    CAMERA("3D Camera"),
+    LIGHT("3D Light"),
     GROUP("Group")
 }
 
@@ -270,12 +271,38 @@ data class TextLayerData(
 data class CameraLayerData(
     val active: Boolean = true,
     val zoom: AnimatedProperty = AnimatedProperty(1.0f),
-    val focusDistance: AnimatedProperty = AnimatedProperty(0f),
-    val dofBlur: AnimatedProperty = AnimatedProperty(0f),
+    val fovDeg: AnimatedProperty = AnimatedProperty(50f),             // 15..120 deg Field of View
+    val autoOrientToPoi: Boolean = true,                              // Auto-Orient toward Point of Interest
+    val poiX: AnimatedProperty = AnimatedProperty(0f),                // Point of Interest Target X
+    val poiY: AnimatedProperty = AnimatedProperty(0f),                // Point of Interest Target Y
+    val poiZ: AnimatedProperty = AnimatedProperty(0f),                // Point of Interest Target Z
+    val dofEnabled: Boolean = false,                                  // Depth of Field toggle
+    val focusDistance: AnimatedProperty = AnimatedProperty(0f),       // Focus Plane Z
+    val aperture: AnimatedProperty = AnimatedProperty(45f),           // Aperture / Blur Level (0..100)
+    val dofBlur: AnimatedProperty = AnimatedProperty(0f),             // Legacy/manual DOF strength (0..35)
     val fogEnabled: Boolean = false,
     val fogColor: Long = 0xFF121218,
     val fogStartDistance: AnimatedProperty = AnimatedProperty(300f),
     val fogDensity: AnimatedProperty = AnimatedProperty(0.45f)
+)
+
+enum class LightType(val label: String) {
+    AMBIENT("Ambient"),
+    POINT("Point"),
+    DIRECTIONAL("Directional"),
+    SPOT("Spot")
+}
+
+data class LightLayerData(
+    val lightType: LightType = LightType.POINT,
+    val color: Long = 0xFFFFFFFF,
+    val intensity: AnimatedProperty = AnimatedProperty(120f),         // 0..300%
+    val coneAngle: AnimatedProperty = AnimatedProperty(60f),          // Spot cone angle 10..150 deg
+    val coneFeather: AnimatedProperty = AnimatedProperty(50f),        // Spot cone feather 0..100%
+    val castShadows: Boolean = false,
+    val shadowDarkness: AnimatedProperty = AnimatedProperty(65f),     // 0..100%
+    val shadowDiffusion: AnimatedProperty = AnimatedProperty(16f),    // 0..60px softness
+    val falloffDistance: Float = 1600f
 )
 
 data class MediaLayerData(
@@ -319,6 +346,40 @@ data class Bookmark(
     val isAiBeat: Boolean = false
 )
 
+enum class BevelStyle(val label: String) {
+    NONE("None"),
+    ANGULAR("Angular"),
+    CONCAVE("Concave"),
+    CONVEX("Convex")
+}
+
+data class Geometry3DData(
+    val extrusionDepth: AnimatedProperty = AnimatedProperty(0f), // 0f..120f px
+    val bevelStyle: BevelStyle = BevelStyle.NONE,
+    val bevelDepth: AnimatedProperty = AnimatedProperty(0f),       // 0f..30f px
+    val bevelColor: Long = 0xFFE2E8F0,
+    val sideColor: Long = 0xFF283044,
+    val useCustomSideColor: Boolean = true,
+    val metallicShine: Float = 0.55f,                            // 0f..1f
+    val ambientShading: Float = 0.65f,                           // 0f..1f
+    val lightAngleDeg: Float = 42f                               // -180f..180f
+)
+
+fun LayerType.supports3DLayer(): Boolean = when (this) {
+    LayerType.TEXT, LayerType.SHAPE, LayerType.VECTOR_PATH, LayerType.IMAGE, LayerType.VIDEO -> true
+    else -> false
+}
+
+fun LayerType.supports3DExtrusion(): Boolean = when (this) {
+    LayerType.TEXT, LayerType.SHAPE, LayerType.VECTOR_PATH -> true
+    else -> false
+}
+
+fun LayerType.is3DSceneController(): Boolean = when (this) {
+    LayerType.CAMERA, LayerType.LIGHT, LayerType.NULL_ADJUSTMENT -> true
+    else -> false
+}
+
 data class LayerNode(
     val id: String = UUID.randomUUID().toString(),
     val name: String,
@@ -339,10 +400,13 @@ data class LayerNode(
     val vectorData: VectorPathData? = null,
     val textData: TextLayerData? = null,
     val cameraData: CameraLayerData? = null,
+    val lightData: LightLayerData? = null,
     val mediaData: MediaLayerData? = null,
     val groupMaskMode: GroupMaskMode = GroupMaskMode.NONE,
     val children: List<LayerNode> = emptyList(),
-    val effects: List<EffectInstance> = emptyList()
+    val effects: List<EffectInstance> = emptyList(),
+    val is3D: Boolean = false,
+    val geometry3D: Geometry3DData = Geometry3DData()
 ) {
     fun isActiveAt(timeMs: Long): Boolean = visible && timeMs in startTimeMs..endTimeMs
 }
