@@ -92,7 +92,13 @@ enum class InspectorTab(val label: String) {
 data class EasingEditTarget(
     val title: String,
     val curve: EasingCurve,
-    val onApply: (EasingCurve) -> Unit
+    val segmentStartMs: Long = 0L,
+    val segmentEndMs: Long = 1000L,
+    val startValue: Float = 0f,
+    val endValue: Float = 1f,
+    val segmentCount: Int = 1,
+    val onApply: (EasingCurve) -> Unit,
+    val onApplyToAllSegments: ((EasingCurve) -> Unit)? = null
 )
 
 sealed interface ExportUiState {
@@ -152,6 +158,8 @@ data class StudioUiState(
     val vectorEditMode: Boolean = false,
     val selectedVectorPointId: String? = null,
     val easingTarget: EasingEditTarget? = null,
+    val copiedEasingCurve: EasingCurve? = null,
+    val customEasingPresets: List<CustomEasingPreset> = emptyList(),
     val canUndo: Boolean = false,
     val canRedo: Boolean = false,
     val hasClipboardLayer: Boolean = false,
@@ -211,11 +219,13 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     val renderEngine = RenderEngine(mediaCache, fontManager)
     private val exportEngine = ExportEngine(application, renderEngine)
     private val audioSync = AudioSyncController(application)
+    private val customEasingPresetStore = CustomEasingPresetStore(application)
 
     private val _uiState = MutableStateFlow(
         StudioUiState(
             availableFonts = fontManager.listAllFonts(),
-            exportState = ExportRepository.exportState.value
+            exportState = ExportRepository.exportState.value,
+            customEasingPresets = customEasingPresetStore.loadAll()
         )
     )
     val uiState: StateFlow<StudioUiState> = _uiState.asStateFlow()
@@ -2070,8 +2080,87 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun openEasingEditor(title: String, curve: EasingCurve, onApply: (EasingCurve) -> Unit) {
-        _uiState.update { it.copy(easingTarget = EasingEditTarget(title, curve, onApply)) }
+    fun openEasingEditor(
+        title: String,
+        curve: EasingCurve,
+        segmentStartMs: Long = 0L,
+        segmentEndMs: Long = 1000L,
+        startValue: Float = 0f,
+        endValue: Float = 1f,
+        segmentCount: Int = 1,
+        onApplyAll: ((EasingCurve) -> Unit)? = null,
+        onApply: (EasingCurve) -> Unit
+    ) {
+        _uiState.update {
+            it.copy(
+                easingTarget = EasingEditTarget(
+                    title = title,
+                    curve = curve,
+                    segmentStartMs = segmentStartMs,
+                    segmentEndMs = segmentEndMs.coerceAtLeast(segmentStartMs + 1L),
+                    startValue = startValue,
+                    endValue = endValue,
+                    segmentCount = segmentCount.coerceAtLeast(1),
+                    onApply = onApply,
+                    onApplyToAllSegments = onApplyAll
+                )
+            )
+        }
+    }
+
+    fun openGraphEditorForProperty(
+        title: String,
+        prop: AnimatedProperty,
+        segmentStartKf: Keyframe,
+        onApplyAll: ((EasingCurve) -> Unit)? = null,
+        onApply: (EasingCurve) -> Unit
+    ) {
+        val sorted = prop.keyframes.sortedBy { it.timeMs }
+        val startIdx = sorted.indexOfFirst { it.id == segmentStartKf.id }.coerceAtLeast(0)
+        val k0 = sorted.getOrNull(startIdx) ?: segmentStartKf
+        val k1 = sorted.getOrNull(startIdx + 1)
+        val segStart = k0.timeMs
+        val segEnd = (k1?.timeMs ?: (k0.timeMs + 500L)).coerceAtLeast(segStart + 1L)
+        openEasingEditor(
+            title = title,
+            curve = k0.easingToNext,
+            segmentStartMs = segStart,
+            segmentEndMs = segEnd,
+            startValue = k0.value,
+            endValue = k1?.value ?: k0.value,
+            segmentCount = (sorted.size - 1).coerceAtLeast(1),
+            onApplyAll = onApplyAll,
+            onApply = onApply
+        )
+    }
+
+    fun copyEasingCurve(curve: EasingCurve) {
+        _uiState.update {
+            it.copy(
+                copiedEasingCurve = curve,
+                snackbarMessage = "Graph curve copied"
+            )
+        }
+    }
+
+    fun saveCustomEasingPreset(name: String, curve: EasingCurve) {
+        val updated = customEasingPresetStore.savePreset(name, curve)
+        _uiState.update {
+            it.copy(
+                customEasingPresets = updated,
+                snackbarMessage = "Saved custom preset \"${name.trim().ifBlank { "Custom Curve" }}\""
+            )
+        }
+    }
+
+    fun deleteCustomEasingPreset(presetId: String) {
+        val updated = customEasingPresetStore.deletePreset(presetId)
+        _uiState.update {
+            it.copy(
+                customEasingPresets = updated,
+                snackbarMessage = "Custom preset removed"
+            )
+        }
     }
 
     fun closeEasingEditor() {

@@ -635,7 +635,12 @@ internal fun AnimSlider(
         onToggleKf = { latestMutate(true, latestProp.toggleKeyframeAt(latestTimeMs)) },
         onJumpTime = { viewModel.setPlayhead(it, false) },
         onOpenEasing = { kf ->
-            viewModel.openEasingEditor(easingTitle, kf.easingToNext) { curve ->
+            viewModel.openGraphEditorForProperty(
+                title = easingTitle,
+                prop = latestProp,
+                segmentStartKf = kf,
+                onApplyAll = { curve -> latestMutate(true, latestProp.updateAllEasings(curve)) }
+            ) { curve ->
                 latestMutate(true, latestProp.updateEasing(kf.id, curve))
             }
         },

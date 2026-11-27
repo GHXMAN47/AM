@@ -740,7 +740,12 @@ private fun TransformAndRiggingSection(
         onToggleKf = { viewModel.updateSelectedLayer { it.copy(transform = it.transform.copy(posX = it.transform.posX.toggleKeyframeAt(playheadMs))) } },
         onJumpTime = { viewModel.setPlayhead(it, false) },
         onOpenEasing = { kf ->
-            viewModel.openEasingEditor("Position X Easing", kf.easingToNext) { curve ->
+            viewModel.openGraphEditorForProperty(
+                title = "Position X",
+                prop = t.posX,
+                segmentStartKf = kf,
+                onApplyAll = { curve -> viewModel.updateSelectedLayer { it.copy(transform = it.transform.copy(posX = it.transform.posX.updateAllEasings(curve))) } }
+            ) { curve ->
                 viewModel.updateSelectedLayer { it.copy(transform = it.transform.copy(posX = it.transform.posX.updateEasing(kf.id, curve))) }
             }
         },
@@ -759,7 +764,12 @@ private fun TransformAndRiggingSection(
         onToggleKf = { viewModel.updateSelectedLayer { it.copy(transform = it.transform.copy(posY = it.transform.posY.toggleKeyframeAt(playheadMs))) } },
         onJumpTime = { viewModel.setPlayhead(it, false) },
         onOpenEasing = { kf ->
-            viewModel.openEasingEditor("Position Y Easing", kf.easingToNext) { curve ->
+            viewModel.openGraphEditorForProperty(
+                title = "Position Y",
+                prop = t.posY,
+                segmentStartKf = kf,
+                onApplyAll = { curve -> viewModel.updateSelectedLayer { it.copy(transform = it.transform.copy(posY = it.transform.posY.updateAllEasings(curve))) } }
+            ) { curve ->
                 viewModel.updateSelectedLayer { it.copy(transform = it.transform.copy(posY = it.transform.posY.updateEasing(kf.id, curve))) }
             }
         },
@@ -778,7 +788,12 @@ private fun TransformAndRiggingSection(
         onToggleKf = { viewModel.updateSelectedLayer { it.copy(transform = it.transform.copy(posZ = it.transform.posZ.toggleKeyframeAt(playheadMs))) } },
         onJumpTime = { viewModel.setPlayhead(it, false) },
         onOpenEasing = { kf ->
-            viewModel.openEasingEditor("Position Z Easing", kf.easingToNext) { curve ->
+            viewModel.openGraphEditorForProperty(
+                title = "Position Z",
+                prop = t.posZ,
+                segmentStartKf = kf,
+                onApplyAll = { curve -> viewModel.updateSelectedLayer { it.copy(transform = it.transform.copy(posZ = it.transform.posZ.updateAllEasings(curve))) } }
+            ) { curve ->
                 viewModel.updateSelectedLayer { it.copy(transform = it.transform.copy(posZ = it.transform.posZ.updateEasing(kf.id, curve))) }
             }
         },
@@ -815,7 +830,21 @@ private fun TransformAndRiggingSection(
         },
         onJumpTime = { viewModel.setPlayhead(it, false) },
         onOpenEasing = { kf ->
-            viewModel.openEasingEditor("Scale Easing", kf.easingToNext) { curve ->
+            viewModel.openGraphEditorForProperty(
+                title = "Scale",
+                prop = t.scaleX,
+                segmentStartKf = kf,
+                onApplyAll = { curve ->
+                    viewModel.updateSelectedLayer {
+                        it.copy(
+                            transform = it.transform.copy(
+                                scaleX = it.transform.scaleX.updateAllEasings(curve),
+                                scaleY = if (it.transform.lockScaleAspect) it.transform.scaleY.updateAllEasings(curve) else it.transform.scaleY
+                            )
+                        )
+                    }
+                }
+            ) { curve ->
                 viewModel.updateSelectedLayer {
                     it.copy(
                         transform = it.transform.copy(
@@ -844,7 +873,12 @@ private fun TransformAndRiggingSection(
             onToggleKf = { viewModel.updateSelectedLayer { it.copy(transform = it.transform.copy(rotationX = it.transform.rotationX.toggleKeyframeAt(playheadMs))) } },
             onJumpTime = { viewModel.setPlayhead(it, false) },
             onOpenEasing = { kf ->
-                viewModel.openEasingEditor("Rotation X Easing", kf.easingToNext) { curve ->
+                viewModel.openGraphEditorForProperty(
+                    title = "Rotation X",
+                    prop = t.rotationX,
+                    segmentStartKf = kf,
+                    onApplyAll = { curve -> viewModel.updateSelectedLayer { it.copy(transform = it.transform.copy(rotationX = it.transform.rotationX.updateAllEasings(curve))) } }
+                ) { curve ->
                     viewModel.updateSelectedLayer { it.copy(transform = it.transform.copy(rotationX = it.transform.rotationX.updateEasing(kf.id, curve))) }
                 }
             },
@@ -863,7 +897,12 @@ private fun TransformAndRiggingSection(
             onToggleKf = { viewModel.updateSelectedLayer { it.copy(transform = it.transform.copy(rotationY = it.transform.rotationY.toggleKeyframeAt(playheadMs))) } },
             onJumpTime = { viewModel.setPlayhead(it, false) },
             onOpenEasing = { kf ->
-                viewModel.openEasingEditor("Rotation Y Easing", kf.easingToNext) { curve ->
+                viewModel.openGraphEditorForProperty(
+                    title = "Rotation Y",
+                    prop = t.rotationY,
+                    segmentStartKf = kf,
+                    onApplyAll = { curve -> viewModel.updateSelectedLayer { it.copy(transform = it.transform.copy(rotationY = it.transform.rotationY.updateAllEasings(curve))) } }
+                ) { curve ->
                     viewModel.updateSelectedLayer { it.copy(transform = it.transform.copy(rotationY = it.transform.rotationY.updateEasing(kf.id, curve))) }
                 }
             },
@@ -883,7 +922,12 @@ private fun TransformAndRiggingSection(
         onToggleKf = { viewModel.updateSelectedLayer { it.copy(transform = it.transform.copy(rotation = it.transform.rotation.toggleKeyframeAt(playheadMs))) } },
         onJumpTime = { viewModel.setPlayhead(it, false) },
         onOpenEasing = { kf ->
-            viewModel.openEasingEditor("Rotation Easing", kf.easingToNext) { curve ->
+            viewModel.openGraphEditorForProperty(
+                title = if (show3DTransform) "Rotation Z" else "Rotation",
+                prop = t.rotation,
+                segmentStartKf = kf,
+                onApplyAll = { curve -> viewModel.updateSelectedLayer { it.copy(transform = it.transform.copy(rotation = it.transform.rotation.updateAllEasings(curve))) } }
+            ) { curve ->
                 viewModel.updateSelectedLayer { it.copy(transform = it.transform.copy(rotation = it.transform.rotation.updateEasing(kf.id, curve))) }
             }
         },
@@ -903,7 +947,12 @@ private fun TransformAndRiggingSection(
             onToggleKf = { viewModel.updateSelectedLayer { it.copy(transform = it.transform.copy(perspective = it.transform.perspective.toggleKeyframeAt(playheadMs))) } },
             onJumpTime = { viewModel.setPlayhead(it, false) },
             onOpenEasing = { kf ->
-                viewModel.openEasingEditor("Perspective Easing", kf.easingToNext) { curve ->
+                viewModel.openGraphEditorForProperty(
+                    title = "Perspective / FOV",
+                    prop = t.perspective,
+                    segmentStartKf = kf,
+                    onApplyAll = { curve -> viewModel.updateSelectedLayer { it.copy(transform = it.transform.copy(perspective = it.transform.perspective.updateAllEasings(curve))) } }
+                ) { curve ->
                     viewModel.updateSelectedLayer { it.copy(transform = it.transform.copy(perspective = it.transform.perspective.updateEasing(kf.id, curve))) }
                 }
             },
@@ -923,7 +972,12 @@ private fun TransformAndRiggingSection(
         onToggleKf = { viewModel.updateSelectedLayer { it.copy(transform = it.transform.copy(skewX = it.transform.skewX.toggleKeyframeAt(playheadMs))) } },
         onJumpTime = { viewModel.setPlayhead(it, false) },
         onOpenEasing = { kf ->
-            viewModel.openEasingEditor("Skew X Easing", kf.easingToNext) { curve ->
+            viewModel.openGraphEditorForProperty(
+                title = "Skew X",
+                prop = t.skewX,
+                segmentStartKf = kf,
+                onApplyAll = { curve -> viewModel.updateSelectedLayer { it.copy(transform = it.transform.copy(skewX = it.transform.skewX.updateAllEasings(curve))) } }
+            ) { curve ->
                 viewModel.updateSelectedLayer { it.copy(transform = it.transform.copy(skewX = it.transform.skewX.updateEasing(kf.id, curve))) }
             }
         },
@@ -942,7 +996,12 @@ private fun TransformAndRiggingSection(
         onToggleKf = { viewModel.updateSelectedLayer { it.copy(transform = it.transform.copy(skewY = it.transform.skewY.toggleKeyframeAt(playheadMs))) } },
         onJumpTime = { viewModel.setPlayhead(it, false) },
         onOpenEasing = { kf ->
-            viewModel.openEasingEditor("Skew Y Easing", kf.easingToNext) { curve ->
+            viewModel.openGraphEditorForProperty(
+                title = "Skew Y",
+                prop = t.skewY,
+                segmentStartKf = kf,
+                onApplyAll = { curve -> viewModel.updateSelectedLayer { it.copy(transform = it.transform.copy(skewY = it.transform.skewY.updateAllEasings(curve))) } }
+            ) { curve ->
                 viewModel.updateSelectedLayer { it.copy(transform = it.transform.copy(skewY = it.transform.skewY.updateEasing(kf.id, curve))) }
             }
         },
@@ -1165,7 +1224,16 @@ private fun GeometryAndMaterial3DSection(
                 },
                 onJumpTime = { viewModel.setPlayhead(it, false) },
                 onOpenEasing = { kf ->
-                    viewModel.openEasingEditor("Extrusion Depth Easing", kf.easingToNext) { curve ->
+                    viewModel.openGraphEditorForProperty(
+                        title = "Extrusion Depth",
+                        prop = g.extrusionDepth,
+                        segmentStartKf = kf,
+                        onApplyAll = { curve ->
+                            viewModel.updateSelectedLayer {
+                                it.copy(geometry3D = it.geometry3D.copy(extrusionDepth = it.geometry3D.extrusionDepth.updateAllEasings(curve)))
+                            }
+                        }
+                    ) { curve ->
                         viewModel.updateSelectedLayer {
                             it.copy(geometry3D = it.geometry3D.copy(extrusionDepth = it.geometry3D.extrusionDepth.updateEasing(kf.id, curve)))
                         }
@@ -1218,7 +1286,16 @@ private fun GeometryAndMaterial3DSection(
                     },
                     onJumpTime = { viewModel.setPlayhead(it, false) },
                     onOpenEasing = { kf ->
-                        viewModel.openEasingEditor("Bevel Depth Easing", kf.easingToNext) { curve ->
+                        viewModel.openGraphEditorForProperty(
+                            title = "Bevel Depth",
+                            prop = g.bevelDepth,
+                            segmentStartKf = kf,
+                            onApplyAll = { curve ->
+                                viewModel.updateSelectedLayer {
+                                    it.copy(geometry3D = it.geometry3D.copy(bevelDepth = it.geometry3D.bevelDepth.updateAllEasings(curve)))
+                                }
+                            }
+                        ) { curve ->
                             viewModel.updateSelectedLayer {
                                 it.copy(geometry3D = it.geometry3D.copy(bevelDepth = it.geometry3D.bevelDepth.updateEasing(kf.id, curve)))
                             }
@@ -1448,7 +1525,12 @@ private fun BorderShadowGlowSection(
             onToggleKf = { viewModel.updateSelectedLayer { it.copy(strokeShadowGlow = it.strokeShadowGlow.copy(strokeWidth = it.strokeShadowGlow.strokeWidth.toggleKeyframeAt(playheadMs))) } },
             onJumpTime = { viewModel.setPlayhead(it, false) },
             onOpenEasing = { kf ->
-                viewModel.openEasingEditor("Stroke Width Easing", kf.easingToNext) { curve ->
+                viewModel.openGraphEditorForProperty(
+                    title = "Stroke Width",
+                    prop = s.strokeWidth,
+                    segmentStartKf = kf,
+                    onApplyAll = { curve -> viewModel.updateSelectedLayer { it.copy(strokeShadowGlow = it.strokeShadowGlow.copy(strokeWidth = it.strokeShadowGlow.strokeWidth.updateAllEasings(curve))) } }
+                ) { curve ->
                     viewModel.updateSelectedLayer { it.copy(strokeShadowGlow = it.strokeShadowGlow.copy(strokeWidth = it.strokeShadowGlow.strokeWidth.updateEasing(kf.id, curve))) }
                 }
             }
@@ -1477,7 +1559,12 @@ private fun BorderShadowGlowSection(
             onToggleKf = { viewModel.updateSelectedLayer { it.copy(strokeShadowGlow = it.strokeShadowGlow.copy(shadowBlur = it.strokeShadowGlow.shadowBlur.toggleKeyframeAt(playheadMs))) } },
             onJumpTime = { viewModel.setPlayhead(it, false) },
             onOpenEasing = { kf ->
-                viewModel.openEasingEditor("Shadow Blur Easing", kf.easingToNext) { curve ->
+                viewModel.openGraphEditorForProperty(
+                    title = "Shadow Blur",
+                    prop = s.shadowBlur,
+                    segmentStartKf = kf,
+                    onApplyAll = { curve -> viewModel.updateSelectedLayer { it.copy(strokeShadowGlow = it.strokeShadowGlow.copy(shadowBlur = it.strokeShadowGlow.shadowBlur.updateAllEasings(curve))) } }
+                ) { curve ->
                     viewModel.updateSelectedLayer { it.copy(strokeShadowGlow = it.strokeShadowGlow.copy(shadowBlur = it.strokeShadowGlow.shadowBlur.updateEasing(kf.id, curve))) }
                 }
             }
@@ -1502,7 +1589,12 @@ private fun BorderShadowGlowSection(
             onToggleKf = { viewModel.updateSelectedLayer { it.copy(strokeShadowGlow = it.strokeShadowGlow.copy(outerGlowRadius = it.strokeShadowGlow.outerGlowRadius.toggleKeyframeAt(playheadMs))) } },
             onJumpTime = { viewModel.setPlayhead(it, false) },
             onOpenEasing = { kf ->
-                viewModel.openEasingEditor("Outer Glow Easing", kf.easingToNext) { curve ->
+                viewModel.openGraphEditorForProperty(
+                    title = "Outer Glow",
+                    prop = s.outerGlowRadius,
+                    segmentStartKf = kf,
+                    onApplyAll = { curve -> viewModel.updateSelectedLayer { it.copy(strokeShadowGlow = it.strokeShadowGlow.copy(outerGlowRadius = it.strokeShadowGlow.outerGlowRadius.updateAllEasings(curve))) } }
+                ) { curve ->
                     viewModel.updateSelectedLayer { it.copy(strokeShadowGlow = it.strokeShadowGlow.copy(outerGlowRadius = it.strokeShadowGlow.outerGlowRadius.updateEasing(kf.id, curve))) }
                 }
             }
@@ -1527,7 +1619,12 @@ private fun BorderShadowGlowSection(
             onToggleKf = { viewModel.updateSelectedLayer { it.copy(strokeShadowGlow = it.strokeShadowGlow.copy(innerGlowRadius = it.strokeShadowGlow.innerGlowRadius.toggleKeyframeAt(playheadMs))) } },
             onJumpTime = { viewModel.setPlayhead(it, false) },
             onOpenEasing = { kf ->
-                viewModel.openEasingEditor("Inner Glow Easing", kf.easingToNext) { curve ->
+                viewModel.openGraphEditorForProperty(
+                    title = "Inner Glow",
+                    prop = s.innerGlowRadius,
+                    segmentStartKf = kf,
+                    onApplyAll = { curve -> viewModel.updateSelectedLayer { it.copy(strokeShadowGlow = it.strokeShadowGlow.copy(innerGlowRadius = it.strokeShadowGlow.innerGlowRadius.updateAllEasings(curve))) } }
+                ) { curve ->
                     viewModel.updateSelectedLayer { it.copy(strokeShadowGlow = it.strokeShadowGlow.copy(innerGlowRadius = it.strokeShadowGlow.innerGlowRadius.updateEasing(kf.id, curve))) }
                 }
             }
@@ -1551,7 +1648,12 @@ private fun BlendingAndOpacitySection(
         onToggleKf = { viewModel.updateSelectedLayer { it.copy(transform = it.transform.copy(opacity = it.transform.opacity.toggleKeyframeAt(playheadMs))) } },
         onJumpTime = { viewModel.setPlayhead(it, false) },
         onOpenEasing = { kf ->
-            viewModel.openEasingEditor("Opacity Easing", kf.easingToNext) { curve ->
+            viewModel.openGraphEditorForProperty(
+                title = "Opacity",
+                prop = layer.transform.opacity,
+                segmentStartKf = kf,
+                onApplyAll = { curve -> viewModel.updateSelectedLayer { it.copy(transform = it.transform.copy(opacity = it.transform.opacity.updateAllEasings(curve))) } }
+            ) { curve ->
                 viewModel.updateSelectedLayer { it.copy(transform = it.transform.copy(opacity = it.transform.opacity.updateEasing(kf.id, curve))) }
             }
         }
@@ -1939,7 +2041,17 @@ private fun EffectsStackSection(
                                 },
                                 onJumpTime = { viewModel.setPlayhead(it, false) },
                                 onOpenEasing = { kf ->
-                                    viewModel.openEasingEditor("${def.name} · ${pDef.label}", kf.easingToNext) { curve ->
+                                    viewModel.openGraphEditorForProperty(
+                                        title = "${def.name} · ${pDef.label}",
+                                        prop = animProp,
+                                        segmentStartKf = kf,
+                                        onApplyAll = { curve ->
+                                            viewModel.updateEffect(fx.id, true) { inst ->
+                                                val cur = inst.params[pDef.key] ?: AnimatedProperty(pDef.defaultValue)
+                                                inst.copy(params = inst.params + (pDef.key to cur.updateAllEasings(curve)))
+                                            }
+                                        }
+                                    ) { curve ->
                                         viewModel.updateEffect(fx.id, true) { inst ->
                                             val cur = inst.params[pDef.key] ?: AnimatedProperty(pDef.defaultValue)
                                             inst.copy(params = inst.params + (pDef.key to cur.updateEasing(kf.id, curve)))
@@ -2238,7 +2350,12 @@ private fun ContextContentSection(
                 onToggleKf = { viewModel.updateSelectedLayer { l -> val cur = l.cameraData ?: CameraLayerData(); l.copy(cameraData = cur.copy(zoom = cur.zoom.toggleKeyframeAt(playheadMs))) } },
                 onJumpTime = { viewModel.setPlayhead(it, false) },
                 onOpenEasing = { kf ->
-                    viewModel.openEasingEditor("Camera Zoom Easing", kf.easingToNext) { curve ->
+                    viewModel.openGraphEditorForProperty(
+                        title = "Camera Zoom",
+                        prop = cd.zoom,
+                        segmentStartKf = kf,
+                        onApplyAll = { curve -> viewModel.updateSelectedLayer { l -> val cur = l.cameraData ?: CameraLayerData(); l.copy(cameraData = cur.copy(zoom = cur.zoom.updateAllEasings(curve))) } }
+                    ) { curve ->
                         viewModel.updateSelectedLayer { l -> val cur = l.cameraData ?: CameraLayerData(); l.copy(cameraData = cur.copy(zoom = cur.zoom.updateEasing(kf.id, curve))) }
                     }
                 },
@@ -2256,7 +2373,12 @@ private fun ContextContentSection(
                 onToggleKf = { viewModel.updateSelectedLayer { l -> val cur = l.cameraData ?: CameraLayerData(); l.copy(cameraData = cur.copy(fovDeg = cur.fovDeg.toggleKeyframeAt(playheadMs))) } },
                 onJumpTime = { viewModel.setPlayhead(it, false) },
                 onOpenEasing = { kf ->
-                    viewModel.openEasingEditor("Camera FOV Easing", kf.easingToNext) { curve ->
+                    viewModel.openGraphEditorForProperty(
+                        title = "Camera FOV",
+                        prop = cd.fovDeg,
+                        segmentStartKf = kf,
+                        onApplyAll = { curve -> viewModel.updateSelectedLayer { l -> val cur = l.cameraData ?: CameraLayerData(); l.copy(cameraData = cur.copy(fovDeg = cur.fovDeg.updateAllEasings(curve))) } }
+                    ) { curve ->
                         viewModel.updateSelectedLayer { l -> val cur = l.cameraData ?: CameraLayerData(); l.copy(cameraData = cur.copy(fovDeg = cur.fovDeg.updateEasing(kf.id, curve))) }
                     }
                 },
@@ -2275,7 +2397,7 @@ private fun ContextContentSection(
                 onValueChange = { v -> viewModel.updateSelectedLayer(false) { it.copy(transform = it.transform.copy(posX = it.transform.posX.setValueAt(playheadMs, v))) } },
                 onToggleKf = { viewModel.updateSelectedLayer { it.copy(transform = it.transform.copy(posX = it.transform.posX.toggleKeyframeAt(playheadMs))) } },
                 onJumpTime = { viewModel.setPlayhead(it, false) },
-                onOpenEasing = { kf -> viewModel.openEasingEditor("Camera X", kf.easingToNext) { c -> viewModel.updateSelectedLayer { it.copy(transform = it.transform.copy(posX = it.transform.posX.updateEasing(kf.id, c))) } } },
+                onOpenEasing = { kf -> viewModel.openGraphEditorForProperty("Camera X", t.posX, kf, onApplyAll = { c -> viewModel.updateSelectedLayer { it.copy(transform = it.transform.copy(posX = it.transform.posX.updateAllEasings(c))) } }) { c -> viewModel.updateSelectedLayer { it.copy(transform = it.transform.copy(posX = it.transform.posX.updateEasing(kf.id, c))) } } },
                 onDragStart = { viewModel.beginInteractiveDrag() },
                 onDragFinished = { viewModel.endInteractiveDrag() },
                 testTagPrefix = "camera_pos_x"
@@ -2289,7 +2411,7 @@ private fun ContextContentSection(
                 onValueChange = { v -> viewModel.updateSelectedLayer(false) { it.copy(transform = it.transform.copy(posY = it.transform.posY.setValueAt(playheadMs, v))) } },
                 onToggleKf = { viewModel.updateSelectedLayer { it.copy(transform = it.transform.copy(posY = it.transform.posY.toggleKeyframeAt(playheadMs))) } },
                 onJumpTime = { viewModel.setPlayhead(it, false) },
-                onOpenEasing = { kf -> viewModel.openEasingEditor("Camera Y", kf.easingToNext) { c -> viewModel.updateSelectedLayer { it.copy(transform = it.transform.copy(posY = it.transform.posY.updateEasing(kf.id, c))) } } },
+                onOpenEasing = { kf -> viewModel.openGraphEditorForProperty("Camera Y", t.posY, kf, onApplyAll = { c -> viewModel.updateSelectedLayer { it.copy(transform = it.transform.copy(posY = it.transform.posY.updateAllEasings(c))) } }) { c -> viewModel.updateSelectedLayer { it.copy(transform = it.transform.copy(posY = it.transform.posY.updateEasing(kf.id, c))) } } },
                 onDragStart = { viewModel.beginInteractiveDrag() },
                 onDragFinished = { viewModel.endInteractiveDrag() },
                 testTagPrefix = "camera_pos_y"
@@ -2303,7 +2425,7 @@ private fun ContextContentSection(
                 onValueChange = { v -> viewModel.updateSelectedLayer(false) { it.copy(transform = it.transform.copy(posZ = it.transform.posZ.setValueAt(playheadMs, v))) } },
                 onToggleKf = { viewModel.updateSelectedLayer { it.copy(transform = it.transform.copy(posZ = it.transform.posZ.toggleKeyframeAt(playheadMs))) } },
                 onJumpTime = { viewModel.setPlayhead(it, false) },
-                onOpenEasing = { kf -> viewModel.openEasingEditor("Camera Z", kf.easingToNext) { c -> viewModel.updateSelectedLayer { it.copy(transform = it.transform.copy(posZ = it.transform.posZ.updateEasing(kf.id, c))) } } },
+                onOpenEasing = { kf -> viewModel.openGraphEditorForProperty("Camera Z", t.posZ, kf, onApplyAll = { c -> viewModel.updateSelectedLayer { it.copy(transform = it.transform.copy(posZ = it.transform.posZ.updateAllEasings(c))) } }) { c -> viewModel.updateSelectedLayer { it.copy(transform = it.transform.copy(posZ = it.transform.posZ.updateEasing(kf.id, c))) } } },
                 onDragStart = { viewModel.beginInteractiveDrag() },
                 onDragFinished = { viewModel.endInteractiveDrag() },
                 testTagPrefix = "camera_pos_z"
@@ -2323,7 +2445,7 @@ private fun ContextContentSection(
                     onValueChange = { v -> viewModel.updateSelectedLayer(false) { l -> val cur = l.cameraData ?: CameraLayerData(); l.copy(cameraData = cur.copy(poiX = cur.poiX.setValueAt(playheadMs, v))) } },
                     onToggleKf = { viewModel.updateSelectedLayer { l -> val cur = l.cameraData ?: CameraLayerData(); l.copy(cameraData = cur.copy(poiX = cur.poiX.toggleKeyframeAt(playheadMs))) } },
                     onJumpTime = { viewModel.setPlayhead(it, false) },
-                    onOpenEasing = { kf -> viewModel.openEasingEditor("Target X", kf.easingToNext) { c -> viewModel.updateSelectedLayer { l -> val cur = l.cameraData ?: CameraLayerData(); l.copy(cameraData = cur.copy(poiX = cur.poiX.updateEasing(kf.id, c))) } } },
+                    onOpenEasing = { kf -> viewModel.openGraphEditorForProperty("Target X", cd.poiX, kf, onApplyAll = { c -> viewModel.updateSelectedLayer { l -> val cur = l.cameraData ?: CameraLayerData(); l.copy(cameraData = cur.copy(poiX = cur.poiX.updateAllEasings(c))) } }) { c -> viewModel.updateSelectedLayer { l -> val cur = l.cameraData ?: CameraLayerData(); l.copy(cameraData = cur.copy(poiX = cur.poiX.updateEasing(kf.id, c))) } } },
                     onDragStart = { viewModel.beginInteractiveDrag() },
                     onDragFinished = { viewModel.endInteractiveDrag() },
                     testTagPrefix = "camera_poi_x"
@@ -2337,7 +2459,7 @@ private fun ContextContentSection(
                     onValueChange = { v -> viewModel.updateSelectedLayer(false) { l -> val cur = l.cameraData ?: CameraLayerData(); l.copy(cameraData = cur.copy(poiY = cur.poiY.setValueAt(playheadMs, v))) } },
                     onToggleKf = { viewModel.updateSelectedLayer { l -> val cur = l.cameraData ?: CameraLayerData(); l.copy(cameraData = cur.copy(poiY = cur.poiY.toggleKeyframeAt(playheadMs))) } },
                     onJumpTime = { viewModel.setPlayhead(it, false) },
-                    onOpenEasing = { kf -> viewModel.openEasingEditor("Target Y", kf.easingToNext) { c -> viewModel.updateSelectedLayer { l -> val cur = l.cameraData ?: CameraLayerData(); l.copy(cameraData = cur.copy(poiY = cur.poiY.updateEasing(kf.id, c))) } } },
+                    onOpenEasing = { kf -> viewModel.openGraphEditorForProperty("Target Y", cd.poiY, kf, onApplyAll = { c -> viewModel.updateSelectedLayer { l -> val cur = l.cameraData ?: CameraLayerData(); l.copy(cameraData = cur.copy(poiY = cur.poiY.updateAllEasings(c))) } }) { c -> viewModel.updateSelectedLayer { l -> val cur = l.cameraData ?: CameraLayerData(); l.copy(cameraData = cur.copy(poiY = cur.poiY.updateEasing(kf.id, c))) } } },
                     onDragStart = { viewModel.beginInteractiveDrag() },
                     onDragFinished = { viewModel.endInteractiveDrag() },
                     testTagPrefix = "camera_poi_y"
@@ -2351,7 +2473,7 @@ private fun ContextContentSection(
                     onValueChange = { v -> viewModel.updateSelectedLayer(false) { l -> val cur = l.cameraData ?: CameraLayerData(); l.copy(cameraData = cur.copy(poiZ = cur.poiZ.setValueAt(playheadMs, v))) } },
                     onToggleKf = { viewModel.updateSelectedLayer { l -> val cur = l.cameraData ?: CameraLayerData(); l.copy(cameraData = cur.copy(poiZ = cur.poiZ.toggleKeyframeAt(playheadMs))) } },
                     onJumpTime = { viewModel.setPlayhead(it, false) },
-                    onOpenEasing = { kf -> viewModel.openEasingEditor("Target Z", kf.easingToNext) { c -> viewModel.updateSelectedLayer { l -> val cur = l.cameraData ?: CameraLayerData(); l.copy(cameraData = cur.copy(poiZ = cur.poiZ.updateEasing(kf.id, c))) } } },
+                    onOpenEasing = { kf -> viewModel.openGraphEditorForProperty("Target Z", cd.poiZ, kf, onApplyAll = { c -> viewModel.updateSelectedLayer { l -> val cur = l.cameraData ?: CameraLayerData(); l.copy(cameraData = cur.copy(poiZ = cur.poiZ.updateAllEasings(c))) } }) { c -> viewModel.updateSelectedLayer { l -> val cur = l.cameraData ?: CameraLayerData(); l.copy(cameraData = cur.copy(poiZ = cur.poiZ.updateEasing(kf.id, c))) } } },
                     onDragStart = { viewModel.beginInteractiveDrag() },
                     onDragFinished = { viewModel.endInteractiveDrag() },
                     testTagPrefix = "camera_poi_z"
@@ -2368,7 +2490,7 @@ private fun ContextContentSection(
                 onValueChange = { v -> viewModel.updateSelectedLayer(false) { it.copy(transform = it.transform.copy(rotationX = it.transform.rotationX.setValueAt(playheadMs, v))) } },
                 onToggleKf = { viewModel.updateSelectedLayer { it.copy(transform = it.transform.copy(rotationX = it.transform.rotationX.toggleKeyframeAt(playheadMs))) } },
                 onJumpTime = { viewModel.setPlayhead(it, false) },
-                onOpenEasing = { kf -> viewModel.openEasingEditor("Camera Rot X", kf.easingToNext) { c -> viewModel.updateSelectedLayer { it.copy(transform = it.transform.copy(rotationX = it.transform.rotationX.updateEasing(kf.id, c))) } } },
+                onOpenEasing = { kf -> viewModel.openGraphEditorForProperty("Camera Rot X", t.rotationX, kf, onApplyAll = { c -> viewModel.updateSelectedLayer { it.copy(transform = it.transform.copy(rotationX = it.transform.rotationX.updateAllEasings(c))) } }) { c -> viewModel.updateSelectedLayer { it.copy(transform = it.transform.copy(rotationX = it.transform.rotationX.updateEasing(kf.id, c))) } } },
                 onDragStart = { viewModel.beginInteractiveDrag() },
                 onDragFinished = { viewModel.endInteractiveDrag() },
                 testTagPrefix = "camera_rot_x"
@@ -2382,7 +2504,7 @@ private fun ContextContentSection(
                 onValueChange = { v -> viewModel.updateSelectedLayer(false) { it.copy(transform = it.transform.copy(rotationY = it.transform.rotationY.setValueAt(playheadMs, v))) } },
                 onToggleKf = { viewModel.updateSelectedLayer { it.copy(transform = it.transform.copy(rotationY = it.transform.rotationY.toggleKeyframeAt(playheadMs))) } },
                 onJumpTime = { viewModel.setPlayhead(it, false) },
-                onOpenEasing = { kf -> viewModel.openEasingEditor("Camera Rot Y", kf.easingToNext) { c -> viewModel.updateSelectedLayer { it.copy(transform = it.transform.copy(rotationY = it.transform.rotationY.updateEasing(kf.id, c))) } } },
+                onOpenEasing = { kf -> viewModel.openGraphEditorForProperty("Camera Rot Y", t.rotationY, kf, onApplyAll = { c -> viewModel.updateSelectedLayer { it.copy(transform = it.transform.copy(rotationY = it.transform.rotationY.updateAllEasings(c))) } }) { c -> viewModel.updateSelectedLayer { it.copy(transform = it.transform.copy(rotationY = it.transform.rotationY.updateEasing(kf.id, c))) } } },
                 onDragStart = { viewModel.beginInteractiveDrag() },
                 onDragFinished = { viewModel.endInteractiveDrag() },
                 testTagPrefix = "camera_rot_y"
@@ -2396,7 +2518,7 @@ private fun ContextContentSection(
                 onValueChange = { v -> viewModel.updateSelectedLayer(false) { it.copy(transform = it.transform.copy(rotation = it.transform.rotation.setValueAt(playheadMs, v))) } },
                 onToggleKf = { viewModel.updateSelectedLayer { it.copy(transform = it.transform.copy(rotation = it.transform.rotation.toggleKeyframeAt(playheadMs))) } },
                 onJumpTime = { viewModel.setPlayhead(it, false) },
-                onOpenEasing = { kf -> viewModel.openEasingEditor("Camera Rot Z", kf.easingToNext) { c -> viewModel.updateSelectedLayer { it.copy(transform = it.transform.copy(rotation = it.transform.rotation.updateEasing(kf.id, c))) } } },
+                onOpenEasing = { kf -> viewModel.openGraphEditorForProperty("Camera Rot Z", t.rotation, kf, onApplyAll = { c -> viewModel.updateSelectedLayer { it.copy(transform = it.transform.copy(rotation = it.transform.rotation.updateAllEasings(c))) } }) { c -> viewModel.updateSelectedLayer { it.copy(transform = it.transform.copy(rotation = it.transform.rotation.updateEasing(kf.id, c))) } } },
                 onDragStart = { viewModel.beginInteractiveDrag() },
                 onDragFinished = { viewModel.endInteractiveDrag() },
                 testTagPrefix = "camera_rot_z"
@@ -2417,7 +2539,9 @@ private fun ContextContentSection(
                     onToggleKf = { viewModel.updateSelectedLayer { l -> val cur = l.cameraData ?: CameraLayerData(); l.copy(cameraData = cur.copy(focusDistance = cur.focusDistance.toggleKeyframeAt(playheadMs))) } },
                     onJumpTime = { viewModel.setPlayhead(it, false) },
                     onOpenEasing = { kf ->
-                        viewModel.openEasingEditor("Focus Distance", kf.easingToNext) { curve ->
+                        viewModel.openGraphEditorForProperty("Focus Distance", cd.focusDistance, kf, onApplyAll = { curve ->
+                            viewModel.updateSelectedLayer { l -> val cur = l.cameraData ?: CameraLayerData(); l.copy(cameraData = cur.copy(focusDistance = cur.focusDistance.updateAllEasings(curve))) }
+                        }) { curve ->
                             viewModel.updateSelectedLayer { l -> val cur = l.cameraData ?: CameraLayerData(); l.copy(cameraData = cur.copy(focusDistance = cur.focusDistance.updateEasing(kf.id, curve))) }
                         }
                     },
@@ -2435,7 +2559,9 @@ private fun ContextContentSection(
                     onToggleKf = { viewModel.updateSelectedLayer { l -> val cur = l.cameraData ?: CameraLayerData(); l.copy(cameraData = cur.copy(aperture = cur.aperture.toggleKeyframeAt(playheadMs))) } },
                     onJumpTime = { viewModel.setPlayhead(it, false) },
                     onOpenEasing = { kf ->
-                        viewModel.openEasingEditor("Aperture Easing", kf.easingToNext) { curve ->
+                        viewModel.openGraphEditorForProperty("Aperture", cd.aperture, kf, onApplyAll = { curve ->
+                            viewModel.updateSelectedLayer { l -> val cur = l.cameraData ?: CameraLayerData(); l.copy(cameraData = cur.copy(aperture = cur.aperture.updateAllEasings(curve))) }
+                        }) { curve ->
                             viewModel.updateSelectedLayer { l -> val cur = l.cameraData ?: CameraLayerData(); l.copy(cameraData = cur.copy(aperture = cur.aperture.updateEasing(kf.id, curve))) }
                         }
                     },
@@ -2462,7 +2588,9 @@ private fun ContextContentSection(
                     onToggleKf = { viewModel.updateSelectedLayer { l -> val cur = l.cameraData ?: CameraLayerData(); l.copy(cameraData = cur.copy(fogDensity = cur.fogDensity.toggleKeyframeAt(playheadMs))) } },
                     onJumpTime = { viewModel.setPlayhead(it, false) },
                     onOpenEasing = { kf ->
-                        viewModel.openEasingEditor("Fog Density", kf.easingToNext) { curve ->
+                        viewModel.openGraphEditorForProperty("Fog Density", cd.fogDensity, kf, onApplyAll = { curve ->
+                            viewModel.updateSelectedLayer { l -> val cur = l.cameraData ?: CameraLayerData(); l.copy(cameraData = cur.copy(fogDensity = cur.fogDensity.updateAllEasings(curve))) }
+                        }) { curve ->
                             viewModel.updateSelectedLayer { l -> val cur = l.cameraData ?: CameraLayerData(); l.copy(cameraData = cur.copy(fogDensity = cur.fogDensity.updateEasing(kf.id, curve))) }
                         }
                     }
@@ -2513,7 +2641,7 @@ private fun ContextContentSection(
                 onValueChange = { v -> viewModel.updateSelectedLayer(false) { l -> val cur = l.lightData ?: LightLayerData(); l.copy(lightData = cur.copy(intensity = cur.intensity.setValueAt(playheadMs, v))) } },
                 onToggleKf = { viewModel.updateSelectedLayer { l -> val cur = l.lightData ?: LightLayerData(); l.copy(lightData = cur.copy(intensity = cur.intensity.toggleKeyframeAt(playheadMs))) } },
                 onJumpTime = { viewModel.setPlayhead(it, false) },
-                onOpenEasing = { kf -> viewModel.openEasingEditor("Light Intensity", kf.easingToNext) { c -> viewModel.updateSelectedLayer { l -> val cur = l.lightData ?: LightLayerData(); l.copy(lightData = cur.copy(intensity = cur.intensity.updateEasing(kf.id, c))) } } },
+                onOpenEasing = { kf -> viewModel.openGraphEditorForProperty("Light Intensity", ld.intensity, kf, onApplyAll = { c -> viewModel.updateSelectedLayer { l -> val cur = l.lightData ?: LightLayerData(); l.copy(lightData = cur.copy(intensity = cur.intensity.updateAllEasings(c))) } }) { c -> viewModel.updateSelectedLayer { l -> val cur = l.lightData ?: LightLayerData(); l.copy(lightData = cur.copy(intensity = cur.intensity.updateEasing(kf.id, c))) } } },
                 onDragStart = { viewModel.beginInteractiveDrag() },
                 onDragFinished = { viewModel.endInteractiveDrag() },
                 testTagPrefix = "light_intensity"
@@ -2529,7 +2657,7 @@ private fun ContextContentSection(
                     onValueChange = { v -> viewModel.updateSelectedLayer(false) { l -> val cur = l.lightData ?: LightLayerData(); l.copy(lightData = cur.copy(coneAngle = cur.coneAngle.setValueAt(playheadMs, v))) } },
                     onToggleKf = { viewModel.updateSelectedLayer { l -> val cur = l.lightData ?: LightLayerData(); l.copy(lightData = cur.copy(coneAngle = cur.coneAngle.toggleKeyframeAt(playheadMs))) } },
                     onJumpTime = { viewModel.setPlayhead(it, false) },
-                    onOpenEasing = { kf -> viewModel.openEasingEditor("Cone Angle", kf.easingToNext) { c -> viewModel.updateSelectedLayer { l -> val cur = l.lightData ?: LightLayerData(); l.copy(lightData = cur.copy(coneAngle = cur.coneAngle.updateEasing(kf.id, c))) } } },
+                    onOpenEasing = { kf -> viewModel.openGraphEditorForProperty("Cone Angle", ld.coneAngle, kf, onApplyAll = { c -> viewModel.updateSelectedLayer { l -> val cur = l.lightData ?: LightLayerData(); l.copy(lightData = cur.copy(coneAngle = cur.coneAngle.updateAllEasings(c))) } }) { c -> viewModel.updateSelectedLayer { l -> val cur = l.lightData ?: LightLayerData(); l.copy(lightData = cur.copy(coneAngle = cur.coneAngle.updateEasing(kf.id, c))) } } },
                     onDragStart = { viewModel.beginInteractiveDrag() },
                     onDragFinished = { viewModel.endInteractiveDrag() },
                     testTagPrefix = "light_cone_angle"
@@ -2543,7 +2671,7 @@ private fun ContextContentSection(
                     onValueChange = { v -> viewModel.updateSelectedLayer(false) { l -> val cur = l.lightData ?: LightLayerData(); l.copy(lightData = cur.copy(coneFeather = cur.coneFeather.setValueAt(playheadMs, v))) } },
                     onToggleKf = { viewModel.updateSelectedLayer { l -> val cur = l.lightData ?: LightLayerData(); l.copy(lightData = cur.copy(coneFeather = cur.coneFeather.toggleKeyframeAt(playheadMs))) } },
                     onJumpTime = { viewModel.setPlayhead(it, false) },
-                    onOpenEasing = { kf -> viewModel.openEasingEditor("Cone Feather", kf.easingToNext) { c -> viewModel.updateSelectedLayer { l -> val cur = l.lightData ?: LightLayerData(); l.copy(lightData = cur.copy(coneFeather = cur.coneFeather.updateEasing(kf.id, c))) } } },
+                    onOpenEasing = { kf -> viewModel.openGraphEditorForProperty("Cone Feather", ld.coneFeather, kf, onApplyAll = { c -> viewModel.updateSelectedLayer { l -> val cur = l.lightData ?: LightLayerData(); l.copy(lightData = cur.copy(coneFeather = cur.coneFeather.updateAllEasings(c))) } }) { c -> viewModel.updateSelectedLayer { l -> val cur = l.lightData ?: LightLayerData(); l.copy(lightData = cur.copy(coneFeather = cur.coneFeather.updateEasing(kf.id, c))) } } },
                     onDragStart = { viewModel.beginInteractiveDrag() },
                     onDragFinished = { viewModel.endInteractiveDrag() },
                     testTagPrefix = "light_cone_feather"
@@ -2568,7 +2696,7 @@ private fun ContextContentSection(
                         onValueChange = { v -> viewModel.updateSelectedLayer(false) { l -> val cur = l.lightData ?: LightLayerData(); l.copy(lightData = cur.copy(shadowDarkness = cur.shadowDarkness.setValueAt(playheadMs, v))) } },
                         onToggleKf = { viewModel.updateSelectedLayer { l -> val cur = l.lightData ?: LightLayerData(); l.copy(lightData = cur.copy(shadowDarkness = cur.shadowDarkness.toggleKeyframeAt(playheadMs))) } },
                         onJumpTime = { viewModel.setPlayhead(it, false) },
-                        onOpenEasing = { kf -> viewModel.openEasingEditor("Shadow Darkness", kf.easingToNext) { c -> viewModel.updateSelectedLayer { l -> val cur = l.lightData ?: LightLayerData(); l.copy(lightData = cur.copy(shadowDarkness = cur.shadowDarkness.updateEasing(kf.id, c))) } } },
+                        onOpenEasing = { kf -> viewModel.openGraphEditorForProperty("Shadow Darkness", ld.shadowDarkness, kf, onApplyAll = { c -> viewModel.updateSelectedLayer { l -> val cur = l.lightData ?: LightLayerData(); l.copy(lightData = cur.copy(shadowDarkness = cur.shadowDarkness.updateAllEasings(c))) } }) { c -> viewModel.updateSelectedLayer { l -> val cur = l.lightData ?: LightLayerData(); l.copy(lightData = cur.copy(shadowDarkness = cur.shadowDarkness.updateEasing(kf.id, c))) } } },
                         onDragStart = { viewModel.beginInteractiveDrag() },
                         onDragFinished = { viewModel.endInteractiveDrag() },
                         testTagPrefix = "light_shadow_darkness"
@@ -2582,7 +2710,7 @@ private fun ContextContentSection(
                         onValueChange = { v -> viewModel.updateSelectedLayer(false) { l -> val cur = l.lightData ?: LightLayerData(); l.copy(lightData = cur.copy(shadowDiffusion = cur.shadowDiffusion.setValueAt(playheadMs, v))) } },
                         onToggleKf = { viewModel.updateSelectedLayer { l -> val cur = l.lightData ?: LightLayerData(); l.copy(lightData = cur.copy(shadowDiffusion = cur.shadowDiffusion.toggleKeyframeAt(playheadMs))) } },
                         onJumpTime = { viewModel.setPlayhead(it, false) },
-                        onOpenEasing = { kf -> viewModel.openEasingEditor("Shadow Diffusion", kf.easingToNext) { c -> viewModel.updateSelectedLayer { l -> val cur = l.lightData ?: LightLayerData(); l.copy(lightData = cur.copy(shadowDiffusion = cur.shadowDiffusion.updateEasing(kf.id, c))) } } },
+                        onOpenEasing = { kf -> viewModel.openGraphEditorForProperty("Shadow Diffusion", ld.shadowDiffusion, kf, onApplyAll = { c -> viewModel.updateSelectedLayer { l -> val cur = l.lightData ?: LightLayerData(); l.copy(lightData = cur.copy(shadowDiffusion = cur.shadowDiffusion.updateAllEasings(c))) } }) { c -> viewModel.updateSelectedLayer { l -> val cur = l.lightData ?: LightLayerData(); l.copy(lightData = cur.copy(shadowDiffusion = cur.shadowDiffusion.updateEasing(kf.id, c))) } } },
                         onDragStart = { viewModel.beginInteractiveDrag() },
                         onDragFinished = { viewModel.endInteractiveDrag() },
                         testTagPrefix = "light_shadow_diffusion"
@@ -2990,19 +3118,34 @@ fun KeyframeSliderRow(
                 }
             }
             if (activeSegment != null) {
-                Spacer(Modifier.width(3.dp))
+                Spacer(Modifier.width(4.dp))
                 Surface(
                     color = EmeraldAccentContainer,
-                    shape = RoundedCornerShape(6.dp),
+                    shape = RoundedCornerShape(7.dp),
                     border = BorderStroke(1.dp, EmeraldAccent),
-                    modifier = Modifier.clickable { onOpenEasing(activeSegment) }
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(7.dp))
+                        .clickable { onOpenEasing(activeSegment) }
+                        .then(if (testTagPrefix != null) Modifier.testTag("graph_$testTagPrefix") else Modifier)
                 ) {
-                    Icon(
-                        Icons.Filled.ShowChart,
-                        contentDescription = "Open Easing Speed Graph",
-                        tint = EmeraldAccent,
-                        modifier = Modifier.padding(4.dp).size(15.dp)
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp)
+                    ) {
+                        Icon(
+                            Icons.Filled.ShowChart,
+                            contentDescription = "Open Keyframe Graph Editor for $label",
+                            tint = EmeraldAccent,
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Text(
+                            text = "Graph",
+                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                            color = EmeraldAccent,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
                 }
             }
         }

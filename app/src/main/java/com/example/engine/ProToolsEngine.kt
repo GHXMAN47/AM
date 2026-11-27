@@ -772,19 +772,11 @@ object ProToolsEngine {
     }
 
     private fun reverseEasingCurve(curve: EasingCurve): EasingCurve {
-        val nextPreset = when (curve.preset) {
-            EasingPreset.EASE_IN -> EasingPreset.EASE_OUT
-            EasingPreset.EASE_OUT -> EasingPreset.EASE_IN
-            EasingPreset.LINEAR, EasingPreset.EASE_IN_OUT, EasingPreset.STEP, EasingPreset.BOUNCE -> curve.preset
-            EasingPreset.EXPO_OUT, EasingPreset.OVERSHOOT, EasingPreset.CUSTOM -> EasingPreset.CUSTOM
+        return if (curve.preset == EasingPreset.BOUNCE) {
+            curve.inverted().copy(preset = EasingPreset.BOUNCE)
+        } else {
+            curve.inverted()
         }
-        return EasingCurve(
-            preset = nextPreset,
-            x1 = (1f - curve.x2).coerceIn(0f, 1f),
-            y1 = 1f - curve.y2,
-            x2 = (1f - curve.x1).coerceIn(0f, 1f),
-            y2 = 1f - curve.y1
-        )
     }
 
     private fun reverseFloatProperty(

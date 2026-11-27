@@ -2599,6 +2599,103 @@ class ExampleUnitTest {
     )
     assertNull("Disabled castShadows must return null", disabledShadow)
   }
+
+  @Test
+  fun keyframeGraphEditor_cubicBezierSolver_overshootAnticipation_speedAndInvert() {
+    // 1. Snap Zoom In: fast burst on beat, buttery slow settle
+    val snapIn = com.example.model.EasingCurve.fromPreset(com.example.model.EasingPreset.SNAP_ZOOM_IN)
+    assertEquals(0f, snapIn.evaluate(0f), 1e-5f)
+    assertEquals(1f, snapIn.evaluate(1f), 1e-5f)
+    assertTrue("Snap Zoom In reaches >80% progress by t=0.25", snapIn.evaluate(0.25f) > 0.80f)
+    assertTrue("Snap Zoom In velocity spikes early vs late", snapIn.speedAt(0.08f) > snapIn.speedAt(0.85f) * 4f)
+
+    // 2. Smooth Zoom Out: smooth anticipation ramp accelerating into next cut
+    val zoomOut = com.example.model.EasingCurve.fromPreset(com.example.model.EasingPreset.SMOOTH_ZOOM_OUT)
+    assertTrue("Smooth Zoom Out stays below 20% at t=0.75", zoomOut.evaluate(0.75f) < 0.20f)
+    assertTrue("Smooth Zoom Out velocity spikes late vs early", zoomOut.speedAt(0.92f) > zoomOut.speedAt(0.15f) * 4f)
+
+    // 3. Beat Pull-Back: negative anticipation dip (y1 < 0 -> evaluate(t) < 0) before snapping forward
+    val pullBack = com.example.model.EasingCurve.fromPreset(com.example.model.EasingPreset.BEAT_PULL_BACK)
+    val minPullBack = (1..40).minOf { pullBack.evaluate(it / 100f) }
+    assertTrue("Beat Pull-Back must dip below 0.0 for negative anticipation (min=$minPullBack)", minPullBack < -0.04f)
+    assertEquals(1f, pullBack.evaluate(1f), 1e-5f)
+
+    // 4. Overshoot / Bounce Zoom & Elastic Pop: overshoot above 1.0 before settling back
+    val bounceZoom = com.example.model.EasingCurve.fromPreset(com.example.model.EasingPreset.BOUNCE_ZOOM)
+    val maxBounceZoom = (20..95).maxOf { bounceZoom.evaluate(it / 100f) }
+    assertTrue("Overshoot Zoom must exceed 1.0 before settling (max=$maxBounceZoom)", maxBounceZoom > 1.06f)
+
+    val elasticPop = com.example.model.EasingCurve.fromPreset(com.example.model.EasingPreset.ELASTIC_POP)
+    val maxElastic = (15..95).maxOf { elasticPop.evaluate(it / 100f) }
+    assertTrue("Elastic Pop must overshoot > 1.08 for snappy pop-in (max=$maxElastic)", maxElastic > 1.08f)
+
+    // 5. Invert Curve flips Snap Zoom In <-> Smooth Zoom Out and Expo In <-> Expo Out cleanly
+    val invSnap = snapIn.inverted()
+    assertEquals(com.example.model.EasingPreset.SMOOTH_ZOOM_OUT, invSnap.preset)
+    assertEquals(zoomOut.x1, invSnap.x1, 1e-4f)
+    assertEquals(zoomOut.y1, invSnap.y1, 1e-4f)
+    assertEquals(zoomOut.x2, invSnap.x2, 1e-4f)
+    assertEquals(zoomOut.y2, invSnap.y2, 1e-4f)
+
+    val expoIn = com.example.model.EasingCurve.fromPreset(com.example.model.EasingPreset.EXPO_IN)
+    val invExpo = expoIn.inverted()
+    assertEquals(com.example.model.EasingPreset.EXPO_OUT, invExpo.preset)
+    assertEquals(expoIn.x1, invExpo.inverted().x1, 1e-4f)
+    assertEquals(expoIn.y2, invExpo.inverted().y2, 1e-4f)
+  }
+
+  @Test
+  fun keyframeGraphEditor_segmentDetection_applyAllSegments_andCustomPresetJsonRoundTrip() {
+    val scaleProp = com.example.model.AnimatedProperty(
+      baseValue = 1.0f,
+      keyframes = listOf(
+        com.example.model.Keyframe(id = "k0", timeMs = 200L, value = 1.0f, easingToNext = com.example.model.EasingCurve.fromPreset(com.example.model.EasingPreset.LINEAR)),
+        com.example.model.Keyframe(id = "k1", timeMs = 800L, value = 1.6f, easingToNext = com.example.model.EasingCurve.fromPreset(com.example.model.EasingPreset.LINEAR)),
+        com.example.model.Keyframe(id = "k2", timeMs = 1400L, value = 1.0f, easingToNext = com.example.model.EasingCurve.fromPreset(com.example.model.EasingPreset.LINEAR))
+      )
+    )
+
+    // Graph button visibility rule: activeSegmentPairAt ONLY non-null when >=2 KFs and playhead inside [first..last]
+    assertNull("Playhead before first keyframe has no active segment", scaleProp.activeSegmentPairAt(100L))
+    assertNull("Playhead after last keyframe has no active segment", scaleProp.activeSegmentPairAt(1500L))
+    val seg0 = scaleProp.activeSegmentPairAt(500L)
+    assertNotNull(seg0)
+    assertEquals("k0", seg0!!.first.id)
+    assertEquals("k1", seg0.second.id)
+    val seg1 = scaleProp.activeSegmentPairAt(1100L)
+    assertNotNull(seg1)
+    assertEquals("k1", seg1!!.first.id)
+    assertEquals("k2", seg1.second.id)
+
+    // Single keyframe never activates a segment
+    val singleKfProp = com.example.model.AnimatedProperty(1.0f, listOf(com.example.model.Keyframe(timeMs = 200L, value = 1.0f)))
+    assertNull(singleKfProp.activeSegmentPairAt(200L))
+
+    // Apply to All Segments applies Overshoot Zoom to every interval & produces exact Preview/Export parity
+    val overshoot = com.example.model.EasingCurve.fromPreset(com.example.model.EasingPreset.BOUNCE_ZOOM)
+    val appliedAll = scaleProp.updateAllEasings(overshoot)
+    assertEquals(com.example.model.EasingPreset.BOUNCE_ZOOM, appliedAll.keyframes[0].easingToNext.preset)
+    assertEquals(com.example.model.EasingPreset.BOUNCE_ZOOM, appliedAll.keyframes[1].easingToNext.preset)
+
+    // Overshoot exceeds target 1.6f during segment 0, and evaluate(t) matches evaluateAtMs(t) identically
+    val peakScale = (200L..800L step 20L).maxOf { appliedAll.evaluate(it) }
+    assertTrue("Overshoot Zoom pushes Scale above 1.6f target before settling (peak=$peakScale)", peakScale > 1.63f)
+    assertEquals(appliedAll.evaluate(520L).toDouble(), appliedAll.evaluateAtMs(520.0), 1e-5)
+
+    // Custom Easing Preset JSON round-trip persistence (supports negative anticipation & overshoot > 1)
+    val savedList = listOf(
+      com.example.model.CustomEasingPreset(id = "p1", name = "Whip \"Beat\" Zoom", x1 = 0.08f, y1 = -0.32f, x2 = 0.24f, y2 = 1.42f),
+      com.example.model.CustomEasingPreset(id = "p2", name = "Velvet Glide", x1 = 0.14f, y1 = 0.96f, x2 = 0.28f, y2 = 1.0f)
+    )
+    val json = com.example.data.CustomEasingPresetStore.serializePresets(savedList)
+    val restored = com.example.data.CustomEasingPresetStore.deserializePresets(json)
+    assertEquals(2, restored.size)
+    assertEquals("Whip \"Beat\" Zoom", restored[0].name)
+    assertEquals(-0.32f, restored[0].y1, 1e-3f)
+    assertEquals(1.42f, restored[0].y2, 1e-3f)
+    assertEquals("Velvet Glide", restored[1].name)
+    assertEquals(0.14f, restored[1].x1, 1e-3f)
+  }
 }
 
 

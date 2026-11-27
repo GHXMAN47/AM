@@ -93,7 +93,18 @@ fun ElectricEdgeSaberInspectorSection(
             },
             onJumpTime = { viewModel.setPlayhead(it, false) },
             onOpenEasing = { kf ->
-                viewModel.openEasingEditor("${def.name} · $label", kf.easingToNext) { curve ->
+                val curProp = sliderParam(key, defaultVal)
+                viewModel.openGraphEditorForProperty(
+                    title = "${def.name} · $label",
+                    prop = curProp,
+                    segmentStartKf = kf,
+                    onApplyAll = { curve ->
+                        viewModel.updateEffect(fx.id, true) { inst ->
+                            val cur = inst.params[key] ?: AnimatedProperty(defaultVal)
+                            inst.copy(params = inst.params + (key to cur.updateAllEasings(curve)))
+                        }
+                    }
+                ) { curve ->
                     viewModel.updateEffect(fx.id, true) { inst ->
                         val cur = inst.params[key] ?: AnimatedProperty(defaultVal)
                         inst.copy(params = inst.params + (key to cur.updateEasing(kf.id, curve)))

@@ -687,8 +687,17 @@ fun EditorWorkspaceScreen(
     }
 
     state.easingTarget?.let { target ->
-        EasingSpeedGraphModal(
+        ProKeyframeGraphEditorModal(
             target = target,
+            playheadMs = state.playheadMs,
+            isPlaying = state.isPlaying,
+            copiedCurve = state.copiedEasingCurve,
+            customPresets = state.customEasingPresets,
+            onTogglePlay = { viewModel.togglePlayPause() },
+            onScrubPlayhead = { ms -> viewModel.setPlayhead(ms, snapToBookmarks = false) },
+            onCopyCurve = { c -> viewModel.copyEasingCurve(c) },
+            onSaveCustomPreset = { name, c -> viewModel.saveCustomEasingPreset(name, c) },
+            onDeleteCustomPreset = { id -> viewModel.deleteCustomEasingPreset(id) },
             onDismiss = { viewModel.closeEasingEditor() }
         )
     }
