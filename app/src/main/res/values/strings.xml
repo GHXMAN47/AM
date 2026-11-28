@@ -22,4 +22,11 @@
     <string name="crash_dialog_copy">Copy Error</string>
     <string name="crash_dialog_clear_continue">Clear &amp; Continue</string>
     <string name="crash_dialog_copied">Crash log copied to clipboard</string>
+    <string name="twixtor_ai_section_title">AI Smooth Slow-Motion</string>
+    <string name="twixtor_ai_pick_video">Pick Video</string>
+    <string name="twixtor_ai_change_video">Change Video</string>
+    <string name="twixtor_ai_speed_label">Playback Speed</string>
+    <string name="twixtor_ai_preview_btn">Render Low-Res Preview</string>
+    <string name="twixtor_ai_export_btn">Export Full Quality MP4 to Gallery</string>
+    <string name="twixtor_ai_cancel_btn">Cancel</string>
 </resources>

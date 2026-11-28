@@ -4292,7 +4292,63 @@ class ExampleUnitTest {
     )
     assertEquals(0.88f, sample.antiGhostingStrength, 1e-4f)
   }
+
+  @Test
+  fun twixtorAiSlowMo_speedSchedule_previewVsExportDims_andNativeDeliverables() {
+    // 1. Speed presets (25%, 50%, 100%) and exact fractional in-between timesteps
+    assertEquals(4, com.example.engine.TwixtorAiFrameInterpolator.computeInterpolationSteps(25))
+    assertEquals(2, com.example.engine.TwixtorAiFrameInterpolator.computeInterpolationSteps(50))
+    assertEquals(1, com.example.engine.TwixtorAiFrameInterpolator.computeInterpolationSteps(100))
+
+    val alphas25 = com.example.engine.TwixtorAiFrameInterpolator.computeSubframeAlphas(25)
+    assertEquals(3, alphas25.size)
+    assertEquals(0.25f, alphas25[0], 1e-5f)
+    assertEquals(0.50f, alphas25[1], 1e-5f)
+    assertEquals(0.75f, alphas25[2], 1e-5f)
+
+    val alphas50 = com.example.engine.TwixtorAiFrameInterpolator.computeSubframeAlphas(50)
+    assertEquals(1, alphas50.size)
+    assertEquals(0.50f, alphas50[0], 1e-5f)
+
+    assertTrue(com.example.engine.TwixtorAiFrameInterpolator.computeSubframeAlphas(100).isEmpty())
+
+    // 2. Low-resolution preview dimensions vs full-quality export dimensions (both 16-aligned)
+    val (prevW, prevH) = com.example.engine.TwixtorSlowMoPipeline.computePreviewDimensions(1920, 1080)
+    assertTrue("Preview width should be <= 368 (got $prevW)", prevW <= 368)
+    assertEquals(0, prevW % 16)
+    assertEquals(0, prevH % 16)
+
+    val (expW, expH) = com.example.engine.TwixtorSlowMoPipeline.computeExportDimensions(1920, 1080)
+    assertEquals(1920, expW)
+    assertEquals(1088, expH) // 16-pixel macroblock aligned full quality
+    assertTrue("Full export must exceed low-res preview width", expW > prevW * 4)
+
+    // 3. Native RIFE JNI & OpenCV DIS loaders must never crash when native libs are absent on JVM
+    assertFalse(com.example.engine.RifeNcnnBridge.isAvailable)
+    assertFalse(com.example.engine.OpenCvDisInterpolator.ensureOpenCvLoaded())
+
+    // 4. Verify all required NDK C++/JNI + CMake files exist with matching JNI bindings
+    val cppDir = java.io.File("src/main/cpp")
+    val cmakeFile = java.io.File(cppDir, "CMakeLists.txt")
+    val headerFile = java.io.File(cppDir, "rife_ncnn.h")
+    val implFile = java.io.File(cppDir, "rife_ncnn.cpp")
+    val jniFile = java.io.File(cppDir, "rife_jni.cpp")
+    assertTrue("CMakeLists.txt must exist", cmakeFile.exists())
+    assertTrue("rife_ncnn.h must exist", headerFile.exists())
+    assertTrue("rife_ncnn.cpp must exist", implFile.exists())
+    assertTrue("rife_jni.cpp must exist", jniFile.exists())
+
+    val jniText = jniFile.readText(Charsets.UTF_8)
+    assertTrue(jniText.contains("Java_com_example_engine_RifeNcnnBridge_nativeInit"))
+    assertTrue(jniText.contains("Java_com_example_engine_RifeNcnnBridge_nativeInterpolateBitmaps"))
+    assertTrue(jniText.contains("Java_com_example_engine_RifeNcnnBridge_nativeDestroy"))
+
+    val implText = implFile.readText(Charsets.UTF_8)
+    assertTrue(implText.contains("use_vulkan_compute"))
+    assertTrue(implText.contains("rife.Warp"))
+  }
 }
+
 
 
 

@@ -950,12 +950,23 @@ private fun TwixtorModalDialog(
         subtitle = if (isVideo) {
             "${selectedLayer!!.name} · ${"%.2f".format(currentDurMs / 1000f)}s → ${"%.2f".format(previewDurMs / 1000f)}s"
         } else {
-            "Select a video clip on the timeline for optical-flow slow-motion & speed ramps"
+            "Pick a video for RIFE AI / OpenCV DIS slow-motion or select a timeline clip"
         },
         accent = TrackVideoColor,
         testTag = "modal_twixtor",
         onDismiss = onDismiss
     ) {
+        // 0. AI SMOOTH SLOW-MOTION (RIFE NDK VULKAN -> OPENCV DIS FALLBACK · LOW-RES PREVIEW -> GALLERY MP4)
+        TwixtorAiSlowMoSection(
+            initialVideoUri = if (isVideo) md.uriString else null,
+            initialVideoName = if (isVideo) md.displayName.ifBlank { selectedLayer?.name } else null,
+            onSpeedSelectedSync = { pct ->
+                if (isVideo) {
+                    updateSpeedPct(pct)
+                }
+            }
+        )
+
         if (!isVideo) {
             Surface(
                 color = StudioBackground,
@@ -970,7 +981,7 @@ private fun TwixtorModalDialog(
                 ) {
                     Icon(Icons.Outlined.SlowMotionVideo, contentDescription = null, tint = StudioWarning, modifier = Modifier.size(22.dp))
                     Text(
-                        text = "Select a Video clip on the timeline first, then open Twixtor Pro from Pro Tools.",
+                        text = "Tip: Select a Video clip on the timeline to also unlock Bezier Speed Ramp curves & Timeline Apply below.",
                         style = MaterialTheme.typography.bodySmall,
                         color = StudioTextSecondary
                     )

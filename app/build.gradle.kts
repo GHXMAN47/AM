@@ -1,4 +1,5 @@
 import com.google.gms.googleservices.GoogleServicesPlugin.MissingGoogleServicesStrategy
+import java.io.File
 
 plugins {
   alias(libs.plugins.android.application)
@@ -7,6 +8,15 @@ plugins {
   alias(libs.plugins.secrets)
   alias(libs.plugins.google.services)
 }
+
+val androidSdkDirPath: String? = System.getenv("ANDROID_SDK_ROOT") ?: System.getenv("ANDROID_HOME")
+val hasAndroidSdkNdk: Boolean = androidSdkDirPath != null &&
+  File(androidSdkDirPath, "ndk").listFiles()?.any { it.isDirectory } == true
+val hasAndroidSdkCmake: Boolean = androidSdkDirPath != null &&
+  File(androidSdkDirPath, "cmake").listFiles()?.any { it.isDirectory } == true
+val enableNativeRifeBuild: Boolean =
+  (providers.gradleProperty("enableNativeRife").orNull?.toBooleanStrictOrNull() == true) ||
+    (hasAndroidSdkNdk && hasAndroidSdkCmake)
 
 android {
   namespace = "com.example"
@@ -23,6 +33,19 @@ android {
     versionName = "1.0.$resolvedVersionCode"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+    ndk {
+      abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
+    }
+
+    if (enableNativeRifeBuild) {
+      externalNativeBuild {
+        cmake {
+          cppFlags += listOf("-std=c++17", "-O3", "-fexceptions", "-frtti")
+          arguments += listOf("-DANDROID_STL=c++_shared", "-DANDROID_PLATFORM=android-24")
+        }
+      }
+    }
   }
 
   // Do not remove or modify these signingConfigs. They are necessary for building, installing,
@@ -66,6 +89,21 @@ android {
     compose = true
     buildConfig = true
   }
+  if (enableNativeRifeBuild) {
+    externalNativeBuild {
+      cmake {
+        path = file("src/main/cpp/CMakeLists.txt")
+        version = "3.22.1"
+      }
+    }
+  }
+
+  packaging {
+    jniLibs {
+      pickFirsts += setOf("**/libc++_shared.so")
+    }
+  }
+
   testOptions { unitTests { isIncludeAndroidResources = true } }
   dependenciesInfo {
     includeInApk = false
@@ -126,6 +164,7 @@ dependencies {
   implementation(libs.kotlinx.coroutines.core)
   implementation(libs.mlkit.segmentation.selfie)
   implementation(libs.mlkit.face.detection)
+  implementation(libs.opencv)
   // implementation(libs.logging.interceptor)
   // implementation(libs.moshi.kotlin)
   // implementation(libs.okhttp)

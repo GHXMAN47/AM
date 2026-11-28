@@ -248,6 +248,20 @@ class SequentialVideoDecoder private constructor(
     @Synchronized
     fun getLastValidBitmap(): Bitmap? = newestValidSlot()?.bitmap?.takeIf { !it.isRecycled }
 
+    /**
+     * Decodes and returns the next consecutive real source frame in stream order (zero seeking).
+     * Returns null once End-Of-Stream is reached or if the decoder has been released.
+     * Note: The returned [DecodedFrame.bitmap] is backed by the sliding ring buffer and stays valid
+     * across the next 2 calls (so consecutive pairs A and B coexist safely without copying).
+     */
+    @Synchronized
+    fun decodeNextFrame(): DecodedFrame? {
+        if (released || outputEos) return null
+        val slot = decodeNextFrameLocked(skipConversionBeforeUs = -1L) ?: return null
+        val bmp = slot.bitmap?.takeIf { !it.isRecycled } ?: return null
+        return DecodedFrame(ptsMs = slot.ptsMs, bitmap = bmp)
+    }
+
     @Synchronized
     fun release() {
         if (released) return
