@@ -45,7 +45,7 @@ public:
         std::vector<ncnn::Mat>& top_blobs,
         const ncnn::Option& opt
     ) const override {
-        if (bottom_blobs.size() < 2) {
+        if (bottom_blobs.size() < 2 || top_blobs.empty()) {
             return -1;
         }
 
@@ -56,7 +56,9 @@ public:
         const int h = image.h;
         const int channels = image.c;
 
-        if (w <= 0 || h <= 0 || channels <= 0 || flow.w != w || flow.h != h || flow.c < 2) {
+        if (image.empty() || flow.empty() ||
+            w <= 0 || h <= 0 || channels <= 0 ||
+            flow.w != w || flow.h != h || flow.c < 2) {
             return -1;
         }
 
@@ -68,6 +70,9 @@ public:
 
         const float* flow_x = flow.channel(0);
         const float* flow_y = flow.channel(1);
+        if (!flow_x || !flow_y) {
+            return -1;
+        }
         const float max_x = static_cast<float>(w - 1);
         const float max_y = static_cast<float>(h - 1);
 
@@ -208,13 +213,15 @@ Java_com_example_engine_RifeAiInterpolator_nativeInit(
         return JNI_FALSE;
     }
 
-    // 1. Try Vulkan GPU acceleration first
+    // 1. Try Vulkan GPU acceleration first (exception-free return-code check)
     int gpuCount = 0;
-    try {
-        ncnn::create_gpu_instance();
+    const int gpuInitRet = ncnn::create_gpu_instance();
+    if (gpuInitRet == 0) {
         g_gpu_instance_created = true;
         gpuCount = ncnn::get_gpu_count();
-    } catch (...) {
+    } else {
+        RIFE_LOGW("ncnn::create_gpu_instance() returned %d; falling back to ARM CPU", gpuInitRet);
+        g_gpu_instance_created = false;
         gpuCount = 0;
     }
 
@@ -266,7 +273,7 @@ Java_com_example_engine_RifeAiInterpolator_nativeInterpolate(
     jfloat timestep,
     jobject outBitmap
 ) {
-    if (!frameABitmap || !frameBBitmap || !outBitmap) {
+    if (!env || !frameABitmap || !frameBBitmap || !outBitmap) {
         return JNI_FALSE;
     }
 
@@ -290,10 +297,12 @@ Java_com_example_engine_RifeAiInterpolator_nativeInterpolate(
 
     const int w = static_cast<int>(infoA.width);
     const int h = static_cast<int>(infoA.height);
+    const uint32_t minRowBytes = static_cast<uint32_t>(w) * 4u;
     if (w <= 0 || h <= 0 ||
         static_cast<int>(infoB.width) != w || static_cast<int>(infoB.height) != h ||
-        static_cast<int>(infoOut.width) != w || static_cast<int>(infoOut.height) != h) {
-        RIFE_LOGE("Bitmap dimensions mismatch");
+        static_cast<int>(infoOut.width) != w || static_cast<int>(infoOut.height) != h ||
+        infoA.stride < minRowBytes || infoB.stride < minRowBytes || infoOut.stride < minRowBytes) {
+        RIFE_LOGE("Bitmap dimensions or stride mismatch");
         return JNI_FALSE;
     }
 
@@ -301,14 +310,17 @@ Java_com_example_engine_RifeAiInterpolator_nativeInterpolate(
     void* pixelsB = nullptr;
     void* pixelsOut = nullptr;
 
-    if (AndroidBitmap_lockPixels(env, frameABitmap, &pixelsA) != ANDROID_BITMAP_RESULT_SUCCESS) {
+    if (AndroidBitmap_lockPixels(env, frameABitmap, &pixelsA) != ANDROID_BITMAP_RESULT_SUCCESS || !pixelsA) {
+        if (pixelsA) AndroidBitmap_unlockPixels(env, frameABitmap);
         return JNI_FALSE;
     }
-    if (AndroidBitmap_lockPixels(env, frameBBitmap, &pixelsB) != ANDROID_BITMAP_RESULT_SUCCESS) {
+    if (AndroidBitmap_lockPixels(env, frameBBitmap, &pixelsB) != ANDROID_BITMAP_RESULT_SUCCESS || !pixelsB) {
+        if (pixelsB) AndroidBitmap_unlockPixels(env, frameBBitmap);
         AndroidBitmap_unlockPixels(env, frameABitmap);
         return JNI_FALSE;
     }
-    if (AndroidBitmap_lockPixels(env, outBitmap, &pixelsOut) != ANDROID_BITMAP_RESULT_SUCCESS) {
+    if (AndroidBitmap_lockPixels(env, outBitmap, &pixelsOut) != ANDROID_BITMAP_RESULT_SUCCESS || !pixelsOut) {
+        if (pixelsOut) AndroidBitmap_unlockPixels(env, outBitmap);
         AndroidBitmap_unlockPixels(env, frameBBitmap);
         AndroidBitmap_unlockPixels(env, frameABitmap);
         return JNI_FALSE;
@@ -358,58 +370,74 @@ Java_com_example_engine_RifeAiInterpolator_nativeInterpolate(
                     static_cast<int>(infoB.stride)
                 );
 
-                const float norm_vals[3] = {1.0f / 255.0f, 1.0f / 255.0f, 1.0f / 255.0f};
-                in0.substract_mean_normalize(nullptr, norm_vals);
-                in1.substract_mean_normalize(nullptr, norm_vals);
+                if (in0.empty() || in1.empty()) {
+                    RIFE_LOGE("RIFE v4.6 input Mat allocation failed");
+                } else {
+                    const float norm_vals[3] = {1.0f / 255.0f, 1.0f / 255.0f, 1.0f / 255.0f};
+                    in0.substract_mean_normalize(nullptr, norm_vals);
+                    in1.substract_mean_normalize(nullptr, norm_vals);
 
-                // Pad width & height to multiples of 32 required by RIFE v4.6 multi-scale pyramid
-                const int padW = ((w + 31) / 32) * 32;
-                const int padH = ((h + 31) / 32) * 32;
-                const int padRight = padW - w;
-                const int padBottom = padH - h;
+                    // Pad width & height to multiples of 32 required by RIFE v4.6 multi-scale pyramid
+                    const int padW = ((w + 31) / 32) * 32;
+                    const int padH = ((h + 31) / 32) * 32;
+                    const int padRight = padW - w;
+                    const int padBottom = padH - h;
 
-                ncnn::Mat in0Pad;
-                ncnn::Mat in1Pad;
-                ncnn::copy_make_border(in0, in0Pad, 0, padBottom, 0, padRight, ncnn::BORDER_REPLICATE, 0.0f);
-                ncnn::copy_make_border(in1, in1Pad, 0, padBottom, 0, padRight, ncnn::BORDER_REPLICATE, 0.0f);
+                    ncnn::Mat in0Pad;
+                    ncnn::Mat in1Pad;
+                    ncnn::copy_make_border(in0, in0Pad, 0, padBottom, 0, padRight, ncnn::BORDER_REPLICATE, 0.0f);
+                    ncnn::copy_make_border(in1, in1Pad, 0, padBottom, 0, padRight, ncnn::BORDER_REPLICATE, 0.0f);
 
-                // Single-channel timestep tensor filled with normalized t in [0.0, 1.0]
-                ncnn::Mat in2Timestep(padW, padH, 1);
-                in2Timestep.fill(t);
+                    // Single-channel timestep tensor filled with normalized t in [0.0, 1.0]
+                    ncnn::Mat in2Timestep(padW, padH, 1);
+                    if (in0Pad.empty() || in1Pad.empty() || in2Timestep.empty()) {
+                        RIFE_LOGE("RIFE v4.6 padded tensor allocation failed");
+                    } else {
+                        in2Timestep.fill(t);
 
-                ncnn::Extractor ex = g_flownet.create_extractor();
-                ex.set_light_mode(true);
-                ex.input("in0", in0Pad);
-                ex.input("in1", in1Pad);
-                ex.input("in2", in2Timestep);
+                        ncnn::Extractor ex = g_flownet.create_extractor();
+                        ex.set_light_mode(true);
+                        const int in0Ret = ex.input("in0", in0Pad);
+                        const int in1Ret = ex.input("in1", in1Pad);
+                        const int in2Ret = ex.input("in2", in2Timestep);
 
-                ncnn::Mat outPad;
-                int extractRet = ex.extract("out0", outPad);
-                if (extractRet != 0 || outPad.empty()) {
-                    extractRet = ex.extract("out", outPad);
-                }
+                        if (in0Ret != 0 || in1Ret != 0 || in2Ret != 0) {
+                            RIFE_LOGE("RIFE v4.6 extractor input failed (in0=%d, in1=%d, in2=%d)", in0Ret, in1Ret, in2Ret);
+                        } else {
+                            ncnn::Mat outPad;
+                            int extractRet = ex.extract("out0", outPad);
+                            if (extractRet != 0 || outPad.empty()) {
+                                extractRet = ex.extract("out", outPad);
+                            }
 
-                if (extractRet == 0 && !outPad.empty() && outPad.c >= 3 && outPad.w >= w && outPad.h >= h) {
-                    const float* chR = outPad.channel(0);
-                    const float* chG = outPad.channel(1);
-                    const float* chB = outPad.channel(2);
-                    const int outW = outPad.w;
+                            if (extractRet == 0 && !outPad.empty() && outPad.c >= 3 && outPad.w >= w && outPad.h >= h) {
+                                const float* chR = outPad.channel(0);
+                                const float* chG = outPad.channel(1);
+                                const float* chB = outPad.channel(2);
+                                const int outW = outPad.w;
 
-                    for (int y = 0; y < h; ++y) {
-                        const int srcRow = y * outW;
-                        uint8_t* dstRow = dstOut + static_cast<size_t>(y) * infoOut.stride;
-                        for (int x = 0; x < w; ++x) {
-                            const int sIdx = srcRow + x;
-                            const int dIdx = x * 4;
-                            dstRow[dIdx + 0] = static_cast<uint8_t>(std::clamp(chR[sIdx] * 255.0f + 0.5f, 0.0f, 255.0f));
-                            dstRow[dIdx + 1] = static_cast<uint8_t>(std::clamp(chG[sIdx] * 255.0f + 0.5f, 0.0f, 255.0f));
-                            dstRow[dIdx + 2] = static_cast<uint8_t>(std::clamp(chB[sIdx] * 255.0f + 0.5f, 0.0f, 255.0f));
-                            dstRow[dIdx + 3] = 255u;
+                                if (chR && chG && chB) {
+                                    for (int y = 0; y < h; ++y) {
+                                        const int srcRow = y * outW;
+                                        uint8_t* dstRow = dstOut + static_cast<size_t>(y) * infoOut.stride;
+                                        for (int x = 0; x < w; ++x) {
+                                            const int sIdx = srcRow + x;
+                                            const int dIdx = x * 4;
+                                            dstRow[dIdx + 0] = static_cast<uint8_t>(std::clamp(chR[sIdx] * 255.0f + 0.5f, 0.0f, 255.0f));
+                                            dstRow[dIdx + 1] = static_cast<uint8_t>(std::clamp(chG[sIdx] * 255.0f + 0.5f, 0.0f, 255.0f));
+                                            dstRow[dIdx + 2] = static_cast<uint8_t>(std::clamp(chB[sIdx] * 255.0f + 0.5f, 0.0f, 255.0f));
+                                            dstRow[dIdx + 3] = 255u;
+                                        }
+                                    }
+                                    ok = true;
+                                } else {
+                                    RIFE_LOGE("RIFE v4.6 output channels are null");
+                                }
+                            } else {
+                                RIFE_LOGE("RIFE v4.6 extract(out0) failed (ret=%d, empty=%d)", extractRet, outPad.empty() ? 1 : 0);
+                            }
                         }
                     }
-                    ok = true;
-                } else {
-                    RIFE_LOGE("RIFE v4.6 extract(out0) failed (ret=%d, empty=%d)", extractRet, outPad.empty() ? 1 : 0);
                 }
             }
         }

@@ -43,7 +43,7 @@ android {
     if (enableNativeRifeBuild) {
       externalNativeBuild {
         cmake {
-          cppFlags += "-std=c++17 -O3 -frtti -fexceptions"
+          cppFlags += "-std=c++17 -O3"
           arguments += listOf("-DANDROID_STL=c++_shared", "-DANDROID_PLATFORM=android-24")
         }
       }
