@@ -1207,8 +1207,229 @@ object TextPresetLibrary {
                     )
                 )
             )
+        },
+        TextPresetDefinition(
+            id = "preset_ae_pop_flicker",
+            name = "AE Pop & Flicker",
+            category = TextPresetCategory.ANIMATE_IN,
+            subtitle = "Staggered left-to-right per-character scale pop, tracking settle & rhythmic opacity flicker",
+            tags = listOf("pop", "flicker", "scale", "tracking", "ae", "clean"),
+            is3D = false,
+            previewDurationMs = 2200L
+        ) { s, idx ->
+            buildAePopAndFlicker(startMs = s, endMs = s + 2800L, nextIndex = idx)
+        },
+        TextPresetDefinition(
+            id = "preset_word_rise_blur_reveal",
+            name = "Word Rise Blur Reveal",
+            category = TextPresetCategory.BLURS,
+            subtitle = "Word-by-word upward rise from soft blur to sharp focus with clean blur fade-out exit",
+            tags = listOf("word", "rise", "blur", "lyric", "reveal", "clean"),
+            is3D = false,
+            previewDurationMs = 2600L
+        ) { s, idx ->
+            buildWordRiseBlurReveal(startMs = s, endMs = s + 3200L, nextIndex = idx)
         }
     )
+
+    /**
+     * Pure per-character "AE Pop & Flicker" Text Animator (no color override, no glow, no shadow, no stroke).
+     * Left-to-right staggered Range Selector pops each letter from 12% -> 100% scale with ease-out settle,
+     * opacity fade-in, subtle tracking settle, and a crisp rhythmic opacity flicker pulse during reveal/hold.
+     */
+    fun buildAePopAndFlicker(
+        startMs: Long,
+        endMs: Long,
+        nextIndex: Int = 1
+    ): TextPresetBuildResult {
+        val safeStart = startMs.coerceAtLeast(0L)
+        val dur = (endMs - safeStart).coerceAtLeast(800L)
+        val revealDur = (dur * 0.42f).toLong().coerceIn(420L, 1400L)
+        val revealEndMs = safeStart + revealDur
+
+        // Crisp rhythmic opacity flicker pulses during reveal & early hold, settling cleanly to 100% solid
+        val flickerStart = safeStart + (revealDur * 0.22f).toLong().coerceAtLeast(90L)
+        val flickerSpan = ((dur * 0.56f).toLong().coerceIn(480L, 1800L)).coerceAtMost((dur - 160L).coerceAtLeast(320L))
+        val step = (flickerSpan / 10L).coerceAtLeast(45L)
+        val flickerKeyframes = listOf(
+            Keyframe(timeMs = safeStart, value = 100f, easingToNext = EasingCurve.fromPreset(EasingPreset.LINEAR)),
+            Keyframe(timeMs = flickerStart, value = 100f, easingToNext = EasingCurve.fromPreset(EasingPreset.LINEAR)),
+            Keyframe(timeMs = flickerStart + step * 1L, value = 48f, easingToNext = EasingCurve.fromPreset(EasingPreset.LINEAR)),
+            Keyframe(timeMs = flickerStart + step * 2L, value = 92f, easingToNext = EasingCurve.fromPreset(EasingPreset.LINEAR)),
+            Keyframe(timeMs = flickerStart + step * 3L, value = 38f, easingToNext = EasingCurve.fromPreset(EasingPreset.LINEAR)),
+            Keyframe(timeMs = flickerStart + step * 4L, value = 100f, easingToNext = EasingCurve.fromPreset(EasingPreset.LINEAR)),
+            Keyframe(timeMs = flickerStart + step * 5L, value = 54f, easingToNext = EasingCurve.fromPreset(EasingPreset.LINEAR)),
+            Keyframe(timeMs = flickerStart + step * 6L, value = 96f, easingToNext = EasingCurve.fromPreset(EasingPreset.LINEAR)),
+            Keyframe(timeMs = flickerStart + step * 7L, value = 44f, easingToNext = EasingCurve.fromPreset(EasingPreset.LINEAR)),
+            Keyframe(timeMs = flickerStart + step * 8L, value = 100f, easingToNext = EasingCurve.fromPreset(EasingPreset.LINEAR)),
+            Keyframe(timeMs = flickerStart + step * 9L, value = 64f, easingToNext = EasingCurve.fromPreset(EasingPreset.LINEAR)),
+            Keyframe(timeMs = flickerStart + step * 10L, value = 100f, easingToNext = EasingCurve.fromPreset(EasingPreset.LINEAR))
+        )
+
+        val seedProp = AnimatedProperty(
+            baseValue = 19f,
+            keyframes = listOf(
+                Keyframe(timeMs = flickerStart, value = 19f, easingToNext = EasingCurve.fromPreset(EasingPreset.LINEAR)),
+                Keyframe(timeMs = flickerStart + step * 10L, value = 97f, easingToNext = EasingCurve.fromPreset(EasingPreset.LINEAR))
+            )
+        )
+
+        return TextPresetBuildResult(
+            enablePerChar3D = false,
+            anchorGrouping = AnchorPointGrouping.CHARACTER,
+            animators = listOf(
+                TextAnimator(
+                    name = "Animator $nextIndex (AE Pop Settle)",
+                    enable3D = false,
+                    rangeSelector = RangeSelector(
+                        start = AnimatedProperty(0f),
+                        end = AnimatedProperty(100f),
+                        offset = AnimatedProperty(
+                            baseValue = -100f,
+                            keyframes = listOf(
+                                Keyframe(
+                                    timeMs = safeStart,
+                                    value = -100f,
+                                    easingToNext = EasingCurve.fromPreset(EasingPreset.LINEAR)
+                                ),
+                                Keyframe(
+                                    timeMs = revealEndMs,
+                                    value = 100f,
+                                    easingToNext = EasingCurve.fromPreset(EasingPreset.LINEAR)
+                                )
+                            )
+                        ),
+                        basedOn = RangeBasedOn.CHARACTERS_EXCLUDING_SPACES,
+                        shape = RangeShape.RAMP_UP,
+                        easeHigh = AnimatedProperty(82f),
+                        easeLow = AnimatedProperty(18f)
+                    ),
+                    enabledProperties = setOf(
+                        TextAnimatorPropertyType.SCALE,
+                        TextAnimatorPropertyType.OPACITY,
+                        TextAnimatorPropertyType.TRACKING
+                    ),
+                    scaleX = AnimatedProperty(0.12f),
+                    scaleY = AnimatedProperty(0.12f),
+                    opacity = AnimatedProperty(0f),
+                    tracking = AnimatedProperty(10f)
+                ),
+                TextAnimator(
+                    name = "Animator ${nextIndex + 1} (Rhythmic Flicker)",
+                    enable3D = false,
+                    rangeSelector = RangeSelector(
+                        start = AnimatedProperty(baseValue = 100f, keyframes = flickerKeyframes),
+                        end = AnimatedProperty(100f),
+                        offset = AnimatedProperty(0f),
+                        basedOn = RangeBasedOn.CHARACTERS_EXCLUDING_SPACES,
+                        shape = RangeShape.SQUARE,
+                        easeHigh = AnimatedProperty(0f),
+                        easeLow = AnimatedProperty(0f),
+                        randomizeOrder = true,
+                        randomSeed = seedProp
+                    ),
+                    enabledProperties = setOf(TextAnimatorPropertyType.OPACITY),
+                    opacity = AnimatedProperty(0.16f)
+                )
+            )
+        )
+    }
+
+    /**
+     * Pure lyric reveal "Word Rise Blur Reveal" (no glow, no shadow, no stroke).
+     * Word-by-word left-to-right rise from below (positive Y -> 0 with cubic ease-out) transitioning
+     * from soft Gaussian blur to 100% sharp with opacity fade-in, plus a clean exit blur + fade-out.
+     */
+    fun buildWordRiseBlurReveal(
+        startMs: Long,
+        endMs: Long,
+        nextIndex: Int = 1
+    ): TextPresetBuildResult {
+        val safeStart = startMs.coerceAtLeast(0L)
+        val dur = (endMs - safeStart).coerceAtLeast(800L)
+        val safeEnd = safeStart + dur
+        val inDur = (dur * 0.44f).toLong().coerceIn(450L, 1800L)
+        val inEndMs = safeStart + inDur
+        val outDur = (dur * 0.22f).toLong().coerceIn(240L, 750L)
+        val outStartMs = (safeEnd - outDur).coerceAtLeast(inEndMs + 100L)
+
+        return TextPresetBuildResult(
+            enablePerChar3D = false,
+            anchorGrouping = AnchorPointGrouping.WORD,
+            animators = listOf(
+                TextAnimator(
+                    name = "Animator $nextIndex (Word Rise In)",
+                    enable3D = false,
+                    rangeSelector = RangeSelector(
+                        start = AnimatedProperty(0f),
+                        end = AnimatedProperty(100f),
+                        offset = AnimatedProperty(
+                            baseValue = -100f,
+                            keyframes = listOf(
+                                Keyframe(
+                                    timeMs = safeStart,
+                                    value = -100f,
+                                    easingToNext = EasingCurve.fromPreset(EasingPreset.LINEAR)
+                                ),
+                                Keyframe(
+                                    timeMs = inEndMs,
+                                    value = 100f,
+                                    easingToNext = EasingCurve.fromPreset(EasingPreset.LINEAR)
+                                )
+                            )
+                        ),
+                        basedOn = RangeBasedOn.WORDS,
+                        shape = RangeShape.RAMP_UP,
+                        easeHigh = AnimatedProperty(85f),
+                        easeLow = AnimatedProperty(15f)
+                    ),
+                    enabledProperties = setOf(
+                        TextAnimatorPropertyType.POSITION,
+                        TextAnimatorPropertyType.BLUR,
+                        TextAnimatorPropertyType.OPACITY
+                    ),
+                    posY = AnimatedProperty(72f),
+                    blur = AnimatedProperty(18f),
+                    blurUnlinked = false,
+                    opacity = AnimatedProperty(0f)
+                ),
+                TextAnimator(
+                    name = "Animator ${nextIndex + 1} (Exit Blur & Fade)",
+                    enable3D = false,
+                    rangeSelector = RangeSelector(
+                        start = AnimatedProperty(0f),
+                        end = AnimatedProperty(100f),
+                        offset = AnimatedProperty(0f),
+                        basedOn = RangeBasedOn.WORDS,
+                        shape = RangeShape.SQUARE,
+                        easeHigh = AnimatedProperty(0f),
+                        easeLow = AnimatedProperty(0f)
+                    ),
+                    enabledProperties = setOf(
+                        TextAnimatorPropertyType.BLUR,
+                        TextAnimatorPropertyType.OPACITY
+                    ),
+                    blur = AnimatedProperty(
+                        baseValue = 0f,
+                        keyframes = listOf(
+                            Keyframe(timeMs = safeStart, value = 0f, easingToNext = EasingCurve.fromPreset(EasingPreset.LINEAR)),
+                            Keyframe(timeMs = outStartMs, value = 0f, easingToNext = EasingCurve.fromPreset(EasingPreset.EASE_IN)),
+                            Keyframe(timeMs = safeEnd, value = 20f, easingToNext = EasingCurve.fromPreset(EasingPreset.LINEAR))
+                        )
+                    ),
+                    blurUnlinked = false,
+                    opacity = AnimatedProperty(
+                        baseValue = 1f,
+                        keyframes = listOf(
+                            Keyframe(timeMs = safeStart, value = 1f, easingToNext = EasingCurve.fromPreset(EasingPreset.LINEAR)),
+                            Keyframe(timeMs = outStartMs, value = 1f, easingToNext = EasingCurve.fromPreset(EasingPreset.EASE_IN)),
+                            Keyframe(timeMs = safeEnd, value = 0f, easingToNext = EasingCurve.fromPreset(EasingPreset.LINEAR))
+                        )
+                    )
+                )
+            )
+        )
+    }
 
     fun byCategory(category: TextPresetCategory): List<TextPresetDefinition> =
         allPresets.filter { it.category == category }

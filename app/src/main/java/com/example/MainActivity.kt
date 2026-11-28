@@ -289,7 +289,13 @@ fun AfterEffectsAppRoot(
                     onToggleHardwareAccel = { viewModel.toggleHardwareAccel() },
                     onToggleGridGuides = { viewModel.toggleGridGuides() },
                     onToggleAutoSave = { viewModel.toggleAutoSave() },
-                    onShowMessage = { viewModel.showSnackbar(it) }
+                    onShowMessage = { viewModel.showSnackbar(it) },
+                    onUseCloudVaultClipFromHome = { localFile, clip ->
+                        viewModel.openCloudVaultClipInNewProject(localFile, clip)
+                    },
+                    onImportCreatorToolMedia = { localFile, isAudio, title ->
+                        viewModel.importCreatorToolMediaToTimeline(localFile, isAudio, title)
+                    }
                 )
 
                 StudioDestination.CREATE_PROJECT -> CreateProjectScreen(

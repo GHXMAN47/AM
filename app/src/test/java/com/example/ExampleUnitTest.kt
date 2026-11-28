@@ -3294,8 +3294,492 @@ class ExampleUnitTest {
     assertTrue(com.example.model.ExtendedVectorShapes.search("simcard").size == 2)
     assertTrue(com.example.model.ExtendedVectorShapes.search("notch nav bar").any { it.id == "notch_nav_bar" })
   }
+
+  @Test
+  fun qualityEnhanceAiClean4k_presetsDefaultsDenoiseAndHaloFreeCas() {
+    val registry = com.example.model.effects.EffectRegistry
+    val spec = registry.findById(EffectCatalog.ID_OTHER_HDR_QUALITY_CC)!!
+    assertEquals("Quality Enhance (AI Clean 4K)", spec.name)
+
+    // Verify 4 exact presets & 7 exact defaults
+    val presetParam = spec.params.first { it.key == "preset" }
+    assertEquals(
+      listOf("AI Clean 4K", "Portrait / Smooth Skin", "Anime / Clean Lineart", "Crisp Cinema"),
+      presetParam.options
+    )
+    val inst = spec.createInstance()
+    assertEquals(100.0f, inst.eval("mix", 0L), 1e-4f)
+    assertEquals(55.0f, inst.eval("aiCleanDenoise", 0L), 1e-4f)
+    assertEquals(50.0f, inst.eval("smartEdgeCrispness", 0L), 1e-4f)
+    assertEquals(80.0f, inst.eval("haloSuppression", 0L), 1e-4f)
+    assertEquals(40.0f, inst.eval("flatSkinSmoothness", 0L), 1e-4f)
+    assertEquals(20.0f, inst.eval("microContrastClarity", 0L), 1e-4f)
+    assertEquals(15.0f, inst.eval("colorDynamicPolish", 0L), 1e-4f)
+
+    // Verify preset switching updates all sliders cleanly
+    val portrait = com.example.model.effects.OtherProPart1Effects.applyQualityEnhancePreset(inst, 1, 500L)
+    assertEquals(1, portrait.evalInt("preset", 500L))
+    assertEquals(78.0f, portrait.eval("flatSkinSmoothness", 500L), 1e-4f)
+    val anime = com.example.model.effects.OtherProPart1Effects.applyQualityEnhancePreset(inst, 2, 1000L)
+    assertEquals(82.0f, anime.eval("aiCleanDenoise", 1000L), 1e-4f)
+    assertEquals(76.0f, anime.eval("smartEdgeCrispness", 1000L), 1e-4f)
+    val cinema = com.example.model.effects.OtherProPart1Effects.applyQualityEnhancePreset(inst, 3, 1500L)
+    assertEquals(38.0f, cinema.eval("microContrastClarity", 1500L), 1e-4f)
+
+    // Verify global search discovery
+    assertTrue(registry.searchGlobal("quality enhance").any { it.id == EffectCatalog.ID_OTHER_HDR_QUALITY_CC })
+    assertTrue(registry.searchGlobal("ai clean").any { it.id == EffectCatalog.ID_OTHER_HDR_QUALITY_CC })
+    assertTrue(registry.searchGlobal("hdr quality cc").any { it.id == EffectCatalog.ID_OTHER_HDR_QUALITY_CC })
+
+    // Verify Stage 1 denoise reduces flat-surface noise variance & Stage 2 CAS avoids edge ringing halos
+    val w = 24
+    val h = 24
+    val srcPx = IntArray(w * h)
+    for (y in 0 until h) {
+      for (x in 0 until w) {
+        val isRight = x >= 12
+        val base = if (isRight) 200 else 60
+        // Subtle compression/grain jitter on left half, clean step edge at x=12
+        val noise = if (!isRight) (((x * 7 + y * 13) % 5) - 2) * 5 else 0
+        val v = (base + noise).coerceIn(0, 255)
+        val alpha = if (y == 0) 128 else 255
+        srcPx[y * w + x] = (alpha shl 24) or (v shl 16) or (v shl 8) or v
+      }
+    }
+
+    val dstPx = IntArray(w * h)
+    com.example.engine.effects.AiCleanEnhanceGpuPipeline.enhancePixelsCpuFallback(
+      srcPx = srcPx,
+      dstPx = dstPx,
+      w = w,
+      h = h,
+      p = com.example.engine.effects.AiCleanEnhanceGpuPipeline.Params(
+        presetMode = 0,
+        mix = 1.0f,
+        denoise = 0.70f,
+        crispness = 0.65f,
+        haloSuppress = 1.0f,
+        flatSmooth = 0.55f,
+        microContrast = 0.15f,
+        colorPolish = 0.0f
+      )
+    )
+
+    // 1. Alpha preserved identically
+    for (i in srcPx.indices) {
+      assertEquals((srcPx[i] ushr 24) and 0xFF, (dstPx[i] ushr 24) and 0xFF)
+    }
+
+    // 2. Flat noisy left region variance is substantially reduced
+    fun regionVariance(arr: IntArray): Double {
+      var sum = 0.0; var sumSq = 0.0; var cnt = 0
+      for (y in 4 until 20) {
+        for (x in 2 until 9) {
+          val v = ((arr[y * w + x] ushr 16) and 0xFF).toDouble()
+          sum += v; sumSq += v * v; cnt++
+        }
+      }
+      val mean = sum / cnt
+      return (sumSq / cnt) - mean * mean
+    }
+    assertTrue(
+      "Expected Stage 1 YCbCr denoise to reduce flat-surface noise variance",
+      regionVariance(dstPx) < regionVariance(srcPx) * 0.6
+    )
+
+    // 3. Hard step edge at x=11..12 has ZERO white/black ringing halos beyond [50, 206]
+    for (y in 4 until 20) {
+      val leftEdge = (dstPx[y * w + 11] ushr 16) and 0xFF
+      val rightEdge = (dstPx[y * w + 12] ushr 16) and 0xFF
+      assertTrue("No dark ringing halo on dark edge side (got $leftEdge)", leftEdge >= 48)
+      assertTrue("No bright ringing halo on bright edge side (got $rightEdge)", rightEdge <= 206)
+      assertTrue("Edge contrast remains crisp (left=$leftEdge, right=$rightEdge)", rightEdge - leftEdge >= 115)
+    }
+
+    // 4. Master Strength / Mix = 0% is exact pass-through
+    val zeroOut = IntArray(w * h)
+    com.example.engine.effects.AiCleanEnhanceGpuPipeline.enhancePixelsCpuFallback(
+      srcPx, zeroOut, w, h, com.example.engine.effects.AiCleanEnhanceGpuPipeline.Params(mix = 0f)
+    )
+    assertArrayEquals(srcPx, zeroOut)
+  }
+
+  @Test
+  fun cloudClipVault_jsonRoundTrip_categoryFilters_lruCacheCap_andFormatting() {
+    val vault = com.example.data.CloudClipVaultManager
+
+    // 1. Default safety constants for low-end devices
+    assertEquals(250, vault.DEFAULT_CACHE_CAP_MB)
+    assertEquals(64 * 1024, vault.STREAM_BUFFER_BYTES)
+    assertEquals("Reconnect Cloud / Check Internet", vault.RECONNECT_ERROR_MESSAGE)
+
+    // 2. JSON round-trip with escaped characters & all 4 assignable categories
+    val sampleClips = listOf(
+      com.example.data.CloudClipItem(
+        id = "c1",
+        title = "Twixtor \"Gojo\" 60fps",
+        category = com.example.data.CloudClipCategory.TWIXTOR_CLIPS,
+        durationMs = 8_500L,
+        width = 1080,
+        height = 1920,
+        fileSizeBytes = 18L * 1024L * 1024L,
+        cloudUriString = "content://com.google.android.apps.docs.storage/document/acc=1;doc=101",
+        mimeType = "video/mp4",
+        thumbnailPath = "/data/user/0/app/files/vault_thumbs/thumb_c1.jpg",
+        addedAtMs = 1_700_000_001L
+      ),
+      com.example.data.CloudClipItem(
+        id = "c2",
+        title = "Particles Overlay",
+        category = com.example.data.CloudClipCategory.OVERLAYS,
+        durationMs = 4_000L,
+        width = 3840,
+        height = 2160,
+        fileSizeBytes = 42L * 1024L * 1024L,
+        cloudUriString = "content://com.microsoft.skydrive.content.StorageAccessProvider/document/202",
+        mimeType = "video/mp4",
+        thumbnailPath = null,
+        addedAtMs = 1_700_000_002L
+      ),
+      com.example.data.CloudClipItem(
+        id = "c3",
+        title = "Raw Anime Cut",
+        category = com.example.data.CloudClipCategory.RAW_CLIPS,
+        durationMs = 65_000L,
+        width = 1280,
+        height = 720,
+        fileSizeBytes = 12L * 1024L * 1024L,
+        cloudUriString = "content://com.android.externalstorage.documents/document/303",
+        mimeType = "video/mp4",
+        addedAtMs = 1_700_000_003L
+      ),
+      com.example.data.CloudClipItem(
+        id = "c4",
+        title = "Final Edit Export",
+        category = com.example.data.CloudClipCategory.EXPORTS,
+        durationMs = 15_000L,
+        width = 1920,
+        height = 1080,
+        fileSizeBytes = 25L * 1024L * 1024L,
+        cloudUriString = "content://com.dropbox.android/document/404",
+        mimeType = "video/mp4",
+        addedAtMs = 1_700_000_004L
+      )
+    )
+
+    val json = vault.encodeVaultItemsJson(sampleClips)
+    val decoded = vault.decodeVaultItemsJson(json)
+    assertEquals(sampleClips, decoded)
+
+    // 3. Category filtering across All + 4 tags
+    assertEquals(4, vault.filterClips(decoded, com.example.data.CloudClipCategory.ALL).size)
+    assertEquals(listOf("c1"), vault.filterClips(decoded, com.example.data.CloudClipCategory.TWIXTOR_CLIPS).map { it.id })
+    assertEquals(listOf("c2"), vault.filterClips(decoded, com.example.data.CloudClipCategory.OVERLAYS).map { it.id })
+    assertEquals(listOf("c3"), vault.filterClips(decoded, com.example.data.CloudClipCategory.RAW_CLIPS).map { it.id })
+    assertEquals(listOf("c4"), vault.filterClips(decoded, com.example.data.CloudClipCategory.EXPORTS).map { it.id })
+
+    // 4. Resolution & formatting helpers
+    assertEquals("1080p", decoded[0].resolutionLabel)
+    assertEquals("4K", decoded[1].resolutionLabel)
+    assertEquals("720p", decoded[2].resolutionLabel)
+    assertEquals("1:05", vault.formatDurationCompact(65_000L))
+    assertTrue(vault.formatStorageMb(25L * 1024L * 1024L).contains("25.0 MB"))
+
+    // 5. LRU Cache Cap eviction removes oldest files first while protecting active file
+    val tempDir = java.io.File(System.getProperty("java.io.tmpdir"), "vault_lru_test_${System.nanoTime()}")
+    tempDir.mkdirs()
+    try {
+      val fOld = java.io.File(tempDir, "vault_old.mp4").apply {
+        writeBytes(ByteArray(4096))
+        setLastModified(1_000L)
+      }
+      val fMid = java.io.File(tempDir, "vault_mid.mp4").apply {
+        writeBytes(ByteArray(4096))
+        setLastModified(2_000L)
+      }
+      val fActive = java.io.File(tempDir, "vault_active.mp4").apply {
+        writeBytes(ByteArray(4096))
+        setLastModified(500L) // Even if timestamp is oldest, protected file must survive!
+      }
+      val freed = vault.enforceLruCacheCap(
+        cacheDir = tempDir,
+        maxBytes = 8192L,
+        protectedFileName = fActive.name
+      )
+      assertEquals(4096L, freed)
+      assertFalse("Oldest non-protected temp clip must be evicted", fOld.exists())
+      assertTrue("Newer temp clip within cap must stay", fMid.exists())
+      assertTrue("Protected active clip must never be evicted", fActive.exists())
+      assertTrue(vault.computeDirectorySizeBytes(tempDir) <= 8192L)
+    } finally {
+      tempDir.deleteRecursively()
+    }
+  }
+
+  @Test
+  fun creatorTools_convertCase_lyricsParser_andDownloaderHelpers() {
+    // 1. Convert Case: all 8 text transformation styles + live stats
+    val conv = com.example.ui.TextCaseConverter
+    assertEquals(
+      "Hello world! How are you?\nNew line here.",
+      conv.convert("hELLO WORLD! hOW ARE YOU?\nnEW LINE HERE.", com.example.ui.TextCaseMode.SENTENCE)
+    )
+    assertEquals("hello world", conv.convert("HeLLo WoRLd", com.example.ui.TextCaseMode.LOWER))
+    assertEquals("HELLO WORLD", conv.convert("HeLLo WoRLd", com.example.ui.TextCaseMode.UPPER))
+    assertEquals("Blinding Lights Edit", conv.convert("blinding lights edit", com.example.ui.TextCaseMode.CAPITALIZED))
+    assertEquals("aLtErNaTiNg cAsE", conv.convert("Alternating Case", com.example.ui.TextCaseMode.ALTERNATING))
+    assertEquals("hELLO wORLD", conv.convert("Hello World", com.example.ui.TextCaseMode.INVERSE))
+    assertEquals("A E S T H E T I C", conv.convert("aesthetic", com.example.ui.TextCaseMode.AESTHETIC_SPACED))
+    assertEquals(
+      "First lyric line\nSecond lyric line",
+      conv.convert("  First   lyric   line \n\n   \n\tSecond  lyric\tline  \n", com.example.ui.TextCaseMode.CLEAN_LINES)
+    )
+    val stats = conv.computeStats("Line one\nLine two here")
+    assertEquals(22, stats.characters)
+    assertEquals(5, stats.words)
+    assertEquals(2, stats.lines)
+
+    // 2. Song Lyrics Finder: lrclib.net JSON + LRC timestamp stripping + lyrics.ovh fallback + copyable lines
+    val lyricsEngine = com.example.ui.LyricsFinderEngine
+    val lrclibSample = """
+      [
+        {
+          "id": 101,
+          "trackName": "Night Drive",
+          "artistName": "Synth Wave",
+          "albumName": "Neon EP",
+          "plainLyrics": "City lights\nFade \"away\" tonight\n\nKeep running"
+        },
+        {
+          "id": 102,
+          "trackName": "Synced Track",
+          "artistName": "Demo Artist",
+          "syncedLyrics": "[00:04.20] First beat drop\n[00:08.50] Second verse"
+        }
+      ]
+    """.trimIndent()
+    val parsed = lyricsEngine.parseLrclibSearchJson(lrclibSample)
+    assertEquals(2, parsed.size)
+    assertEquals("Night Drive", parsed[0].trackName)
+    assertEquals("Synth Wave", parsed[0].artistName)
+    assertTrue(parsed[0].plainLyrics.contains("Fade \"away\" tonight"))
+    assertEquals("First beat drop\nSecond verse", parsed[1].plainLyrics)
+
+    val lines = lyricsEngine.splitCopyableLines(parsed[0].plainLyrics)
+    assertEquals(listOf("City lights", "Fade \"away\" tonight", "Keep running"), lines)
+
+    val ovhParsed = lyricsEngine.parseLyricsOvhJson(
+      """{"lyrics":"Line A\r\nLine B"}""",
+      fallbackSong = "Test Song",
+      fallbackArtist = "Test Artist"
+    )
+    assertNotNull(ovhParsed)
+    assertEquals("Line A\nLine B", ovhParsed!!.plainLyrics)
+
+    // 3. Downloader Engine: URL validation & safe filename derivation
+    val dl = com.example.ui.CreatorDownloaderEngine
+    assertTrue(dl.normalizeAndValidateUrl("").isFailure)
+    assertEquals("https://cdn.example.com/clip.mp4", dl.normalizeAndValidateUrl("cdn.example.com/clip.mp4").getOrNull())
+    assertEquals("clip.mp4", dl.deriveFileNameFromUrl("https://cdn.example.com/media/clip.mp4?token=123", "mp4"))
+    assertEquals("track_01.m4a", dl.deriveFileNameFromUrl("https://cdn.example.com/track 01.mp3", "m4a"))
+  }
+
+  @Test
+  fun presetsCleanup_fixedTextExplosion_andFourNewCleanTextPresets() {
+    val lib = com.example.model.StudioPresetLibrary
+    // 1. Only Text category remains — zero CC or Shake categories or presets
+    assertEquals(listOf(com.example.model.StudioPresetCategory.TEXT_ANIMATOR), com.example.model.StudioPresetCategory.entries)
+    val all = lib.allPresets()
+    assertEquals("Preset IDs must be unique", all.size, all.map { it.id }.toSet().size)
+    assertFalse("No CC presets may exist", all.any { it.name.contains("CC", ignoreCase = false) || it.name.contains("Crisp Warm HDR", ignoreCase = true) })
+    assertFalse("No Shake presets may exist", all.any { it.name.contains("Shake", ignoreCase = true) })
+
+    val forbiddenGlowShadowStrokeFx = setOf(
+      EffectCatalog.ID_DEEP_GLOW,
+      EffectCatalog.ID_CL_LIGHT_GLOW,
+      EffectCatalog.ID_CL_SOFT_GLOW,
+      EffectCatalog.ID_CL_DARK_GLOW,
+      EffectCatalog.ID_CL_LONG_SHADOW,
+      EffectCatalog.ID_CL_RADIAL_SHADOW,
+      EffectCatalog.ID_DE_GLOW,
+      EffectCatalog.ID_DE_GLOW_GAUSSIAN,
+      EffectCatalog.ID_DE_DROP_SHADOW_PLUS,
+      EffectCatalog.ID_DE_ADVANCE_SHADOW,
+      EffectCatalog.ID_DE_ADVANCE_STROKE,
+      EffectCatalog.ID_BLUR_DEEP_GLOW_AE,
+      EffectCatalog.ID_BLUR_GLOW_PRO
+    )
+
+    val requiredIds = listOf(
+      lib.ID_TEXT_EXPLOSION to "Text Explosion",
+      lib.ID_AE_POP_FLICKER to "AE Pop & Flicker",
+      lib.ID_ONE_WORD_VERTICAL_BLUR_HUE to "One-Word Vertical Blur Hue",
+      lib.ID_WORD_RISE_BLUR_REVEAL to "Word Rise Blur Reveal",
+      lib.ID_TURBULENT_DISPLACE_TEXT to "Turbulent Displace Text"
+    )
+    requiredIds.forEach { (id, expectedName) ->
+      val item = lib.findById(id)
+      assertNotNull("Missing required preset $expectedName ($id)", item)
+      assertEquals(expectedName, item!!.name)
+      val builtFx = item.buildEffects?.invoke(1000L, 4000L).orEmpty()
+      assertTrue(
+        "$expectedName must apply zero glow/bloom/shadow/stroke effects",
+        builtFx.none { it.definitionId in forbiddenGlowShadowStrokeFx }
+      )
+      val builtAnim = item.buildAnimators?.invoke(1000L, 4000L)
+      if (builtAnim != null) {
+        builtAnim.animators.forEach { anim ->
+          assertFalse("$expectedName must not override fill color", com.example.model.TextAnimatorPropertyType.FILL_COLOR in anim.enabledProperties)
+          assertFalse("$expectedName must not add stroke color", com.example.model.TextAnimatorPropertyType.STROKE_COLOR in anim.enabledProperties)
+          assertFalse("$expectedName must not add stroke width", com.example.model.TextAnimatorPropertyType.STROKE_WIDTH in anim.enabledProperties)
+        }
+      }
+    }
+
+    // 2. Fixed "Text Explosion": Hold -> 360° per-character radial scatter + velocity/spin/scale variation + motion blur burst + fade-out
+    val explosionItem = lib.findById(lib.ID_TEXT_EXPLOSION)!!
+    val explosionFx = explosionItem.buildEffects!!.invoke(1000L, 4000L).single()
+    assertEquals(EffectCatalog.ID_TEXT_EXPLOSION, explosionFx.definitionId)
+    assertEquals(0f, explosionFx.eval("progress", 1000L, -1f), 0.01f)
+    assertEquals(0f, explosionFx.eval("progress", 1500L, -1f), 0.01f)
+    assertTrue("Burst should launch rapidly", explosionFx.eval("progress", 2150L, -1f) > 50f)
+    assertEquals(100f, explosionFx.eval("progress", 4000L, -1f), 0.01f)
+    assertEquals(360f, explosionFx.eval("spreadAngle", 2500L, 0f), 0.01f)
+    assertTrue("Radial motion blur burst must be enabled", explosionFx.evalBool("motionBlurTrail", 2500L, false))
+    assertFalse("Clean radial explosion must not flicker", explosionFx.evalBool("flickerEnable", 2500L, true))
+
+    // Verify 360° scatter, randomized velocity, spin, scale variation & smooth fade across 8 characters
+    val holdPiece = TextExplosionRenderer.samplePiecePhysicsForTest(explosionFx, 0, 120f, 100f, 200f, 100f, 1200L)
+    assertEquals(0f, holdPiece.dx, 0.01f)
+    assertEquals(0f, holdPiece.dy, 0.01f)
+    assertEquals(1f, holdPiece.scale, 0.01f)
+    assertEquals(1f, holdPiece.alphaMult, 0.01f)
+
+    val burstPieces = (0 until 8).map { idx ->
+      TextExplosionRenderer.samplePiecePhysicsForTest(explosionFx, idx, 80f + idx * 35f, 100f, 200f, 100f, 2050L)
+    }
+    assertTrue("Characters must scatter both left and right", burstPieces.any { it.dx < -30f } && burstPieces.any { it.dx > 30f })
+    assertTrue("Characters must scatter both up and down (360°)", burstPieces.any { it.dy < -25f } && burstPieces.any { it.dy > 25f })
+    assertTrue("Characters must have varied per-char scale", burstPieces.map { it.scale }.let { it.max() - it.min() } > 0.10f)
+    assertTrue("Characters must have varied per-char rotation", burstPieces.map { it.rotZ }.let { it.max() - it.min() } > 40f)
+    assertTrue("Characters must have non-zero radial velocity for motion blur burst", burstPieces.all { kotlin.math.hypot(it.vx, it.vy) > 5f })
+
+    val endPiece = TextExplosionRenderer.samplePiecePhysicsForTest(explosionFx, 0, 120f, 100f, 200f, 100f, 4000L)
+    assertEquals(0f, endPiece.alphaMult, 0.01f)
+
+    // 3. "AE Pop & Flicker": left-to-right staggered scale pop + opacity fade-in + tracking settle + rhythmic opacity flicker
+    val popFlicker = lib.findById(lib.ID_AE_POP_FLICKER)!!.buildAnimators!!.invoke(1000L, 4000L)
+    assertEquals(2, popFlicker.animators.size)
+    val startChar0 = com.example.model.TextAnimatorEvaluator.accumulateAnimators(
+      animators = popFlicker.animators, charIndex = 0, totalChars = 8, charNoSpaceIndex = 0, totalCharsNoSpace = 8,
+      wordIndex = 0, totalWords = 1, lineIndex = 0, totalLines = 1, timeMs = 1000L, baseColor = 0xFFFFFFFFL
+    )
+    assertTrue("Char 0 starts popped down (0-20% scale)", startChar0.scaleX in 0.05f..0.22f)
+    assertEquals(0f, startChar0.opacityMult, 0.02f)
+    assertTrue("Tracking starts expanded for subtle settle", startChar0.trackingAdd > 4f)
+
+    val midChar0 = com.example.model.TextAnimatorEvaluator.accumulateAnimators(
+      animators = popFlicker.animators, charIndex = 0, totalChars = 8, charNoSpaceIndex = 0, totalCharsNoSpace = 8,
+      wordIndex = 0, totalWords = 1, lineIndex = 0, totalLines = 1, timeMs = 1550L, baseColor = 0xFFFFFFFFL
+    )
+    val midChar7 = com.example.model.TextAnimatorEvaluator.accumulateAnimators(
+      animators = popFlicker.animators, charIndex = 7, totalChars = 8, charNoSpaceIndex = 7, totalCharsNoSpace = 8,
+      wordIndex = 0, totalWords = 1, lineIndex = 0, totalLines = 1, timeMs = 1550L, baseColor = 0xFFFFFFFFL
+    )
+    assertTrue("Left-to-right stagger: char 0 scales up ahead of char 7", midChar0.scaleX > midChar7.scaleX + 0.1f)
+
+    val settledChar0 = com.example.model.TextAnimatorEvaluator.accumulateAnimators(
+      animators = popFlicker.animators, charIndex = 0, totalChars = 8, charNoSpaceIndex = 0, totalCharsNoSpace = 8,
+      wordIndex = 0, totalWords = 1, lineIndex = 0, totalLines = 1, timeMs = 3900L, baseColor = 0xFFFFFFFFL
+    )
+    assertEquals(1f, settledChar0.scaleX, 0.01f)
+    assertEquals(1f, settledChar0.opacityMult, 0.01f)
+    assertEquals(0f, settledChar0.trackingAdd, 0.01f)
+
+    // Rhythmic opacity flicker pulses during reveal/hold
+    val flickerSamples = (1300L..3200L step 40L).flatMap { t ->
+      (0 until 8).map { ci ->
+        com.example.model.TextAnimatorEvaluator.accumulateAnimators(
+          animators = listOf(popFlicker.animators[1]), charIndex = ci, totalChars = 8, charNoSpaceIndex = ci, totalCharsNoSpace = 8,
+          wordIndex = 0, totalWords = 1, lineIndex = 0, totalLines = 1, timeMs = t, baseColor = 0xFFFFFFFFL
+        ).opacityMult
+      }
+    }
+    assertTrue("Rhythmic flicker must dip opacity cleanly", flickerSamples.any { it < 0.35f })
+    assertTrue("Rhythmic flicker must pulse back to full opacity", flickerSamples.any { it > 0.95f })
+
+    // 4. "One-Word Vertical Blur Hue": 90° vertical directional blur entry/exit + continuous 0->360° Hue Shift + exit fade
+    val oneWordItem = lib.findById(lib.ID_ONE_WORD_VERTICAL_BLUR_HUE)!!
+    val oneWordFx = oneWordItem.buildEffects!!.invoke(1000L, 4000L)
+    val dirBlur = oneWordFx.first { it.definitionId == EffectCatalog.ID_BLUR_DIRECTIONAL_BLUR }
+    val hueShift = oneWordFx.first { it.definitionId == EffectCatalog.ID_CL_HUE_SHIFT }
+    assertEquals(90f, dirBlur.eval("angle", 1000L, 0f), 0.01f)
+    assertTrue("Strong vertical blur smear on entry", dirBlur.eval("strength", 1000L, 0f) >= 0.80f)
+    assertEquals(0f, dirBlur.eval("strength", 2500L, -1f), 0.01f)
+    assertTrue("Strong vertical blur smear on exit", dirBlur.eval("strength", 4000L, 0f) >= 0.80f)
+    assertEquals(0f, hueShift.eval("hueShift", 1000L, -1f), 0.01f)
+    assertEquals(180f, hueShift.eval("hueShift", 2500L, -1f), 1.0f)
+    assertEquals(360f, hueShift.eval("hueShift", 4000L, -1f), 0.01f)
+    val oneWordAnim = oneWordItem.buildAnimators!!.invoke(1000L, 4000L)
+    val midOpacity = com.example.model.TextAnimatorEvaluator.accumulateAnimators(
+      animators = oneWordAnim.animators, charIndex = 0, totalChars = 5, charNoSpaceIndex = 0, totalCharsNoSpace = 5,
+      wordIndex = 0, totalWords = 1, lineIndex = 0, totalLines = 1, timeMs = 2500L, baseColor = 0xFF38BDF8L
+    ).opacityMult
+    val exitOpacity = com.example.model.TextAnimatorEvaluator.accumulateAnimators(
+      animators = oneWordAnim.animators, charIndex = 0, totalChars = 5, charNoSpaceIndex = 0, totalCharsNoSpace = 5,
+      wordIndex = 0, totalWords = 1, lineIndex = 0, totalLines = 1, timeMs = 4000L, baseColor = 0xFF38BDF8L
+    ).opacityMult
+    assertEquals(1f, midOpacity, 0.01f)
+    assertEquals(0f, exitOpacity, 0.01f)
+
+    // 5. "Word Rise Blur Reveal": word-by-word Y-rise + blur-to-sharp + opacity in, clean blur + fade-out at end
+    val wordRise = lib.findById(lib.ID_WORD_RISE_BLUR_REVEAL)!!.buildAnimators!!.invoke(1000L, 4000L)
+    assertEquals(com.example.model.AnchorPointGrouping.WORD, wordRise.anchorGrouping)
+    val w0Start = com.example.model.TextAnimatorEvaluator.accumulateAnimators(
+      animators = wordRise.animators, charIndex = 0, totalChars = 15, charNoSpaceIndex = 0, totalCharsNoSpace = 13,
+      wordIndex = 0, totalWords = 3, lineIndex = 0, totalLines = 1, timeMs = 1000L, baseColor = 0xFFFFFFFFL
+    )
+    assertTrue("Word starts below baseline (positive Y)", w0Start.posY > 50f)
+    assertTrue("Word starts blurred", w0Start.blurPx >= 12f)
+    assertEquals(0f, w0Start.opacityMult, 0.02f)
+
+    val w0MidIn = com.example.model.TextAnimatorEvaluator.accumulateAnimators(
+      animators = wordRise.animators, charIndex = 0, totalChars = 15, charNoSpaceIndex = 0, totalCharsNoSpace = 13,
+      wordIndex = 0, totalWords = 3, lineIndex = 0, totalLines = 1, timeMs = 1500L, baseColor = 0xFFFFFFFFL
+    )
+    val w2MidIn = com.example.model.TextAnimatorEvaluator.accumulateAnimators(
+      animators = wordRise.animators, charIndex = 10, totalChars = 15, charNoSpaceIndex = 8, totalCharsNoSpace = 13,
+      wordIndex = 2, totalWords = 3, lineIndex = 0, totalLines = 1, timeMs = 1500L, baseColor = 0xFFFFFFFFL
+    )
+    assertTrue("Word 0 rises ahead of Word 2", w0MidIn.posY < w2MidIn.posY - 10f)
+    assertTrue("Word 0 sharpens ahead of Word 2", w0MidIn.blurPx < w2MidIn.blurPx - 2f)
+
+    val w0Hold = com.example.model.TextAnimatorEvaluator.accumulateAnimators(
+      animators = wordRise.animators, charIndex = 0, totalChars = 15, charNoSpaceIndex = 0, totalCharsNoSpace = 13,
+      wordIndex = 0, totalWords = 3, lineIndex = 0, totalLines = 1, timeMs = 2800L, baseColor = 0xFFFFFFFFL
+    )
+    assertEquals(0f, w0Hold.posY, 0.01f)
+    assertEquals(0f, w0Hold.blurPx, 0.01f)
+    assertEquals(1f, w0Hold.opacityMult, 0.01f)
+
+    val w0End = com.example.model.TextAnimatorEvaluator.accumulateAnimators(
+      animators = wordRise.animators, charIndex = 0, totalChars = 15, charNoSpaceIndex = 0, totalCharsNoSpace = 13,
+      wordIndex = 0, totalWords = 3, lineIndex = 0, totalLines = 1, timeMs = 4000L, baseColor = 0xFFFFFFFFL
+    )
+    assertTrue("Clean exit blur at clip end", w0End.blurPx >= 15f)
+    assertEquals(0f, w0End.opacityMult, 0.01f)
+
+    // 6. "Turbulent Displace Text": readable strength, smooth scale, animated evolution & offset keyframes
+    val turbFx = lib.findById(lib.ID_TURBULENT_DISPLACE_TEXT)!!.buildEffects!!.invoke(1000L, 4000L).single()
+    assertEquals(EffectCatalog.ID_DW_TURBULENT_DISPLACE, turbFx.definitionId)
+    val strength = turbFx.eval("strength", 2500L, 0f)
+    assertTrue("Strength must be balanced for readable text ($strength)", strength in 0.04f..0.12f)
+    assertTrue("Scale must be smooth for liquid text wave", turbFx.eval("scale", 2500L, 0f) >= 1.2f)
+    val evoStart = turbFx.eval("evolution", 1000L, 0f)
+    val evoEnd = turbFx.eval("evolution", 4000L, 0f)
+    assertTrue("Evolution must animate cleanly across clip ($evoStart -> $evoEnd)", evoEnd - evoStart >= 3.0f)
+    val offYStart = turbFx.eval("offset_y", 1000L, 0f)
+    val offYEnd = turbFx.eval("offset_y", 4000L, 0f)
+    assertTrue("Offset Y must animate smoothly across clip", kotlin.math.abs(offYEnd - offYStart) >= 20f)
+  }
 }
-
-
-
-

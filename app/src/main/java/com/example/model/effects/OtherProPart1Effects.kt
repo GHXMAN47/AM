@@ -1,7 +1,9 @@
 package com.example.model.effects
 
+import com.example.model.AnimatedProperty
 import com.example.model.EffectCatalog
 import com.example.model.EffectCategory
+import com.example.model.EffectInstance
 import com.example.model.EffectSpec
 import com.example.model.effects.EffectParamBuilders.angle
 import com.example.model.effects.EffectParamBuilders.colorParam
@@ -23,6 +25,12 @@ object OtherProPart1Effects {
     val BLEND_NMS = listOf("NORMAL", "MULTIPLY", "SCREEN")
     val BLEND_NS = listOf("NORMAL", "SCREEN")
     val BLEND_NSA = listOf("NORMAL", "SCREEN", "ADD")
+    val QUALITY_ENHANCE_PRESETS = listOf(
+        "AI Clean 4K",
+        "Portrait / Smooth Skin",
+        "Anime / Clean Lineart",
+        "Crisp Cinema"
+    )
     val BLEND_SAN = listOf("SCREEN", "ADD", "NORMAL")
 
     val CARD_WIPE_BACK_SIDES = listOf("Layer Below", "Same Layer", "Solid Color")
@@ -513,22 +521,23 @@ object OtherProPart1Effects {
             )
         ),
 
-        // 22. HDR Quality CC
+        // 22. Quality Enhance (AI Clean 4K) — Multi-Stage GPU Restoration (upgrades HDR Quality CC)
         EffectSpec(
             id = EffectCatalog.ID_OTHER_HDR_QUALITY_CC,
-            name = "HDR Quality CC",
+            name = "Quality Enhance (AI Clean 4K)",
             category = EffectCategory.OTHER,
-            summary = "One-click pro HDR micro-contrast clarity, sharpen, highlight/shadow recovery & tone punch",
+            summary = "AI-upscaler-style Topaz/Remini clean restoration & HDR Quality CC: YCbCr denoise, halo-free CAS crispness, noise-gated clarity & color polish",
             primaryKey = "mix",
             isTimeDependent = false,
             params = listOf(
-                slider("clarity", "Clarity", 40f, -100f, 200f, "%", null, 1),
-                slider("sharpen", "Sharpen", 30f, 0f, 200f, "%", null, 1),
-                slider("highlights", "Highlights", 10f, -100f, 100f, "%", null, 1),
-                slider("shadows", "Shadows", 15f, -100f, 100f, "%", null, 1),
-                slider("contrast", "Contrast", 15f, -100f, 100f, "%", null, 1),
-                slider("saturation", "Saturation", 10f, -100f, 100f, "%", null, 1),
-                slider("mix", "Mix", 100f, 0f, 100f, "%", null, 1)
+                dropdown("preset", "Preset", QUALITY_ENHANCE_PRESETS, 0),
+                slider("mix", "Master Strength / Mix", 100.0f, 0f, 100f, "%", null, 1),
+                slider("aiCleanDenoise", "AI Clean / Denoise", 55.0f, 0f, 100f, "%", null, 1),
+                slider("smartEdgeCrispness", "Smart Edge Crispness", 50.0f, 0f, 100f, "%", null, 1),
+                slider("haloSuppression", "Halo Suppression", 80.0f, 0f, 100f, "%", null, 1),
+                slider("flatSkinSmoothness", "Flat / Skin Smoothness", 40.0f, 0f, 100f, "%", null, 1),
+                slider("microContrastClarity", "Micro-Contrast / Clarity", 20.0f, 0f, 100f, "%", null, 1),
+                slider("colorDynamicPolish", "Color & Dynamic Polish", 15.0f, 0f, 100f, "%", null, 1)
             )
         ),
 
@@ -819,4 +828,56 @@ object OtherProPart1Effects {
             )
         )
     )
+
+    /**
+     * Applies one of the 4 curated Quality Enhance (AI Clean 4K) presets at [timeMs],
+     * updating all 7 keyframeable restoration sliders while preserving existing keyframe curves.
+     */
+    fun applyQualityEnhancePreset(fx: EffectInstance, presetIdx: Int, timeMs: Long): EffectInstance {
+        val clampedIdx = presetIdx.coerceIn(0, QUALITY_ENHANCE_PRESETS.lastIndex)
+        val overrides: Map<String, Float> = when (clampedIdx) {
+            1 -> mapOf( // Portrait / Smooth Skin
+                "mix" to 100.0f,
+                "aiCleanDenoise" to 68.0f,
+                "smartEdgeCrispness" to 42.0f,
+                "haloSuppression" to 90.0f,
+                "flatSkinSmoothness" to 78.0f,
+                "microContrastClarity" to 12.0f,
+                "colorDynamicPolish" to 18.0f
+            )
+            2 -> mapOf( // Anime / Clean Lineart
+                "mix" to 100.0f,
+                "aiCleanDenoise" to 82.0f,
+                "smartEdgeCrispness" to 76.0f,
+                "haloSuppression" to 92.0f,
+                "flatSkinSmoothness" to 65.0f,
+                "microContrastClarity" to 16.0f,
+                "colorDynamicPolish" to 32.0f
+            )
+            3 -> mapOf( // Crisp Cinema
+                "mix" to 100.0f,
+                "aiCleanDenoise" to 30.0f,
+                "smartEdgeCrispness" to 58.0f,
+                "haloSuppression" to 85.0f,
+                "flatSkinSmoothness" to 18.0f,
+                "microContrastClarity" to 38.0f,
+                "colorDynamicPolish" to 22.0f
+            )
+            else -> mapOf( // 0: AI Clean 4K (default)
+                "mix" to 100.0f,
+                "aiCleanDenoise" to 55.0f,
+                "smartEdgeCrispness" to 50.0f,
+                "haloSuppression" to 80.0f,
+                "flatSkinSmoothness" to 40.0f,
+                "microContrastClarity" to 20.0f,
+                "colorDynamicPolish" to 15.0f
+            )
+        }
+        val nextParams = fx.params.toMutableMap()
+        nextParams["preset"] = (nextParams["preset"] ?: AnimatedProperty(0f)).setValueAt(timeMs, clampedIdx.toFloat())
+        overrides.forEach { (k, v) ->
+            nextParams[k] = (nextParams[k] ?: AnimatedProperty(v)).setValueAt(timeMs, v)
+        }
+        return fx.copy(params = nextParams)
+    }
 }

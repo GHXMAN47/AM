@@ -228,77 +228,9 @@ object OtherProPart1RendererB {
         return out
     }
 
-    // 22. HDR Quality CC
-    private fun renderHdrQualityCc(src: Bitmap, fx: EffectInstance, ctx: EffectRenderContext): Bitmap? {
-        val t = ctx.timeMs
-        val clarity = fx.eval("clarity", t, 40f) / 100f
-        val sharpen = fx.eval("sharpen", t, 30f) / 100f
-        val highlights = fx.eval("highlights", t, 10f) / 100f
-        val shadows = fx.eval("shadows", t, 15f) / 100f
-        val contrast = 1f + fx.eval("contrast", t, 15f) / 100f
-        val sat = 1f + fx.eval("saturation", t, 10f) / 100f
-        val mix = clamp01(fx.eval("mix", t, 100f) / 100f)
-
-        val w = src.width
-        val h = src.height
-        val srcPx = ExportBufferPool.obtainIntArray(w * h)
-        val dstPx = ExportBufferPool.obtainIntArray(w * h)
-        src.getPixels(srcPx, 0, w, 0, 0, w, h)
-
-        for (y in 0 until h) {
-            val rowOff = y * w
-            val ym = max(0, y - 1) * w
-            val yp = min(h - 1, y + 1) * w
-            for (x in 0 until w) {
-                val p = srcPx[rowOff + x]
-                val a = (p ushr 24) and 0xFF
-                if (a == 0) {
-                    dstPx[rowOff + x] = 0
-                    continue
-                }
-                val r0 = ((p ushr 16) and 0xFF) / 255f
-                val g0 = ((p ushr 8) and 0xFF) / 255f
-                val b0 = (p and 0xFF) / 255f
-
-                // Fast O(1) 4-neighbor high-pass for sharpen + local micro-contrast clarity
-                val xm = max(0, x - 1)
-                val xp = min(w - 1, x + 1)
-                val p1 = srcPx[ym + x]
-                val p2 = srcPx[yp + x]
-                val p3 = srcPx[rowOff + xm]
-                val p4 = srcPx[rowOff + xp]
-                val avgR = (((p1 ushr 16) and 0xFF) + ((p2 ushr 16) and 0xFF) + ((p3 ushr 16) and 0xFF) + ((p4 ushr 16) and 0xFF)) / 1020f
-                val avgG = (((p1 ushr 8) and 0xFF) + ((p2 ushr 8) and 0xFF) + ((p3 ushr 8) and 0xFF) + ((p4 ushr 8) and 0xFF)) / 1020f
-                val avgB = ((p1 and 0xFF) + (p2 and 0xFF) + (p3 and 0xFF) + (p4 and 0xFF)) / 1020f
-
-                val detailGain = sharpen * 0.9f + clarity * 0.55f
-                var r = r0 + (r0 - avgR) * detailGain
-                var g = g0 + (g0 - avgG) * detailGain
-                var b = b0 + (b0 - avgB) * detailGain
-
-                val lum = (r * 0.299f + g * 0.587f + b * 0.114f).coerceIn(0f, 1f)
-                val toneShift = shadows * (1f - lum) * (1f - lum) * 0.35f + highlights * lum * lum * 0.35f
-                r = ((r + toneShift) - 0.5f) * contrast + 0.5f
-                g = ((g + toneShift) - 0.5f) * contrast + 0.5f
-                b = ((b + toneShift) - 0.5f) * contrast + 0.5f
-
-                val l2 = r * 0.299f + g * 0.587f + b * 0.114f
-                r = clamp01(l2 + (r - l2) * sat)
-                g = clamp01(l2 + (g - l2) * sat)
-                b = clamp01(l2 + (b - l2) * sat)
-
-                val fr = (r0 + (r - r0) * mix)
-                val fg = (g0 + (g - g0) * mix)
-                val fb = (b0 + (b - b0) * mix)
-                dstPx[rowOff + x] = (a shl 24) or ((fr * 255).toInt() shl 16) or ((fg * 255).toInt() shl 8) or (fb * 255).toInt()
-            }
-        }
-        val out = ExportBufferPool.obtainBitmap(w, h, clearTransparent = false)
-        out.setPixels(dstPx, 0, w, 0, 0, w, h)
-        ExportBufferPool.releaseIntArray(srcPx)
-        ExportBufferPool.releaseIntArray(dstPx)
-        return out
-    }
+    // 22. Quality Enhance (AI Clean 4K) — Multi-Stage OpenGL ES 2.0 GPU Pipeline
+    private fun renderHdrQualityCc(src: Bitmap, fx: EffectInstance, ctx: EffectRenderContext): Bitmap? =
+        AiCleanEnhanceGpuPipeline.render(src, fx, ctx)
 
     // 23. HighTech Tunnel
     private fun renderHighTechTunnel(src: Bitmap, fx: EffectInstance, ctx: EffectRenderContext): Bitmap? {

@@ -20,15 +20,12 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
-import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.ColorLens
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.TextFields
 import androidx.compose.material.icons.filled.Tune
-import androidx.compose.material.icons.filled.Vibration
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -141,7 +138,7 @@ fun EditorPresetsBottomSheet(
 
             Spacer(Modifier.height(12.dp))
 
-            // Scrollable Category Tabs: Text Animator, CC, Shake
+            // Active Preset Categories (Text only)
             LazyRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -268,14 +265,13 @@ fun StudioPresetCard(
     modifier: Modifier = Modifier
 ) {
     val accent = Color(preset.accentHex)
-    val isHeroCc = false
 
     Surface(
         color = StudioPanelElevated,
         shape = RoundedCornerShape(14.dp),
         border = BorderStroke(
-            width = if (isHeroCc) 1.25.dp else 1.dp,
-            color = if (isHeroCc) EmeraldAccent.copy(alpha = 0.72f) else StudioOutlineSubtle
+            width = 1.dp,
+            color = StudioOutlineSubtle
         ),
         modifier = modifier
             .fillMaxWidth()
@@ -325,7 +321,7 @@ fun StudioPresetCard(
                         }
                         Spacer(Modifier.height(2.dp))
                         Surface(
-                            color = if (isHeroCc) EmeraldAccentContainer else StudioBackground,
+                            color = StudioBackground,
                             shape = RoundedCornerShape(6.dp)
                         ) {
                             Text(
@@ -334,7 +330,7 @@ fun StudioPresetCard(
                                     fontSize = 9.5.sp,
                                     fontWeight = FontWeight.SemiBold
                                 ),
-                                color = if (isHeroCc) EmeraldAccent else accent,
+                                color = accent,
                                 modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                             )
                         }

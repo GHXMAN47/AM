@@ -581,12 +581,18 @@ fun EditorWorkspaceScreen(
                 project = project,
                 exportState = state.exportState,
                 isSavingToGallery = state.isSavingToGallery,
+                isSavingToCloud = state.isSavingToCloud,
+                autoSaveToCloudOnExport = state.autoSaveToCloudOnExport,
+                shouldPromptCloudSavePicker = state.shouldPromptCloudSavePicker,
                 onClose = { viewModel.setShowExportDialog(false) },
                 onStartExport = { fmt, res, fps, quality, sampleRate, audioBitrate ->
                     viewModel.startExport(fmt, res, fps, quality, sampleRate, audioBitrate)
                 },
                 onCancelExport = { viewModel.cancelExport() },
                 onSaveToGallery = { viewModel.saveCurrentExportToGallery() },
+                onSaveToCloud = { targetUri -> viewModel.saveCurrentExportToCloud(targetUri) },
+                onToggleAutoSaveToCloud = { enabled -> viewModel.toggleAutoSaveToCloudOnExport(enabled) },
+                onConsumeCloudSavePrompt = { viewModel.consumeCloudSavePickerPrompt() },
                 onPrepareShare = { cb -> viewModel.prepareExportShareUri(cb) },
                 onExportJsonPackage = onExportJsonPackage,
                 onExportXmlPackage = onExportXmlPackage,
@@ -641,7 +647,12 @@ fun EditorWorkspaceScreen(
             onAddCamera = { viewModel.addCameraLayer() },
             onAddLight = { viewModel.addLightLayer() },
             onInsertElement = { viewModel.insertSavedElement(it) },
-            onInsertTemplate = { idx -> viewModel.insertTemplateIntoActiveProject(idx) }
+            onInsertTemplate = { idx -> viewModel.insertTemplateIntoActiveProject(idx) },
+            onUseCloudVaultClip = { localFile, clip ->
+                viewModel.setShowAddLayerSheet(false)
+                viewModel.addCloudVaultClipToTimeline(localFile, clip)
+            },
+            onShowCloudMessage = { msg -> viewModel.showSnackbar(msg) }
         )
     }
 
@@ -729,6 +740,9 @@ fun EditorWorkspaceScreen(
             },
             onApplyTwixtor = { speed, smooth, motionBlur, motionBlurAmount, useRamp, curve ->
                 viewModel.applyTwixtorSettings(speed, smooth, motionBlur, motionBlurAmount, useRamp, curve)
+            },
+            onRenderTwixtorToCloud = { speed, smooth, motionBlur, motionBlurAmount, useRamp, curve ->
+                viewModel.renderTwixtorClipToCloud(speed, smooth, motionBlur, motionBlurAmount, useRamp, curve)
             },
             topazSplitCompareEnabled = state.topazSplitCompareEnabled,
             onToggleTopazSplitCompare = { viewModel.setTopazSplitCompare(it) },

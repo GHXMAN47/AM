@@ -89,7 +89,9 @@ data class ExportResult(
     val audioChannels: Int = TimelineAudioMixer.CHANNELS,
     val totalFramesWritten: Int = frameCount,
     val uniqueDecodedSourceFrames: Int = 0,
-    val hasVideoSourceLayers: Boolean = false
+    val hasVideoSourceLayers: Boolean = false,
+    val savedToCloudVault: Boolean = false,
+    val localTempFreed: Boolean = false
 ) {
     fun formatVerificationDiagnostic(): String {
         val written = totalFramesWritten.coerceAtLeast(frameCount)

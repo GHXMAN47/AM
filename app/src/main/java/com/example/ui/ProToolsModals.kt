@@ -94,6 +94,14 @@ fun ProToolsModalHost(
         useRamp: Boolean,
         velocityCurve: AnimatedProperty
     ) -> Unit,
+    onRenderTwixtorToCloud: (
+        speed: Float,
+        smooth: Boolean,
+        motionBlur: Boolean,
+        motionBlurAmount: Float,
+        useRamp: Boolean,
+        velocityCurve: AnimatedProperty
+    ) -> Unit = { _, _, _, _, _, _ -> },
     topazSplitCompareEnabled: Boolean = false,
     onToggleTopazSplitCompare: (Boolean) -> Unit = {},
     onApplyAiAutoCutout: (com.example.model.AiCutoutConfig) -> Unit = {},
@@ -159,7 +167,8 @@ fun ProToolsModalHost(
             selectedLayer = selectedLayer,
             playheadMs = playheadMs,
             onDismiss = onDismiss,
-            onApply = onApplyTwixtor
+            onApply = onApplyTwixtor,
+            onRenderToCloud = onRenderTwixtorToCloud
         )
         ProToolModal.AI_AUTO_CUTOUT -> AiAutoCutoutModalDialog(
             selectedLayer = selectedLayer,
@@ -850,6 +859,14 @@ private fun TwixtorModalDialog(
         motionBlurAmount: Float,
         useRamp: Boolean,
         velocityCurve: AnimatedProperty
+    ) -> Unit,
+    onRenderToCloud: (
+        speed: Float,
+        smooth: Boolean,
+        motionBlur: Boolean,
+        motionBlurAmount: Float,
+        useRamp: Boolean,
+        velocityCurve: AnimatedProperty
     ) -> Unit
 ) {
     val isVideo = selectedLayer?.type == LayerType.VIDEO && selectedLayer.mediaData != null
@@ -1273,6 +1290,36 @@ private fun TwixtorModalDialog(
                 },
                 fontWeight = FontWeight.Bold
             )
+        }
+
+        if (isVideo) {
+            OutlinedButton(
+                onClick = {
+                    val finalSpeed = speedInputText.toFloatOrNull()?.coerceIn(0.10f, 4.00f) ?: speed
+                    onRenderToCloud(finalSpeed, smooth, motionBlur, motionBlurAmount, useRamp, velocityCurve)
+                },
+                border = BorderStroke(1.dp, Color(0xFF38BDF8).copy(alpha = 0.65f)),
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(46.dp)
+                    .testTag("btn_twixtor_render_to_cloud")
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.CloudUpload,
+                    contentDescription = "Render Twixtor to Cloud Vault",
+                    tint = Color(0xFF38BDF8),
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(Modifier.width(7.dp))
+                Text(
+                    text = "Render Twixtor to Cloud & Free Space",
+                    color = StudioTextPrimary,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
         }
     }
 }

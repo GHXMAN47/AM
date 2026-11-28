@@ -124,6 +124,81 @@ object TextExplosionRenderer {
     )
 
     /**
+     * Primary Fixed "Text Explosion" Preset (360° Per-Character Radial Blast):
+     * Holds text cleanly at center during the opening phase, then triggers an explosive 360°
+     * outward radial blast from the text center where every individual character scatters with
+     * randomized velocity, independent 3D spin/rotation, directional/radial motion blur burst,
+     * per-character scale variation, and smooth alpha fade-out (zero glow, zero shadow, zero stroke).
+     */
+    fun buildRadialBurstExplosionPreset(
+        inst: EffectInstance,
+        layerStartMs: Long,
+        layerEndMs: Long
+    ): EffectInstance {
+        val safeStart = layerStartMs.coerceAtLeast(0L)
+        val dur = (layerEndMs - safeStart).coerceAtLeast(900L)
+        val safeEnd = safeStart + dur
+
+        // Phase 1: Hold text cleanly at center (0% progress for first ~20% of clip)
+        val burstStartMs = safeStart + (dur * 0.20f).toLong().coerceIn(180L, (dur * 0.32f).toLong())
+        // Phase 2: Explosive outward radial launch (~28% of clip -> 76% progress)
+        val driftStartMs = (burstStartMs + (dur * 0.28f).toLong().coerceIn(220L, (dur * 0.38f).toLong()))
+            .coerceAtMost(safeEnd - 220L)
+
+        val progressProp = AnimatedProperty(
+            baseValue = 0f,
+            keyframes = listOf(
+                Keyframe(
+                    timeMs = safeStart,
+                    value = 0f,
+                    easingToNext = EasingCurve.fromPreset(EasingPreset.LINEAR)
+                ),
+                Keyframe(
+                    timeMs = burstStartMs,
+                    value = 0f,
+                    easingToNext = EasingCurve(EasingPreset.CUSTOM, 0.06f, 0.94f, 0.16f, 1.0f)
+                ),
+                Keyframe(
+                    timeMs = driftStartMs,
+                    value = 76f,
+                    easingToNext = EasingCurve(EasingPreset.EASE_OUT, 0.22f, 0.68f, 0.42f, 1.0f)
+                ),
+                Keyframe(
+                    timeMs = safeEnd,
+                    value = 100f,
+                    easingToNext = EasingCurve.fromPreset(EasingPreset.LINEAR)
+                )
+            )
+        )
+
+        val updated = inst.params.toMutableMap()
+        fun fixed(key: String, value: Float) {
+            updated[key] = AnimatedProperty(value)
+        }
+
+        updated["progress"] = progressProp
+        fixed("mode", 0f)                  // Per-Character
+        fixed("speed", 1.55f)              // Energetic explosive blast speed
+        fixed("distance", 520f)            // Wide 360° outward scatter radius
+        fixed("originX", 0f)               // Centered radial blast origin
+        fixed("originY", 0f)
+        fixed("spreadAngle", 360f)         // True 360° omnidirectional radial scatter
+        fixed("blastDirection", 0f)
+        fixed("zBlast", 210f)              // Crisp 3D radial depth spread
+        fixed("drag", 64f)                 // Punchy initial blast tapering into smooth drift
+        fixed("gravity", 15f)              // Subtle natural settle
+        fixed("spin3D", 290f)              // Per-character spin/rotation
+        fixed("turbulence", 24f)           // Organic scatter variance
+        fixed("scaleDecay", -18f)          // Combined with per-character scale variation
+        fixed("fadeOutStart", 55f)         // Smooth Hermite alpha fade-out to 0%
+        fixed("flickerEnable", 0f)         // Pure clean explosion (no flicker)
+        fixed("flickerIntensity", 0f)
+        fixed("motionBlurTrail", 1f)       // Directional/radial motion blur burst ON
+
+        return inst.copy(params = updated)
+    }
+
+    /**
      * Preset 1 — Clean Explosion (Without Flicker):
      * Holds text cleanly at center during initial phase, triggers a snappy 360-degree radial
      * scatter burst using a fast ease-out curve that smoothly slows into a gentle floating drift,
@@ -241,7 +316,7 @@ object TextExplosionRenderer {
         return inst.copy(params = updated)
     }
 
-    private data class PiecePhysics(
+    internal data class PiecePhysics(
         val dx: Float,
         val dy: Float,
         val dz: Float,
@@ -462,19 +537,19 @@ object TextExplosionRenderer {
                 obtainGlyphSprite(piece.text, td, drawPaint, isStroke)
             } else null
 
-            // Optional Motion Blur / Echo Trail — strictly OFF by default so letters NEVER draw stepped ghost copies
-            if (params.motionBlurTrail && trailPaint != null && !isStroke && params.progress > 1.5f) {
+            // Optional directional/radial motion blur burst along each character's exact velocity vector
+            if (params.motionBlurTrail && trailPaint != null && !isStroke && params.progress > 1.2f) {
                 val speedMag = hypot(ph.vx, ph.vy)
-                if (speedMag > 10f * scaleToProject) {
-                    val blurR = (speedMag * 0.085f).coerceIn(2f * scaleToProject, 18f * scaleToProject)
+                if (speedMag > 8f * scaleToProject) {
+                    val blurR = (speedMag * 0.095f).coerceIn(2.5f * scaleToProject, 22f * scaleToProject)
                     trailPaint.maskFilter = BlurMaskFilter(blurR, BlurMaskFilter.Blur.NORMAL)
                     trailPaint.colorFilter = null
-                    val blurSamples = 4
+                    val blurSamples = 5
                     for (step in blurSamples downTo 1) {
                         val frac = step / (blurSamples + 1f)
-                        val streakDx = ph.dx - ph.vx * frac * 0.095f
-                        val streakDy = ph.dy - ph.vy * frac * 0.095f
-                        trailPaint.alpha = (baseAlpha * (0.16f * (1f - frac * 0.72f))).toInt().coerceIn(0, 255)
+                        val streakDx = ph.dx - ph.vx * frac * 0.13f
+                        val streakDy = ph.dy - ph.vy * frac * 0.13f
+                        trailPaint.alpha = (baseAlpha * (0.22f * (1f - frac * 0.68f))).toInt().coerceIn(0, 255)
                         if (trailPaint.alpha <= 1) continue
                         canvas.save()
                         apply3DPieceMatrix(
@@ -840,6 +915,7 @@ object TextExplosionRenderer {
         val rSpinZ = (hash01(seed, pieceIndex, 6) - 0.5f) * 2f
         val rTurb1 = hash01(seed, pieceIndex, 7)
         val rTurb2 = hash01(seed, pieceIndex, 8)
+        val rScale = hash01(seed, pieceIndex, 9)
 
         // 1. Blast Direction + Spread Angle
         val relX = anchorX - originX
@@ -853,13 +929,13 @@ object TextExplosionRenderer {
         val spreadRad = Math.toRadians(params.spreadAngle.toDouble()).toFloat()
 
         val launchAngle = if (params.spreadAngle >= 359f) {
-            // Full 360-degree independent per-character radial scatter vector blended lightly with outward direction
+            // Full 360-degree independent per-character radial scatter vector blended with outward direction
             val independent360 = rAngle * 2f * PI.toFloat()
             val deltaToRadial = atan2(
                 sin((radialAngleRad - independent360).toDouble()),
                 cos((radialAngleRad - independent360).toDouble())
             ).toFloat()
-            independent360 + deltaToRadial * 0.24f + baseDirRad
+            independent360 + deltaToRadial * 0.30f + baseDirRad
         } else {
             // Directional blast cone centered on blastDirection with angular width spreadAngle
             val radialBias = sin((radialAngleRad - baseDirRad).toDouble()).toFloat() * 0.35f
@@ -897,8 +973,9 @@ object TextExplosionRenderer {
         val rotY = params.spin3D * shapedU * rSpinY
         val rotZ = params.spin3D * shapedU * rSpinZ
 
-        // 5. Scale Decay & Smooth Opacity Fade-Out to 0%
-        val pieceScale = (1f + (params.scaleDecay / 100f) * shapedU).coerceIn(0.06f, 4.0f)
+        // 5. Scale Decay + Per-Character Scale Variation & Smooth Opacity Fade-Out to 0%
+        val scaleVariation = (rScale - 0.5f) * 0.46f * shapedU
+        val pieceScale = (1f + (params.scaleDecay / 100f) * shapedU + scaleVariation).coerceIn(0.08f, 4.0f)
         val fadeAlpha = if (params.fadeOutStart >= 99.5f || params.progress <= params.fadeOutStart) {
             1f
         } else {
@@ -938,6 +1015,26 @@ object TextExplosionRenderer {
             sparkFlash = flicker.sparkFlash.coerceIn(0f, 1f)
         )
     }
+
+    internal fun samplePiecePhysicsForTest(
+        fx: EffectInstance,
+        pieceIndex: Int,
+        anchorX: Float,
+        anchorY: Float,
+        originX: Float,
+        originY: Float,
+        timeMs: Long,
+        scaleToProject: Float = 1f
+    ): PiecePhysics = computePiecePhysics(
+        pieceIndex = pieceIndex,
+        anchorX = anchorX,
+        anchorY = anchorY,
+        originX = originX,
+        originY = originY,
+        params = readParams(fx, timeMs),
+        timeMs = timeMs,
+        scaleToProject = scaleToProject
+    )
 
     /**
      * Independent per-character deterministic random-seed flicker engine.

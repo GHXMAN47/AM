@@ -1,6 +1,7 @@
 package com.example.ui
 
 import android.graphics.BitmapFactory
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
@@ -71,7 +72,9 @@ fun DashboardHostScreen(
     onToggleHardwareAccel: () -> Unit = {},
     onToggleGridGuides: () -> Unit = {},
     onToggleAutoSave: () -> Unit = {},
-    onShowMessage: (String) -> Unit = {}
+    onShowMessage: (String) -> Unit = {},
+    onUseCloudVaultClipFromHome: (File, com.example.data.CloudClipItem) -> Unit = { _, _ -> },
+    onImportCreatorToolMedia: (File, Boolean, String) -> Unit = { _, _, _ -> }
 ) {
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
@@ -122,9 +125,10 @@ fun DashboardHostScreen(
 
                     val drawerItems = listOf(
                         Triple(DashboardTab.HOME, "Home", Icons.Outlined.Home),
-                        Triple(DashboardTab.PRESETS, "Presets (Text / CC / Shake)", Icons.Outlined.AutoAwesome),
+                        Triple(DashboardTab.CLOUD_VAULT, "Cloud Clip Vault", Icons.Outlined.CloudDone),
+                        Triple(DashboardTab.PRESETS, "Text Presets", Icons.Outlined.AutoAwesome),
                         Triple(DashboardTab.PROJECTS, "Projects (${state.projects.size})", Icons.Outlined.Folder),
-                        Triple(DashboardTab.TEMPLATES, "Templates & Elements", Icons.Outlined.DashboardCustomize)
+                        Triple(DashboardTab.TOOLS, "Creator Tools", Icons.Outlined.Build)
                     )
                     drawerItems.forEach { (tab, label, icon) ->
                         val selected = state.dashboardTab == tab
@@ -200,15 +204,22 @@ fun DashboardHostScreen(
             Column(modifier = Modifier.fillMaxSize()) {
                 DarkStudioTopBar(
                     darkVariant = state.darkStudioVariant,
+                    isCloudVaultActive = state.dashboardTab == DashboardTab.CLOUD_VAULT,
                     onOpenDrawer = { scope.launch { drawerState.open() } },
                     onToggleTheme = onToggleTheme,
                     onOpenFeedback = { showFeedbackDialog = true },
+                    onOpenCloudVault = {
+                        onSelectTab(
+                            if (state.dashboardTab == DashboardTab.CLOUD_VAULT) DashboardTab.HOME
+                            else DashboardTab.CLOUD_VAULT
+                        )
+                    },
                     onImportClick = onImportPackageClick,
                     onOpenSettings = { showSettingsDialog = true },
                     onOpenProfile = { showProfileDialog = true }
                 )
 
-                // Smooth spring tab switcher across Home, Presets, Projects, Templates
+                // Smooth spring tab switcher across Home, Presets, Projects, Templates & Cloud Vault
                 AnimatedContent(
                     targetState = state.dashboardTab,
                     transitionSpec = {
@@ -250,11 +261,22 @@ fun DashboardHostScreen(
                             onImportClick = onImportPackageClick
                         )
 
-                        DashboardTab.TEMPLATES -> DashboardTemplatesTab(
-                            elements = state.elements,
-                            onCreateFromTemplate = onCreateFromTemplate,
-                            onDeleteElement = onDeleteElement
-                        )
+                        DashboardTab.TOOLS -> {
+                            BackHandler { onSelectTab(DashboardTab.HOME) }
+                            DashboardCreatorToolsTab(
+                                onImportMediaToTimeline = onImportCreatorToolMedia,
+                                onShowMessage = onShowMessage
+                            )
+                        }
+
+                        DashboardTab.CLOUD_VAULT -> {
+                            BackHandler { onSelectTab(DashboardTab.HOME) }
+                            CloudClipVaultPanel(
+                                compactForSheet = false,
+                                onUseClipInTimeline = onUseCloudVaultClipFromHome,
+                                onShowMessage = onShowMessage
+                            )
+                        }
                     }
                 }
             }
@@ -312,7 +334,7 @@ fun DashboardHostScreen(
 }
 
 // =========================================================================
-// TAB 2: PRESETS TAB (Text Animator, CC with Crisp Warm HDR #1, Shake)
+// TAB 2: PRESETS TAB (Text Presets Only)
 // =========================================================================
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -331,12 +353,12 @@ private fun DashboardPresetsTab(
     ) {
         Spacer(Modifier.height(14.dp))
         Text(
-            text = "Presets Library",
+            text = "Text Presets",
             style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
             color = StudioTextPrimary
         )
         Text(
-            text = "Saved Text Animator & Text Explosion presets ready to apply in 1 tap.",
+            text = "Clean 1-tap Text Animator, Lyric, Distortion & 360° Text Explosion presets.",
             style = MaterialTheme.typography.bodySmall,
             color = StudioTextSecondary
         )
@@ -742,126 +764,137 @@ private fun ProjectGridCard(
 }
 
 // =========================================================================
-// TAB 4: TEMPLATES & SAVED ELEMENTS TAB
+// TAB 4: CREATOR TOOLS TAB (DOWNLOADER / LYRICS / CONVERT CASE)
 // =========================================================================
 
-@Composable
-private fun DashboardTemplatesTab(
-    elements: List<SavedElementItem>,
-    onCreateFromTemplate: (Int) -> Unit,
-    onDeleteElement: (String) -> Unit
+private enum class CreatorToolSection(
+    val label: String,
+    val subtitle: String,
+    val icon: androidx.compose.ui.graphics.vector.ImageVector
 ) {
-    val templates = remember {
-        listOf(
-            Triple(0, "Kinetic Lower Third", "Clean emerald editorial broadcast title with slide-in easing & glow"),
-            Triple(1, "Neon Motion Intro", "High-contrast 9:16 opener with animated shapes, glow & beat timing"),
-            Triple(2, "3D Text Animator Reel", "Per-character 3D tumble, range selector keyframes & cinematic depth"),
-            Triple(3, "Minimal Split Reveal", "Sleek dark studio product reveal with layered mask & typography")
-        )
-    }
+    DOWNLOADER("Downloader", "URL & Audio Extract", Icons.Outlined.DownloadForOffline),
+    LYRICS("Lyrics", "Find & 1-Tap Copy", Icons.Outlined.Lyrics),
+    CONVERT_CASE("Convert Case", "Edit Text Styles", Icons.Outlined.TextFields)
+}
 
-    LazyColumn(
+@Composable
+private fun DashboardCreatorToolsTab(
+    onImportMediaToTimeline: (File, Boolean, String) -> Unit,
+    onShowMessage: (String) -> Unit
+) {
+    var activeTool by remember { mutableStateOf(CreatorToolSection.DOWNLOADER) }
+    var convertCaseBuffer by remember { mutableStateOf("") }
+
+    Column(
         modifier = Modifier
             .fillMaxSize()
-            .testTag("dashboard_templates_tab"),
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 112.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+            .padding(horizontal = 16.dp, vertical = 12.dp)
+            .testTag("dashboard_tools_tab"),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        item {
+        // Header
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = "Creator Tools",
+                    style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.ExtraBold),
+                    color = StudioTextPrimary
+                )
+                Surface(
+                    color = EmeraldAccentContainer,
+                    shape = RoundedCornerShape(7.dp),
+                    border = BorderStroke(1.dp, EmeraldAccent.copy(alpha = 0.45f))
+                ) {
+                    Text(
+                        text = "BUILT-IN",
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontSize = 9.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 0.6.sp
+                        ),
+                        color = EmeraldAccent,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                    )
+                }
+            }
             Text(
-                text = "Templates",
-                style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
-                color = StudioTextPrimary
-            )
-            Text(
-                text = "Launch a ready-made composition and customize every layer & keyframe.",
+                text = "Download direct clips, extract audio from videos, find lyrics & format edit text.",
                 style = MaterialTheme.typography.bodySmall,
                 color = StudioTextSecondary
             )
-            Spacer(Modifier.height(6.dp))
         }
 
-        items(templates, key = { it.first }) { (idx, title, desc) ->
-            Surface(
-                color = StudioPanel,
-                shape = RoundedCornerShape(14.dp),
-                border = BorderStroke(1.dp, StudioOutlineSubtle),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(14.dp))
-                    .clickable { onCreateFromTemplate(idx) }
-                    .testTag("template_card_$idx")
-            ) {
-                Row(
-                    modifier = Modifier.padding(14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+        // Three Sleek Tool Switcher Cards: Downloader | Lyrics | Convert Case
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            CreatorToolSection.entries.forEach { tool ->
+                val selected = activeTool == tool
+                Surface(
+                    color = if (selected) EmeraldAccentContainer else StudioPanel,
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(
+                        width = if (selected) 1.5.dp else 1.dp,
+                        color = if (selected) EmeraldAccent else StudioOutlineSubtle
+                    ),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 66.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable { activeTool = tool }
+                        .testTag("creator_tool_tab_${tool.name}")
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        modifier = Modifier.weight(1f)
+                    Column(
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(44.dp)
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(EmeraldAccentContainer),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(Icons.Filled.DashboardCustomize, contentDescription = null, tint = EmeraldAccent)
-                        }
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = StudioTextPrimary)
-                            Text(desc, style = MaterialTheme.typography.bodySmall, color = StudioTextSecondary, maxLines = 2)
-                        }
-                    }
-                    Spacer(Modifier.width(8.dp))
-                    Surface(
-                        color = EmeraldAccent,
-                        shape = RoundedCornerShape(10.dp)
-                    ) {
+                        Icon(
+                            imageVector = tool.icon,
+                            contentDescription = tool.label,
+                            tint = if (selected) EmeraldAccent else StudioTextSecondary,
+                            modifier = Modifier.size(20.dp)
+                        )
                         Text(
-                            text = "Open",
-                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-                            color = StudioBackground,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                            text = tool.label,
+                            style = MaterialTheme.typography.labelMedium.copy(
+                                fontWeight = if (selected) FontWeight.ExtraBold else FontWeight.SemiBold,
+                                fontSize = 11.5.sp
+                            ),
+                            color = if (selected) EmeraldAccent else StudioTextPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
             }
         }
 
-        if (elements.isNotEmpty()) {
-            item {
-                Spacer(Modifier.height(10.dp))
-                Text(
-                    text = "Saved Reusable Elements (${elements.size})",
-                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
-                    color = StudioTextPrimary
+        // Active Tool Content Area
+        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+            when (activeTool) {
+                CreatorToolSection.DOWNLOADER -> CreatorDownloaderToolPanel(
+                    onImportToTimeline = onImportMediaToTimeline,
+                    onShowMessage = onShowMessage
                 )
-            }
-            items(elements, key = { it.id }) { elem ->
-                Surface(
-                    color = StudioPanel,
-                    shape = RoundedCornerShape(12.dp),
-                    border = BorderStroke(1.dp, StudioOutlineSubtle),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(elem.name, style = MaterialTheme.typography.labelLarge, color = StudioTextPrimary, fontWeight = FontWeight.SemiBold)
-                            Text("Reusable layer element", style = MaterialTheme.typography.labelSmall, color = StudioTextSecondary)
-                        }
-                        IconButton(onClick = { onDeleteElement(elem.id) }) {
-                            Icon(Icons.Outlined.Delete, contentDescription = "Delete element", tint = StudioDanger)
-                        }
-                    }
-                }
+
+                CreatorToolSection.LYRICS -> LyricsFinderToolPanel(
+                    onSendToConvertCase = { lyrics ->
+                        convertCaseBuffer = lyrics
+                        activeTool = CreatorToolSection.CONVERT_CASE
+                    },
+                    onShowMessage = onShowMessage
+                )
+
+                CreatorToolSection.CONVERT_CASE -> ConvertCaseToolPanel(
+                    text = convertCaseBuffer,
+                    onTextChange = { convertCaseBuffer = it },
+                    onShowMessage = onShowMessage
+                )
             }
         }
     }

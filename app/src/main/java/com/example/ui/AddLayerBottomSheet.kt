@@ -43,12 +43,14 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.data.CloudClipItem
 import com.example.model.ExtendedShapeSpec
 import com.example.model.ExtendedVectorShapes
 import com.example.model.SavedElementItem
 import com.example.model.ShapeBrowserCategory
 import com.example.model.ShapePreset
 import com.example.ui.theme.*
+import java.io.File
 import kotlin.math.cos
 import kotlin.math.min
 import kotlin.math.sin
@@ -107,9 +109,12 @@ fun AddLayerModalSheet(
     onAddCamera: () -> Unit,
     onAddLight: () -> Unit = {},
     onInsertElement: (SavedElementItem) -> Unit,
-    onInsertTemplate: (Int) -> Unit = {}
+    onInsertTemplate: (Int) -> Unit = {},
+    onUseCloudVaultClip: (File, CloudClipItem) -> Unit = { _, _ -> },
+    onShowCloudMessage: (String) -> Unit = {}
 ) {
     var activeCategory by remember { mutableStateOf(AddLayerCategory.SHAPE) }
+    var mediaSourceCloudVault by remember { mutableStateOf(false) }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     ModalBottomSheet(
@@ -209,13 +214,90 @@ fun AddLayerModalSheet(
                         }
 
                         AddLayerCategory.MEDIA -> {
-                            InAppVisualMediaBrowser(
-                                initialFilter = VisualMediaFilter.ALL,
-                                onSelectMedia = { uri, isVid -> onSelectDeviceMedia(uri, isVid) },
-                                onFallbackBrowseFiles = { isVid ->
-                                    if (isVid) onPickVideo() else onPickImage()
+                            Column(
+                                modifier = Modifier.fillMaxSize(),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                // Device Media | Cloud Vault segmented pill switcher
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(34.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(AddSheetSidebarBg)
+                                        .border(1.dp, StudioOutlineSubtle, RoundedCornerShape(10.dp))
+                                        .padding(3.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .fillMaxHeight()
+                                            .clip(RoundedCornerShape(7.dp))
+                                            .background(if (!mediaSourceCloudVault) EmeraldAccentContainer else Color.Transparent)
+                                            .clickable { mediaSourceCloudVault = false }
+                                            .testTag("add_media_tab_device"),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = "Device Media",
+                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                fontWeight = if (!mediaSourceCloudVault) FontWeight.Bold else FontWeight.Medium
+                                            ),
+                                            color = if (!mediaSourceCloudVault) EmeraldAccent else StudioTextSecondary
+                                        )
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .fillMaxHeight()
+                                            .clip(RoundedCornerShape(7.dp))
+                                            .background(if (mediaSourceCloudVault) EmeraldAccentContainer else Color.Transparent)
+                                            .clickable { mediaSourceCloudVault = true }
+                                            .testTag("add_media_tab_cloud_vault"),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Outlined.CloudDone,
+                                                contentDescription = null,
+                                                tint = if (mediaSourceCloudVault) EmeraldAccent else StudioTextSecondary,
+                                                modifier = Modifier.size(13.dp)
+                                            )
+                                            Text(
+                                                text = "Cloud Vault",
+                                                style = MaterialTheme.typography.labelSmall.copy(
+                                                    fontWeight = if (mediaSourceCloudVault) FontWeight.Bold else FontWeight.Medium
+                                                ),
+                                                color = if (mediaSourceCloudVault) EmeraldAccent else StudioTextSecondary
+                                            )
+                                        }
+                                    }
                                 }
-                            )
+
+                                Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                                    if (mediaSourceCloudVault) {
+                                        CloudClipVaultPanel(
+                                            compactForSheet = true,
+                                            onUseClipInTimeline = { localFile, clip ->
+                                                onUseCloudVaultClip(localFile, clip)
+                                            },
+                                            onShowMessage = onShowCloudMessage
+                                        )
+                                    } else {
+                                        InAppVisualMediaBrowser(
+                                            initialFilter = VisualMediaFilter.ALL,
+                                            onSelectMedia = { uri, isVid -> onSelectDeviceMedia(uri, isVid) },
+                                            onFallbackBrowseFiles = { isVid ->
+                                                if (isVid) onPickVideo() else onPickImage()
+                                            }
+                                        )
+                                    }
+                                }
+                            }
                         }
 
                         AddLayerCategory.AUDIO -> {

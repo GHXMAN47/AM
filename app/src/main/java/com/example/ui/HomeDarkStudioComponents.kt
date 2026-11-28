@@ -67,9 +67,11 @@ private val HOME_SECTIONS: List<HomeSectionSpec> = listOf(
 @Composable
 fun DarkStudioTopBar(
     darkVariant: Int,
+    isCloudVaultActive: Boolean = false,
     onOpenDrawer: () -> Unit,
     onToggleTheme: () -> Unit,
     onOpenFeedback: () -> Unit,
+    onOpenCloudVault: () -> Unit = {},
     onImportClick: () -> Unit,
     onOpenSettings: () -> Unit,
     onOpenProfile: () -> Unit
@@ -175,8 +177,21 @@ fun DarkStudioTopBar(
                     Spacer(Modifier.weight(1f))
                 }
 
-                // Right Icons: Import/Download, Tools/Settings, Profile
+                // Right Icons: Cloud Vault, Import/Download, Tools/Settings, Profile
                 Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(
+                        onClick = onOpenCloudVault,
+                        modifier = Modifier
+                            .size(40.dp)
+                            .testTag("top_bar_cloud_vault")
+                    ) {
+                        Icon(
+                            imageVector = if (isCloudVaultActive) Icons.Filled.CloudDone else Icons.Outlined.CloudDone,
+                            contentDescription = "Open Cloud Clip Vault",
+                            tint = if (isCloudVaultActive) EmeraldAccent else Color(0xFF38BDF8),
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
                     IconButton(
                         onClick = onImportClick,
                         modifier = Modifier
@@ -301,6 +316,13 @@ fun HomeExpandableBody(
                     color = StudioTextSecondary
                 )
             }
+        }
+
+        // Quick-access Cloud Clip Vault & Low-Storage Saver Card
+        item(key = "cloud_vault_quick_card") {
+            CloudVaultHomeQuickCard(
+                onOpenVault = { onNavigateTab(DashboardTab.CLOUD_VAULT) }
+            )
         }
 
         // 10 Clean Expandable Dark Rows with Emerald Green "+" icons
@@ -579,9 +601,9 @@ private fun HomeExpandedSectionContent(
                     modifier = Modifier.weight(1f)
                 )
                 HomeQuickActionPill(
-                    label = "Templates",
-                    icon = Icons.Outlined.DashboardCustomize,
-                    onClick = { onNavigateTab(DashboardTab.TEMPLATES) },
+                    label = "Creator Tools",
+                    icon = Icons.Outlined.Build,
+                    onClick = { onNavigateTab(DashboardTab.TOOLS) },
                     modifier = Modifier.weight(1f)
                 )
             }
@@ -639,9 +661,9 @@ private fun HomeExpandedSectionContent(
                     modifier = Modifier.weight(1f)
                 )
                 HomeQuickActionPill(
-                    label = "Starter Templates",
-                    icon = Icons.Outlined.Layers,
-                    onClick = { onNavigateTab(DashboardTab.TEMPLATES) },
+                    label = "Creator Tools",
+                    icon = Icons.Outlined.Build,
+                    onClick = { onNavigateTab(DashboardTab.TOOLS) },
                     modifier = Modifier.weight(1f)
                 )
             }
@@ -789,7 +811,7 @@ private fun HomeSwitchRow(
 }
 
 /**
- * Sleek Dark Studio Bottom Navigation Bar with 4 tabs (Home, Presets, Projects, Templates)
+ * Sleek Dark Studio Bottom Navigation Bar with 4 tabs (Home, Presets, Projects, Tools)
  * and a prominent floating emerald green circular "+" button in the exact center.
  */
 @Composable
@@ -856,12 +878,12 @@ fun DarkStudioBottomNavBar(
                     modifier = Modifier.weight(1f)
                 )
                 BottomNavItem(
-                    label = "Templates",
-                    icon = Icons.Outlined.DashboardCustomize,
-                    selectedIcon = Icons.Filled.DashboardCustomize,
-                    selected = currentTab == DashboardTab.TEMPLATES,
-                    onClick = { onSelectTab(DashboardTab.TEMPLATES) },
-                    testTag = "nav_tab_templates",
+                    label = "Tools",
+                    icon = Icons.Outlined.Build,
+                    selectedIcon = Icons.Filled.Build,
+                    selected = currentTab == DashboardTab.TOOLS,
+                    onClick = { onSelectTab(DashboardTab.TOOLS) },
+                    testTag = "nav_tab_tools",
                     modifier = Modifier.weight(1f)
                 )
             }

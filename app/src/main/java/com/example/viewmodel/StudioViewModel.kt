@@ -37,7 +37,8 @@ enum class DashboardTab {
     HOME,
     PRESETS,
     PROJECTS,
-    TEMPLATES
+    TOOLS,
+    CLOUD_VAULT
 }
 
 enum class PreviewQuality(val label: String, val shortLabel: String, val maxLongEdge: Int) {
@@ -179,6 +180,9 @@ data class StudioUiState(
     val xmlImportBanner: String? = null,
     val exportState: ExportUiState = ExportUiState.Idle,
     val isSavingToGallery: Boolean = false,
+    val isSavingToCloud: Boolean = false,
+    val autoSaveToCloudOnExport: Boolean = false,
+    val shouldPromptCloudSavePicker: Boolean = false,
     val darkStudioVariant: Int = 0,
     val defaultNewProjectFps: Int = 60,
     val defaultNewProjectRes: ResolutionPreset = ResolutionPreset.RES_1080P,
@@ -223,10 +227,14 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         StudioUiState(
             availableFonts = fontManager.listAllFonts(),
             exportState = ExportRepository.exportState.value,
-            customEasingPresets = customEasingPresetStore.loadAll()
+            customEasingPresets = customEasingPresetStore.loadAll(),
+            autoSaveToCloudOnExport = CloudClipVaultManager.isAutoSaveToCloudEnabled(application)
         )
     )
     val uiState: StateFlow<StudioUiState> = _uiState.asStateFlow()
+
+    @Volatile
+    private var pendingAutoCloudCategory: CloudClipCategory? = null
 
     private val undoStack = ArrayDeque<Project>()
     private val redoStack = ArrayDeque<Project>()
@@ -255,6 +263,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     init {
         StudioPresetLibrary.init(application)
+        CloudClipVaultManager.init(application)
         viewModelScope.launch {
             repository.ensureStarterData()
         }
@@ -276,7 +285,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 _uiState.update { current ->
                     current.copy(
                         exportState = nextExportState,
-                        isSavingToGallery = if (nextExportState is ExportUiState.Running) false else current.isSavingToGallery
+                        isSavingToGallery = if (nextExportState is ExportUiState.Running) false else current.isSavingToGallery,
+                        isSavingToCloud = if (nextExportState is ExportUiState.Running) false else current.isSavingToCloud
                     )
                 }
                 if (previousState is ExportUiState.Running && nextExportState is ExportUiState.Success) {
@@ -285,6 +295,24 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     if (!nextExportState.result.format.isAudio && active != null && exportedProj?.id == active.id) {
                         captureCurrentFrameAsThumbnail(showToast = false)
                     }
+                    // Low-Storage Auto-Save to Cloud Vault when enabled or triggered from Twixtor
+                    val autoCategory = pendingAutoCloudCategory
+                    if (autoCategory != null && !nextExportState.result.savedToCloudVault) {
+                        val appCtx = getApplication<Application>()
+                        if (CloudClipVaultManager.hasAccessibleLinkedFolder(appCtx)) {
+                            pendingAutoCloudCategory = null
+                            saveCurrentExportToCloud(
+                                targetUri = null,
+                                categoryOverride = autoCategory,
+                                freeLocalSpace = true
+                            )
+                        } else {
+                            // No folder linked yet: prompt system "Save to Drive / Cloud" picker
+                            _uiState.update { it.copy(shouldPromptCloudSavePicker = true) }
+                        }
+                    }
+                } else if (nextExportState is ExportUiState.Error || nextExportState is ExportUiState.Idle) {
+                    pendingAutoCloudCategory = null
                 }
                 previousState = nextExportState
             }
@@ -2184,8 +2212,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     /**
-     * Applies any 1-tap preset from [StudioPresetLibrary] (Text Animator, CC — including the exact
-     * 13-layer "Crisp Warm HDR" stack — or Shake) onto the currently selected layer with Undo support.
+     * Applies any 1-tap Text preset from [StudioPresetLibrary] (Text Animators, Text Explosion,
+     * and/or Text Effect stacks) onto the currently selected Text layer with Undo support.
+     * Never auto-applies Glow, Bloom, Drop Shadow, or Stroke.
      */
     fun applyStudioPreset(preset: StudioPresetItem) {
         val target = _uiState.value.primarySelectedLayer
@@ -2194,141 +2223,109 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
 
-        // 1. Text Animator library preset
-        val textId = preset.textPresetId
-        if (textId != null) {
-            if (target.type != LayerType.TEXT) {
-                showSnackbar("Select a Text layer to apply ${preset.name}")
-                return
-            }
-            val textDef = TextPresetLibrary.byId(textId)
-            if (textDef == null) {
-                showSnackbar("Preset not found")
-                return
-            }
-            updateSelectedLayer(recordUndo = true) { layer ->
-                val curTd = layer.textData ?: TextLayerData()
-                val built = textDef.builder(layer.startTimeMs, 1)
-                layer.copy(
-                    textData = curTd.copy(
-                        enablePerChar3D = built.enablePerChar3D || curTd.enablePerChar3D,
-                        anchorGrouping = built.anchorGrouping,
-                        animators = built.animators
-                    )
-                )
-            }
-            _uiState.update {
-                it.copy(
-                    showPresetsSheet = false,
-                    activeInspectorTab = InspectorTab.TEXT_ANIMATOR,
-                    showInspector = true,
-                    textInspectorShowHub = false
-                )
-            }
-            showSnackbar("Applied ${preset.name} to ${target.name}")
+        val hasAnimator = preset.textPresetId != null || preset.buildAnimators != null
+        val hasEffects = preset.buildEffects != null
+
+        if (preset.category == StudioPresetCategory.TEXT_ANIMATOR && target.type != LayerType.TEXT) {
+            showSnackbar("Select a Text layer to apply ${preset.name}")
             return
         }
 
-        // 2. Effect-stack preset (CC, Shake, or Text Explosion)
-        val builder = preset.buildEffects ?: return
-        val newEffects = builder(target.startTimeMs, target.endTimeMs)
-        if (newEffects.isEmpty()) return
+        val builtAnim: TextPresetBuildResult? = when {
+            preset.buildAnimators != null -> preset.buildAnimators.invoke(target.startTimeMs, target.endTimeMs)
+            preset.textPresetId != null -> {
+                val textDef = TextPresetLibrary.byId(preset.textPresetId)
+                if (textDef == null) {
+                    showSnackbar("Preset not found")
+                    return
+                }
+                textDef.builder(target.startTimeMs, 1)
+            }
+            else -> null
+        }
+
+        val newEffects = preset.buildEffects?.invoke(target.startTimeMs, target.endTimeMs).orEmpty()
+        if (builtAnim == null && newEffects.isEmpty()) return
 
         updateSelectedLayer(recordUndo = true) { layer ->
-            layer.copy(effects = layer.effects + newEffects)
+            var updated = layer
+            if (builtAnim != null) {
+                val curTd = updated.textData ?: TextLayerData()
+                updated = updated.copy(
+                    textData = curTd.copy(
+                        enablePerChar3D = builtAnim.enablePerChar3D,
+                        anchorGrouping = builtAnim.anchorGrouping,
+                        animators = builtAnim.animators
+                    )
+                )
+            }
+            if (newEffects.isNotEmpty()) {
+                val incomingDefIds = newEffects.mapTo(HashSet()) { it.definitionId }
+                val retainedEffects = updated.effects.filterNot { it.definitionId in incomingDefIds }
+                updated = updated.copy(effects = retainedEffects + newEffects)
+            }
+            updated
         }
+
         _uiState.update {
             it.copy(
                 showPresetsSheet = false,
-                activeInspectorTab = InspectorTab.EFFECTS,
+                activeInspectorTab = if (hasEffects && !hasAnimator) InspectorTab.EFFECTS else if (hasEffects) InspectorTab.EFFECTS else InspectorTab.TEXT_ANIMATOR,
                 showInspector = true,
                 textInspectorShowHub = false
             )
         }
-        showSnackbar("Applied ${preset.name} (${newEffects.size} ${if (newEffects.size == 1) "effect" else "effects"})")
+        showSnackbar("Applied ${preset.name} to ${target.name}")
     }
 
     /**
-     * Opens a fresh starter composition pre-loaded with the selected preset from the Home Presets tab.
+     * Opens a fresh starter composition pre-loaded with the selected Text preset from the Home Presets tab.
+     * Uses clean default styling with zero auto-applied Glow, Bloom, Drop Shadow, or Stroke.
      */
     fun createProjectWithPreset(preset: StudioPresetItem) {
-        val isText = preset.category == StudioPresetCategory.TEXT_ANIMATOR
-        val project = if (isText) {
-            val baseLayer = LayerNode(
-                name = preset.name,
-                type = LayerType.TEXT,
-                startTimeMs = 0L,
-                endTimeMs = 5000L,
-                textData = TextLayerData(
-                    text = "AFTER EFFECTS",
-                    fontSize = 64f,
-                    bold = true,
-                    enablePerChar3D = true
-                ),
-                effects = preset.buildEffects?.invoke(0L, 5000L) ?: emptyList()
-            ).let { layer ->
-                val tid = preset.textPresetId
-                val tdef = tid?.let { TextPresetLibrary.byId(it) }
-                if (tdef != null) {
-                    val built = tdef.builder(0L, 1)
-                    layer.copy(
-                        textData = layer.textData?.copy(
-                            enablePerChar3D = built.enablePerChar3D,
-                            anchorGrouping = built.anchorGrouping,
-                            animators = built.animators
-                        )
-                    )
-                } else layer
-            }
-            Project(
-                name = "${preset.name} Comp",
-                aspectRatio = AspectRatioPreset.RATIO_9_16,
-                resolution = _uiState.value.defaultNewProjectRes,
-                fps = _uiState.value.defaultNewProjectFps,
-                background = BackgroundStyle.BLACK,
-                durationMs = 5000L,
-                layers = listOf(baseLayer)
-            )
-        } else {
-            val adjLayer = LayerNode(
-                name = "${preset.name} (Adj)",
-                type = LayerType.NULL_ADJUSTMENT,
-                startTimeMs = 0L,
-                endTimeMs = 5000L,
-                effects = preset.buildEffects?.invoke(0L, 5000L) ?: emptyList()
-            )
-            val heroTitle = LayerNode(
-                name = "Title",
-                type = LayerType.TEXT,
-                startTimeMs = 0L,
-                endTimeMs = 5000L,
-                textData = TextLayerData(
-                    text = preset.name.uppercase(),
-                    fontSize = 54f,
-                    bold = true
-                ),
-                fillStyle = FillStyle(primaryColor = AnimatedColorProperty(0xFFF3F4F8))
-            )
-            val backdropShape = LayerNode(
-                name = "Warm Backdrop",
-                type = LayerType.SHAPE,
-                startTimeMs = 0L,
-                endTimeMs = 5000L,
-                shapePreset = ShapePreset.ROUNDED_RECT,
-                baseWidth = 760f,
-                baseHeight = 760f,
-                fillStyle = FillStyle(primaryColor = AnimatedColorProperty(0xFF1F2430))
-            )
-            Project(
-                name = "${preset.name} Comp",
-                aspectRatio = AspectRatioPreset.RATIO_9_16,
-                resolution = _uiState.value.defaultNewProjectRes,
-                fps = _uiState.value.defaultNewProjectFps,
-                background = BackgroundStyle.BLACK,
-                durationMs = 5000L,
-                layers = listOf(adjLayer, heroTitle, backdropShape)
-            )
+        val sampleText = when (preset.id) {
+            StudioPresetLibrary.ID_TEXT_EXPLOSION -> "EXPLODE"
+            StudioPresetLibrary.ID_AE_POP_FLICKER -> "POP & FLICKER"
+            StudioPresetLibrary.ID_ONE_WORD_VERTICAL_BLUR_HUE -> "PULSE"
+            StudioPresetLibrary.ID_WORD_RISE_BLUR_REVEAL -> "RISE INTO FOCUS"
+            StudioPresetLibrary.ID_TURBULENT_DISPLACE_TEXT -> "LIQUID WAVE"
+            else -> "AFTER EFFECTS"
         }
+        val starterFillColor = when (preset.id) {
+            StudioPresetLibrary.ID_ONE_WORD_VERTICAL_BLUR_HUE -> 0xFF38BDF8L
+            else -> 0xFFFFFFFFL
+        }
+        val builtAnim = preset.buildAnimators?.invoke(0L, 5000L)
+            ?: preset.textPresetId?.let { TextPresetLibrary.byId(it)?.builder(0L, 1) }
+        val builtEffects = preset.buildEffects?.invoke(0L, 5000L).orEmpty()
+
+        val baseLayer = LayerNode(
+            name = preset.name,
+            type = LayerType.TEXT,
+            startTimeMs = 0L,
+            endTimeMs = 5000L,
+            fillStyle = FillStyle(primaryColor = AnimatedColorProperty(starterFillColor)),
+            strokeShadowGlow = StrokeShadowGlow(),
+            textData = TextLayerData(
+                text = sampleText,
+                fontSize = 64f,
+                bold = true,
+                enablePerChar3D = builtAnim?.enablePerChar3D ?: false,
+                anchorGrouping = builtAnim?.anchorGrouping ?: AnchorPointGrouping.CHARACTER,
+                animators = builtAnim?.animators ?: emptyList()
+            ),
+            effects = builtEffects
+        )
+
+        val project = Project(
+            name = "${preset.name} Comp",
+            aspectRatio = AspectRatioPreset.RATIO_9_16,
+            resolution = _uiState.value.defaultNewProjectRes,
+            fps = _uiState.value.defaultNewProjectFps,
+            background = BackgroundStyle.BLACK,
+            durationMs = 5000L,
+            layers = listOf(baseLayer)
+        )
 
         viewModelScope.launch {
             repository.saveProject(project)
@@ -2338,7 +2335,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 _uiState.update {
                     it.copy(
                         selectedLayerIds = setOf(firstId),
-                        activeInspectorTab = if (isText && preset.textPresetId != null) InspectorTab.TEXT_ANIMATOR else InspectorTab.EFFECTS,
+                        activeInspectorTab = if (builtEffects.isNotEmpty()) InspectorTab.EFFECTS else InspectorTab.TEXT_ANIMATOR,
                         showInspector = true,
                         textInspectorShowHub = false
                     )
@@ -2933,7 +2930,16 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    // ==================== EXPORT ENGINE ====================
+    // ==================== EXPORT ENGINE & CLOUD CLIP VAULT ====================
+
+    fun toggleAutoSaveToCloudOnExport(enabled: Boolean) {
+        CloudClipVaultManager.setAutoSaveToCloudEnabled(getApplication(), enabled)
+        _uiState.update { it.copy(autoSaveToCloudOnExport = enabled) }
+    }
+
+    fun consumeCloudSavePickerPrompt() {
+        _uiState.update { it.copy(shouldPromptCloudSavePicker = false) }
+    }
 
     fun startExport(
         format: ExportFormat,
@@ -2941,9 +2947,21 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         fps: Int,
         quality: Float = 0.8f,
         audioSampleRate: Int = TimelineAudioMixer.DEFAULT_SAMPLE_RATE,
-        audioBitrateKbps: Int = 192
+        audioBitrateKbps: Int = 192,
+        autoSaveToCloudCategory: CloudClipCategory? = null
     ) {
         val project = (_uiState.value.activeProject ?: return).withSyncedDuration()
+        val resolvedAutoCategory = autoSaveToCloudCategory ?: if (
+            _uiState.value.autoSaveToCloudOnExport && !format.isAudio
+        ) {
+            if (TwixtorVideoEngine.hasActiveTwixtorSmoothClip(project)) {
+                CloudClipCategory.TWIXTOR_CLIPS
+            } else {
+                CloudClipCategory.EXPORTS
+            }
+        } else null
+        pendingAutoCloudCategory = resolvedAutoCategory
+
         val request = ExportRepository.createRequest(
             project = project,
             format = format,
@@ -2958,6 +2976,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             it.copy(
                 isPlaying = false,
                 showExportDialog = true,
+                shouldPromptCloudSavePicker = false,
                 exportState = request.initialRunningState
             )
         }
@@ -2965,15 +2984,177 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun cancelExport() {
+        pendingAutoCloudCategory = null
         ExportRepository.cancelExport(getApplication())
-        _uiState.update { it.copy(exportState = ExportUiState.Idle, isSavingToGallery = false) }
+        _uiState.update {
+            it.copy(
+                exportState = ExportUiState.Idle,
+                isSavingToGallery = false,
+                isSavingToCloud = false,
+                shouldPromptCloudSavePicker = false
+            )
+        }
         showSnackbar("Export cancelled")
+    }
+
+    fun saveCurrentExportToCloud(
+        targetUri: Uri?,
+        categoryOverride: CloudClipCategory? = null,
+        freeLocalSpace: Boolean = true
+    ) {
+        val success = _uiState.value.exportState as? ExportUiState.Success ?: return
+        val res = success.result
+        if (res.savedToCloudVault) {
+            showSnackbar("Already saved to Cloud Clip Vault")
+            return
+        }
+        val localPath = res.localPreviewPath
+        val localFile = localPath?.let { File(it) }
+        if (localFile == null || !localFile.exists() || localFile.length() <= 0L) {
+            showSnackbar("Local temp render already cleared — export again to upload to Cloud")
+            return
+        }
+        val project = ExportRepository.activeProject.value ?: _uiState.value.activeProject
+        val category = categoryOverride
+            ?: pendingAutoCloudCategory
+            ?: if (project != null && TwixtorVideoEngine.hasActiveTwixtorSmoothClip(project)) {
+                CloudClipCategory.TWIXTOR_CLIPS
+            } else {
+                CloudClipCategory.EXPORTS
+            }
+        pendingAutoCloudCategory = null
+        val clipTitle = res.fileName.substringBeforeLast('.').ifBlank { project?.name ?: "Cloud Export" }
+
+        _uiState.update { it.copy(isSavingToCloud = true, shouldPromptCloudSavePicker = false) }
+        viewModelScope.launch {
+            val appCtx = getApplication<Application>()
+            val outcomeResult = if (targetUri != null) {
+                CloudClipVaultManager.saveLocalFileToCloud(
+                    context = appCtx,
+                    sourceFile = localFile,
+                    targetCloudUri = targetUri,
+                    title = clipTitle,
+                    category = category,
+                    durationMs = res.durationMs,
+                    width = res.width,
+                    height = res.height,
+                    mimeType = res.mimeType,
+                    deleteLocalSource = freeLocalSpace
+                )
+            } else {
+                CloudClipVaultManager.saveLocalFileToLinkedFolder(
+                    context = appCtx,
+                    sourceFile = localFile,
+                    displayName = res.fileName,
+                    title = clipTitle,
+                    category = category,
+                    durationMs = res.durationMs,
+                    width = res.width,
+                    height = res.height,
+                    mimeType = res.mimeType,
+                    deleteLocalSource = freeLocalSpace
+                )
+            }
+
+            outcomeResult.onSuccess { outcome ->
+                val savedResult = res.copy(
+                    uri = Uri.parse(outcome.item.cloudUriString),
+                    localPreviewPath = if (outcome.localDeleted) null else res.localPreviewPath,
+                    displayPath = "Cloud Vault · ${outcome.item.category.label}",
+                    savedToCloudVault = true,
+                    localTempFreed = outcome.localDeleted
+                )
+                ExportRepository.updateExportResult(savedResult)
+                _uiState.update {
+                    it.copy(
+                        exportState = ExportUiState.Success(savedResult),
+                        isSavingToCloud = false
+                    )
+                }
+                val freedLabel = CloudClipVaultManager.formatStorageMb(outcome.freedBytes.coerceAtLeast(outcome.item.fileSizeBytes))
+                showSnackbar(
+                    if (outcome.localDeleted) "Saved to Cloud Vault (${outcome.item.category.label}) · Freed $freedLabel phone storage"
+                    else "Saved to Cloud Vault (${outcome.item.category.label})"
+                )
+            }.onFailure { err ->
+                _uiState.update { it.copy(isSavingToCloud = false) }
+                showSnackbar(err.message ?: CloudClipVaultManager.RECONNECT_ERROR_MESSAGE)
+            }
+        }
+    }
+
+    fun addCloudVaultClipToTimeline(localTempFile: File, clip: CloudClipItem) {
+        val uri = Uri.fromFile(localTempFile)
+        val isVideo = !clip.mimeType.startsWith("image/", ignoreCase = true)
+        addMediaLayer(uri = uri, isVideo = isVideo)
+        showSnackbar("Loaded \"${clip.title}\" from Cloud Vault onto timeline")
+    }
+
+    fun openCloudVaultClipInNewProject(localTempFile: File, clip: CloudClipItem) {
+        val st = _uiState.value
+        val aspect = when {
+            clip.width > 0 && clip.height > 0 && clip.width > clip.height -> AspectRatioPreset.RATIO_16_9
+            clip.width > 0 && clip.height > 0 && clip.width == clip.height -> AspectRatioPreset.RATIO_1_1
+            else -> AspectRatioPreset.RATIO_9_16
+        }
+        val cleanName = clip.title.take(26).ifBlank {
+            ProjectNaming.nextSequentialProjectName(st.projects.map { it.name })
+        }
+        val project = Project(
+            name = cleanName,
+            aspectRatio = aspect,
+            resolution = st.defaultNewProjectRes,
+            fps = st.defaultNewProjectFps,
+            background = BackgroundStyle.BLACK,
+            durationMs = clip.durationMs.coerceAtLeast(ProjectDuration.DEFAULT_EMPTY_PROJECT_DURATION_MS),
+            layers = emptyList()
+        )
+        viewModelScope.launch { repository.saveProject(project) }
+        openProject(project)
+        addCloudVaultClipToTimeline(localTempFile, clip)
+    }
+
+    fun importCreatorToolMediaToTimeline(localFile: File, isAudio: Boolean, displayTitle: String) {
+        if (!localFile.exists() || localFile.length() <= 0L) {
+            showSnackbar("Media file is no longer available")
+            return
+        }
+        val uri = Uri.fromFile(localFile)
+        val existingProject = _uiState.value.activeProject
+        if (existingProject != null) {
+            openProject(existingProject)
+        } else {
+            val st = _uiState.value
+            val cleanName = displayTitle.trim().take(26).ifBlank {
+                ProjectNaming.nextSequentialProjectName(st.projects.map { it.name })
+            }
+            val project = Project(
+                name = cleanName,
+                aspectRatio = AspectRatioPreset.RATIO_9_16,
+                resolution = st.defaultNewProjectRes,
+                fps = st.defaultNewProjectFps,
+                background = BackgroundStyle.BLACK,
+                durationMs = ProjectDuration.DEFAULT_EMPTY_PROJECT_DURATION_MS,
+                layers = emptyList()
+            )
+            viewModelScope.launch { repository.saveProject(project) }
+            openProject(project)
+        }
+        if (isAudio) {
+            addAudioLayer(uri)
+        } else {
+            addMediaLayer(uri = uri, isVideo = true)
+        }
     }
 
     fun saveCurrentExportToGallery() {
         val success = _uiState.value.exportState as? ExportUiState.Success ?: return
         if (success.result.savedToGallery) {
             showSnackbar("Already saved to ${success.result.displayPath}")
+            return
+        }
+        if (success.result.localTempFreed && success.result.localPreviewPath.isNullOrBlank()) {
+            showSnackbar("Local temp file was freed after Cloud upload — open Cloud Vault to reuse it")
             return
         }
         _uiState.update { it.copy(isSavingToGallery = true) }
@@ -3408,6 +3589,32 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         val speedLabel = if (rampActive) "Speed Ramp (${velocityCurve.keyframes.size} KF)" else "${"%.2f".format(clampedSpeed)}x"
         showSnackbar("Twixtor applied: $speedLabel · $smoothLabel")
         requestPreviewRender()
+    }
+
+    fun renderTwixtorClipToCloud(
+        speed: Float,
+        smooth: Boolean,
+        motionBlur: Boolean = true,
+        motionBlurAmount: Float = 0.50f,
+        useRamp: Boolean = false,
+        velocityCurve: AnimatedProperty = AnimatedProperty(speed * 100f)
+    ) {
+        applyTwixtorSettings(
+            speed = speed,
+            smooth = smooth,
+            motionBlur = motionBlur,
+            motionBlurAmount = motionBlurAmount,
+            useRamp = useRamp,
+            velocityCurve = velocityCurve
+        )
+        val project = _uiState.value.activeProject ?: return
+        startExport(
+            format = ExportFormat.MP4_VIDEO,
+            resolution = project.resolution,
+            fps = if (smooth) 60 else project.fps.coerceIn(24, 60),
+            quality = 0.85f,
+            autoSaveToCloudCategory = CloudClipCategory.TWIXTOR_CLIPS
+        )
     }
 
     // ==================== OFFLINE AI TOOLS SUITE (PHASE 1) ====================

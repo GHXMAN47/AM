@@ -55,6 +55,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.data.CloudClipVaultManager
 import com.example.engine.ExportEngine
 import com.example.engine.ExportFormat
 import com.example.engine.ExportResult
@@ -80,6 +82,9 @@ fun ProExportFullScreen(
     project: Project,
     exportState: ExportUiState,
     isSavingToGallery: Boolean,
+    isSavingToCloud: Boolean = false,
+    autoSaveToCloudOnExport: Boolean = false,
+    shouldPromptCloudSavePicker: Boolean = false,
     onClose: () -> Unit,
     onStartExport: (
         format: ExportFormat,
@@ -91,12 +96,42 @@ fun ProExportFullScreen(
     ) -> Unit,
     onCancelExport: () -> Unit,
     onSaveToGallery: () -> Unit,
+    onSaveToCloud: (Uri?) -> Unit = {},
+    onToggleAutoSaveToCloud: (Boolean) -> Unit = {},
+    onConsumeCloudSavePrompt: () -> Unit = {},
     onPrepareShare: (onReady: (Uri, String, String) -> Unit) -> Unit,
     onExportJsonPackage: () -> Unit,
     onExportXmlPackage: () -> Unit,
     onShareXmlPackage: () -> Unit
 ) {
     val context = LocalContext.current
+    LaunchedEffect(Unit) { CloudClipVaultManager.init(context) }
+    val vaultState by CloudClipVaultManager.state.collectAsStateWithLifecycle()
+
+    // SAF CreateDocument picker ("Save to Google Drive / OneDrive / Dropbox") when no Cloud Folder is linked
+    val createCloudExportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("video/mp4")
+    ) { uri ->
+        if (uri != null) {
+            onSaveToCloud(uri)
+        }
+    }
+
+    val triggerSaveExportToCloud: (ExportResult) -> Unit = { res ->
+        if (CloudClipVaultManager.hasAccessibleLinkedFolder(context)) {
+            onSaveToCloud(null)
+        } else {
+            val safeName = res.fileName.ifBlank { "${project.name}.mp4" }
+            createCloudExportLauncher.launch(safeName)
+        }
+    }
+
+    LaunchedEffect(shouldPromptCloudSavePicker, exportState) {
+        if (shouldPromptCloudSavePicker && exportState is ExportUiState.Success && !exportState.result.savedToCloudVault) {
+            onConsumeCloudSavePrompt()
+            createCloudExportLauncher.launch(exportState.result.fileName.ifBlank { "${project.name}.mp4" })
+        }
+    }
 
     var isAudioTab by remember(project.id) { mutableStateOf(false) }
     var selectedVideoFormat by remember(project.id) { mutableStateOf(ExportFormat.MP4_VIDEO) }
@@ -187,7 +222,10 @@ fun ProExportFullScreen(
                     ExportPreviewAndSaveView(
                         result = exportState.result,
                         isSaving = isSavingToGallery,
+                        isSavingToCloud = isSavingToCloud,
+                        linkedCloudFolderLabel = vaultState.linkedFolderLabel,
                         onSaveToGallery = onSaveToGallery,
+                        onSaveToCloud = { triggerSaveExportToCloud(exportState.result) },
                         onShare = {
                             onPrepareShare { uri, mime, fileName ->
                                 val shareIntent = Intent(Intent.ACTION_SEND).apply {
@@ -234,6 +272,9 @@ fun ProExportFullScreen(
                         onSelectAudioSampleRate = { audioSampleRate = it },
                         audioBitrateKbps = audioBitrateKbps,
                         onSelectAudioBitrate = { audioBitrateKbps = it },
+                        autoSaveToCloudOnExport = autoSaveToCloudOnExport,
+                        linkedCloudFolderLabel = vaultState.linkedFolderLabel,
+                        onToggleAutoSaveToCloud = onToggleAutoSaveToCloud,
                         errorMessage = (exportState as? ExportUiState.Error)?.message,
                         onStartExport = requestPermissionsAndStartExport,
                         onExportXmlPackage = onExportXmlPackage,
@@ -324,6 +365,9 @@ private fun ProDarkExportConfigView(
     onSelectAudioSampleRate: (Int) -> Unit,
     audioBitrateKbps: Int,
     onSelectAudioBitrate: (Int) -> Unit,
+    autoSaveToCloudOnExport: Boolean,
+    linkedCloudFolderLabel: String?,
+    onToggleAutoSaveToCloud: (Boolean) -> Unit,
     errorMessage: String?,
     onStartExport: () -> Unit,
     onExportXmlPackage: () -> Unit,
@@ -662,6 +706,66 @@ private fun ProDarkExportConfigView(
                         channels = "Stereo (2.0)",
                         duration = durationLabel
                     )
+
+                    if (!isAudioTab && videoFormat == ExportFormat.MP4_VIDEO) {
+                        Surface(
+                            color = if (autoSaveToCloudOnExport) EmeraldAccentContainer.copy(alpha = 0.4f) else ExportCardSurface,
+                            shape = RoundedCornerShape(14.dp),
+                            border = BorderStroke(
+                                1.dp,
+                                if (autoSaveToCloudOnExport) EmeraldAccent.copy(alpha = 0.6f) else StudioOutlineSubtle
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("export_low_storage_cloud_toggle_card")
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    modifier = Modifier.weight(1f).padding(end = 8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.CloudUpload,
+                                        contentDescription = "Low-Storage Mode Auto-Save to Cloud",
+                                        tint = if (autoSaveToCloudOnExport) EmeraldAccent else Color(0xFF38BDF8),
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Text(
+                                            text = "Low-Storage Mode: Save to Cloud & Free Space",
+                                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                            color = StudioTextPrimary
+                                        )
+                                        Text(
+                                            text = if (linkedCloudFolderLabel != null) {
+                                                "Auto-uploads to $linkedCloudFolderLabel & clears local temp MP4"
+                                            } else {
+                                                "Opens Drive / OneDrive / Cloud picker & clears local temp MP4"
+                                            },
+                                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.5.sp),
+                                            color = StudioTextSecondary
+                                        )
+                                    }
+                                }
+                                Switch(
+                                    checked = autoSaveToCloudOnExport,
+                                    onCheckedChange = onToggleAutoSaveToCloud,
+                                    colors = SwitchDefaults.colors(
+                                        checkedThumbColor = StudioBackground,
+                                        checkedTrackColor = EmeraldAccent
+                                    ),
+                                    modifier = Modifier.testTag("export_auto_cloud_switch")
+                                )
+                            }
+                        }
+                    }
                 }
             }
 
@@ -1346,7 +1450,10 @@ private fun ExportChoicePill(
 private fun ExportPreviewAndSaveView(
     result: ExportResult,
     isSaving: Boolean,
+    isSavingToCloud: Boolean,
+    linkedCloudFolderLabel: String?,
     onSaveToGallery: () -> Unit,
+    onSaveToCloud: () -> Unit,
     onShare: () -> Unit,
     onExportAgain: () -> Unit,
     onDone: () -> Unit
@@ -1413,10 +1520,20 @@ private fun ExportPreviewAndSaveView(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Icon(Icons.Filled.CheckCircle, contentDescription = "Export complete", tint = EmeraldAccent, modifier = Modifier.size(22.dp))
+                Icon(
+                    imageVector = if (result.savedToCloudVault) Icons.Filled.CloudDone else Icons.Filled.CheckCircle,
+                    contentDescription = "Export complete",
+                    tint = EmeraldAccent,
+                    modifier = Modifier.size(22.dp)
+                )
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = if (result.savedToGallery) "Saved to Device!" else "${result.format.label} Ready",
+                        text = when {
+                            result.savedToCloudVault && result.localTempFreed -> "Saved to Cloud Vault · Phone Space Freed!"
+                            result.savedToCloudVault -> "Saved to Cloud Clip Vault!"
+                            result.savedToGallery -> "Saved to Device!"
+                            else -> "${result.format.label} Ready"
+                        },
                         style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
                         color = StudioTextPrimary
                     )
@@ -1550,7 +1667,7 @@ private fun ExportPreviewAndSaveView(
                         }
                     }
 
-                    result.format == ExportFormat.MP4_VIDEO && !result.localPreviewPath.isNullOrBlank() -> {
+                    result.format == ExportFormat.MP4_VIDEO && !result.localTempFreed && !result.localPreviewPath.isNullOrBlank() -> {
                         AndroidView(
                             factory = { ctx ->
                                 VideoView(ctx).apply {
@@ -1625,11 +1742,53 @@ private fun ExportPreviewAndSaveView(
             duration = formatDurationMmSs(result.durationMs)
         )
 
+        // Direct "Save to Cloud & Free Space" Button (Low-Storage Mode)
+        if (!result.format.isAudio) {
+            Button(
+                onClick = onSaveToCloud,
+                enabled = !isSaving && !isSavingToCloud && !result.savedToCloudVault,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = if (result.savedToCloudVault) EmeraldAccentContainer else Color(0xFF0EA5E9),
+                    contentColor = if (result.savedToCloudVault) EmeraldAccent else Color(0xFF04131D),
+                    disabledContainerColor = EmeraldAccentContainer.copy(alpha = 0.65f),
+                    disabledContentColor = EmeraldAccent
+                ),
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(52.dp)
+                    .testTag("btn_save_to_cloud_vault")
+            ) {
+                if (isSavingToCloud) {
+                    CircularProgressIndicator(strokeWidth = 2.dp, color = Color(0xFF04131D), modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Streaming to Cloud & Freeing Space...", fontWeight = FontWeight.ExtraBold)
+                } else if (result.savedToCloudVault) {
+                    Icon(Icons.Filled.CloudDone, contentDescription = null, modifier = Modifier.size(19.dp))
+                    Spacer(Modifier.width(7.dp))
+                    Text("Saved in Cloud Vault · Local Space Freed", fontWeight = FontWeight.ExtraBold)
+                } else {
+                    Icon(Icons.Filled.CloudUpload, contentDescription = null, modifier = Modifier.size(19.dp))
+                    Spacer(Modifier.width(7.dp))
+                    Text(
+                        text = if (linkedCloudFolderLabel != null) {
+                            "Save to Cloud ($linkedCloudFolderLabel) & Free Space"
+                        } else {
+                            "Save to Cloud & Free Phone Space"
+                        },
+                        fontWeight = FontWeight.ExtraBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+
         // Primary Action Buttons
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
             Button(
                 onClick = onSaveToGallery,
-                enabled = !isSaving,
+                enabled = !isSaving && !isSavingToCloud && !result.localTempFreed,
                 colors = ButtonDefaults.buttonColors(
                     containerColor = EmeraldAccent,
                     contentColor = Color(0xFF06140D)
@@ -1651,14 +1810,18 @@ private fun ExportPreviewAndSaveView(
                 }
                 Spacer(Modifier.width(6.dp))
                 Text(
-                    text = if (result.savedToGallery) "Saved" else "Save to Device",
+                    text = when {
+                        result.savedToGallery -> "Saved"
+                        result.localTempFreed -> "Local Freed"
+                        else -> "Save to Device"
+                    },
                     fontWeight = FontWeight.ExtraBold
                 )
             }
 
             OutlinedButton(
                 onClick = onShare,
-                enabled = !isSaving,
+                enabled = !isSaving && !isSavingToCloud,
                 border = BorderStroke(1.dp, EmeraldAccent.copy(alpha = 0.6f)),
                 shape = RoundedCornerShape(14.dp),
                 modifier = Modifier

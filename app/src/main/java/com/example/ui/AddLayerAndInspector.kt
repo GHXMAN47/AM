@@ -1720,6 +1720,15 @@ private fun AlightMotionEffectsPanel(
                                     viewModel = viewModel,
                                     onApplyPreset = com.example.model.effects.NodeMotionLightEffects::applySaberPreset
                                 )
+                            } else if (fx.definitionId == EffectCatalog.ID_OTHER_HDR_QUALITY_CC && def != null) {
+                                PresetBackedGroupedEffectInspector(
+                                    fx = fx,
+                                    def = def,
+                                    playheadMs = playheadMs,
+                                    accentColor = accentColor,
+                                    viewModel = viewModel,
+                                    onApplyPreset = com.example.model.effects.OtherProPart1Effects::applyQualityEnhancePreset
+                                )
                             } else if (fx.definitionId == EffectCatalog.ID_NM_MESH_WARP && def != null) {
                                 MeshWarpInspectorSection(
                                     fx = fx,
