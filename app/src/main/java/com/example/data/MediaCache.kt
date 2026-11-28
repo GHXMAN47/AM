@@ -8,6 +8,8 @@ import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.media.ExifInterface
+import android.media.MediaExtractor
+import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.provider.OpenableColumns
@@ -66,9 +68,8 @@ class MediaCache(private val context: Context) {
     private var cachedRetrieverUri: String? = null
     private var cachedRetriever: MediaMetadataRetriever? = null
 
-    // Dedicated per-URI open MediaMetadataRetriever & MediaCodec sequential decoder pools
+    // Dedicated per-URI open MediaCodec sequential decoder pool for export (ZERO MediaMetadataRetriever calls!)
     private val exportRetrieverLock = Any()
-    private val exportRetrievers = HashMap<String, MediaMetadataRetriever>()
     private val exportDecoders = HashMap<String, SequentialVideoDecoder>()
     private val exportDecoderFailed = HashSet<String>()
     private val exportLastValidFrames = HashMap<String, Bitmap>()
@@ -424,7 +425,8 @@ class MediaCache(private val context: Context) {
             }
         }
 
-        // 2. Fallback path: MediaMetadataRetriever OPTION_CLOSEST with strict duration - 1 frame clamp
+        // 2. Non-export preview fallback only (export strictly uses SequentialVideoDecoder)
+        if (isExport) return null
         val srcFps = getVideoSourceFps(uriString)
         val frameDurMs = (1000.0 / srcFps).coerceIn(10.0, 66.7)
         val realDurMs = (info?.durationMs ?: 5000L).coerceAtLeast(200L)
@@ -435,20 +437,12 @@ class MediaCache(private val context: Context) {
         val ptsAMs = (idxA * frameDurMs).coerceIn(0.0, maxValidMs)
         val ptsBMs = ((idxA + 1L) * frameDurMs).coerceIn(0.0, maxValidMs)
 
-        val bmpA = if (isExport) {
-            getExportVideoFrame(uriString, ptsAMs.roundToLong(), clampedMax)
-        } else {
-            getExactVideoFrame(uriString, ptsAMs.roundToLong(), clampedMax)
-                ?.let { SequentialVideoDecoder.copyAsOpaqueArgb8888(it) }
-        } ?: return null
+        val bmpA = getExactVideoFrame(uriString, ptsAMs.roundToLong(), clampedMax)
+            ?.let { SequentialVideoDecoder.copyAsOpaqueArgb8888(it) } ?: return null
 
         val bmpB = if (ptsBMs > ptsAMs + 1.0) {
-            if (isExport) {
-                getExportVideoFrame(uriString, ptsBMs.roundToLong(), clampedMax)
-            } else {
-                getExactVideoFrame(uriString, ptsBMs.roundToLong(), clampedMax)
-                    ?.let { SequentialVideoDecoder.copyAsOpaqueArgb8888(it) }
-            }
+            getExactVideoFrame(uriString, ptsBMs.roundToLong(), clampedMax)
+                ?.let { SequentialVideoDecoder.copyAsOpaqueArgb8888(it) }
         } else null
 
         return VideoFrameBracketOwned(
@@ -470,7 +464,15 @@ class MediaCache(private val context: Context) {
     }
 
     /**
-     * Releases every open export decoder, retriever, flow cache, and pinned end-frame
+     * Returns the total number of unique video source frames decoded by sequential MediaCodec
+     * decoders during the active export session (used for export verification diagnostics).
+     */
+    fun getExportUniqueDecodedSourceFrames(): Int = synchronized(exportRetrieverLock) {
+        exportDecoders.values.sumOf { it.uniqueDecodedFrameCount }
+    }
+
+    /**
+     * Releases every open export decoder, flow cache, and pinned end-frame
      * cleanly when export completes or cancels.
      */
     fun endExportSession() {
@@ -478,8 +480,6 @@ class MediaCache(private val context: Context) {
             exportDecoders.values.forEach { d -> runCatching { d.release() } }
             exportDecoders.clear()
             exportDecoderFailed.clear()
-            exportRetrievers.values.forEach { r -> runCatching { r.release() } }
-            exportRetrievers.clear()
             exportLastValidFrames.values.forEach { b -> if (!b.isRecycled) b.recycle() }
             exportLastValidFrames.clear()
         }
@@ -487,10 +487,41 @@ class MediaCache(private val context: Context) {
     }
 
     /**
-     * Strictly frame-accurate export decoder using SequentialVideoDecoder (MediaCodec) first,
-     * falling back to MediaMetadataRetriever.OPTION_CLOSEST with exact clamped timestamps
-     * and guaranteed last-valid-frame hold at end-of-clip (ZERO black end frames).
-     * Returns a pooled software ARGB_8888 Bitmap (caller should release via TwixtorVideoEngine.releaseVideoFrame).
+     * Smooth live-preview sequential frame fetch (uses SequentialVideoDecoder ring buffer
+     * directly without MediaMetadataRetriever keyframe-seek stalls). Returns an owned pooled
+     * software ARGB_8888 Bitmap.
+     */
+    fun getLivePreviewVideoFrameUs(uriString: String, mediaTimeUs: Long, maxDim: Int = 720): Bitmap? {
+        if (uriString.isBlank()) return null
+        val clampedMax = maxDim.coerceIn(240, 1280)
+        val info = getOrProbeVideoInfo(uriString)
+        val dec = getOrOpenPreviewDecoder(uriString, clampedMax, info)
+        if (dec != null) {
+            val decSafeMaxUs = max(0L, dec.durationUs - dec.frameDurationUs.toLong())
+            val targetUs = mediaTimeUs.coerceIn(0L, decSafeMaxUs)
+            val pooled = runCatching {
+                dec.withBracketingSlots(targetUs) { slotA, slotB ->
+                    val chosen = if (slotB != null && slotB.valid &&
+                        abs(targetUs - slotB.ptsUs) < abs(targetUs - slotA.ptsUs)
+                    ) slotB else slotA
+                    if (!chosen.valid || chosen.width < 1 || chosen.height < 1) return@withBracketingSlots null
+                    SequentialVideoDecoder.copyPixelsToPooledBitmap(chosen.pixels, chosen.width, chosen.height)
+                }
+            }.getOrNull()
+            if (pooled != null) {
+                rememberLastValidFrame(uriString, pooled, isExport = false)
+                return pooled
+            }
+            dec.getLastValidBitmap()?.let { lastBmp ->
+                return SequentialVideoDecoder.copyAsOpaqueArgb8888(lastBmp)
+            }
+        }
+        return obtainLastValidVideoFramePooled(uriString, isExport = false)
+    }
+
+    /**
+     * Strictly frame-accurate export decoder using SequentialVideoDecoder (MediaCodec) exclusively,
+     * with exact clamped timestamps and guaranteed last-valid-frame hold at end-of-clip.
      */
     fun getExportVideoFrame(uriString: String, mediaTimeMs: Long, maxDim: Int = 1920): Bitmap? {
         return getExportVideoFrameUs(uriString, mediaTimeMs.coerceAtLeast(0L) * 1000L, maxDim)
@@ -533,41 +564,12 @@ class MediaCache(private val context: Context) {
             }
         }
 
-        // 2. Fallback: MediaMetadataRetriever OPTION_CLOSEST only if MediaCodec failed to open this codec
-        val timeUs = safeUs.coerceIn(0L, safeMaxUs)
-        val uri = runCatching { Uri.parse(uriString) }.getOrNull() ?: return null
-
-        val raw = synchronized(exportRetrieverLock) {
-            var decoded: Bitmap? = null
-            for (attempt in 0..1) {
-                try {
-                    val retriever = exportRetrievers.getOrPut(uriString) {
-                        MediaMetadataRetriever().apply { setDataSource(context, uri) }
-                    }
-                    decoded = retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST)
-                        ?: retriever.getFrameAtTime((timeUs - 33_000L).coerceAtLeast(0L), MediaMetadataRetriever.OPTION_CLOSEST)
-                        ?: retriever.getFrameAtTime((timeUs - 90_000L).coerceAtLeast(0L), MediaMetadataRetriever.OPTION_CLOSEST)
-                        ?: retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST)
-                    if (decoded != null) break
-                } catch (_: Throwable) {
-                    runCatching { exportRetrievers.remove(uriString)?.release() }
-                }
-            }
-            decoded
-        }
-
-        if (raw == null) {
-            // Hold last valid exported frame instead of ever returning null / black frame
-            return synchronized(exportRetrieverLock) {
-                exportLastValidFrames[uriString]?.takeIf { !it.isRecycled }?.let {
-                    SequentialVideoDecoder.copyAsOpaqueArgb8888(it)
-                }
+        // Hold last valid exported frame cleanly if decoder hit EOS or failed (NEVER call MediaMetadataRetriever in export!)
+        return synchronized(exportRetrieverLock) {
+            exportLastValidFrames[uriString]?.takeIf { !it.isRecycled }?.let {
+                SequentialVideoDecoder.copyAsOpaqueArgb8888(it)
             }
         }
-
-        val normalized = normalizeVideoFrame(raw, info, clampedMax)
-        updateExportLastValidFrame(uriString, normalized)
-        return normalized
     }
 
     /**
@@ -660,17 +662,28 @@ class MediaCache(private val context: Context) {
                 val (dispW, dispH) = if (rawW > 0 && rawH > 0) {
                     if (rot == 90 || rot == 270) rawH to rawW else rawW to rawH
                 } else {
-                    // Fallback: decode first frame to discover true rendered dimensions
-                    val frame = runCatching {
-                        retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                    }.getOrNull()
-                    val dims = if (frame != null) {
-                        val fw = frame.width
-                        val fh = frame.height
-                        frame.recycle()
-                        fw to fh
-                    } else 0 to 0
-                    dims
+                    // Fallback: read video track dimensions from MediaExtractor track format (zero keyframe decode)
+                    val ext = MediaExtractor()
+                    try {
+                        ext.setDataSource(context, uri, null)
+                        var fw = 0
+                        var fh = 0
+                        for (i in 0 until ext.trackCount) {
+                            val fmt = ext.getTrackFormat(i)
+                            if (fmt.getString(MediaFormat.KEY_MIME)?.startsWith("video/") == true) {
+                                fw = if (fmt.containsKey(MediaFormat.KEY_WIDTH)) fmt.getInteger(MediaFormat.KEY_WIDTH) else 0
+                                fh = if (fmt.containsKey(MediaFormat.KEY_HEIGHT)) fmt.getInteger(MediaFormat.KEY_HEIGHT) else 0
+                                break
+                            }
+                        }
+                        if (fw > 0 && fh > 0) {
+                            if (rot == 90 || rot == 270) fh to fw else fw to fh
+                        } else 0 to 0
+                    } catch (_: Throwable) {
+                        0 to 0
+                    } finally {
+                        runCatching { ext.release() }
+                    }
                 }
 
                 if (dispW > 0 && dispH > 0) {

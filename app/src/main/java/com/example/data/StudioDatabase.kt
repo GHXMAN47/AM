@@ -177,9 +177,7 @@ object StarterLibrary {
                     GradientStop(1f, 0xFF0A0A10)
                 )
             ),
-            effects = listOf(
-                EffectCatalog.findById("simple_starfield")!!.createInstance()
-            )
+            effects = emptyList()
         )
         val rigNull = LayerNode(
             id = nullId,
@@ -232,20 +230,8 @@ object StarterLibrary {
                 outerGlowRadius = AnimatedProperty(24f)
             ),
             vectorData = VectorPathData(),
-            effects = listOf(
-                EffectCatalog.findById("drawing_progress")!!.createInstance().copy(
-                    params = mapOf(
-                        "start" to AnimatedProperty(0f),
-                        "end" to AnimatedProperty(
-                            1f,
-                            listOf(
-                                Keyframe(timeMs = 200L, value = 0.05f, easingToNext = EasingCurve.fromPreset(EasingPreset.EASE_OUT)),
-                                Keyframe(timeMs = 1600L, value = 1f)
-                            )
-                        ),
-                        "phase" to AnimatedProperty(0f)
-                    )
-                )
+            effects = listOfNotNull(
+                EffectCatalog.findById(EffectCatalog.ID_DEEP_GLOW)?.createInstance()
             )
         )
         val heroTitle = LayerNode(
@@ -284,57 +270,9 @@ object StarterLibrary {
                 fontName = "Space Grotesk",
                 bold = true
             ),
-            effects = listOf(
-                EffectCatalog.findById("text_spacing")!!.createInstance().copy(
-                    params = mapOf(
-                        "tracking" to AnimatedProperty(
-                            0.14f,
-                            listOf(
-                                Keyframe(timeMs = 400L, value = 0.42f, easingToNext = EasingCurve.fromPreset(EasingPreset.EXPO_OUT)),
-                                Keyframe(timeMs = 1500L, value = 0.08f)
-                            )
-                        ),
-                        "lineHeight" to AnimatedProperty(1.2f)
-                    )
-                )
-            )
-        )
-        val globalCcLayer = LayerNode(
-            name = "Global Shake & CC",
-            type = LayerType.SHAPE,
-            startTimeMs = 1400L,
-            endTimeMs = 2600L,
-            baseWidth = 1080f,
-            baseHeight = 1920f,
-            fillStyle = FillStyle(primaryColor = AnimatedColorProperty(0x00000000)),
-            effects = listOf(
-                EffectCatalog.findById("copy_background")!!.createInstance(),
-                EffectCatalog.findById("tiles")!!.createInstance(),
-                EffectCatalog.findById("oscillate")!!.createInstance().copy(
-                    params = mapOf(
-                        "angle" to AnimatedProperty(35f),
-                        "frequency" to AnimatedProperty(5f),
-                        "magnitude" to AnimatedProperty(
-                            22f,
-                            listOf(
-                                Keyframe(timeMs = 1400L, value = 48f, easingToNext = EasingCurve.fromPreset(EasingPreset.EXPO_OUT)),
-                                Keyframe(timeMs = 2400L, value = 0f)
-                            )
-                        )
-                    )
-                ),
-                EffectCatalog.findById("rgb_split")!!.createInstance().copy(
-                    params = mapOf(
-                        "strength" to AnimatedProperty(
-                            0.25f,
-                            listOf(
-                                Keyframe(timeMs = 1400L, value = 0.55f, easingToNext = EasingCurve.fromPreset(EasingPreset.EASE_OUT)),
-                                Keyframe(timeMs = 2400L, value = 0f)
-                            )
-                        ),
-                        "angle" to AnimatedProperty(12f)
-                    )
-                )
+            effects = listOfNotNull(
+                EffectCatalog.findById(EffectCatalog.ID_BEVEL_ALPHA)?.createInstance(),
+                EffectCatalog.findById(EffectCatalog.ID_DEEP_GLOW)?.createInstance()
             )
         )
         return Project(
@@ -349,7 +287,7 @@ object StarterLibrary {
                 Bookmark(timeMs = 1400L, label = "Beat Drop"),
                 Bookmark(timeMs = 2600L, label = "Resolve")
             ),
-            layers = listOf(bgLayer, rigNull, vectorRibbon, heroTitle, globalCcLayer)
+            layers = listOf(bgLayer, rigNull, vectorRibbon, heroTitle)
         )
     }
 
@@ -396,7 +334,7 @@ object StarterLibrary {
             baseHeight = 1000f,
             transform = TransformData(posZ = AnimatedProperty(-360f)),
             fillStyle = FillStyle(primaryColor = AnimatedColorProperty(0xFF1A1C2C)),
-            effects = listOf(EffectCatalog.findById("grid")!!.createInstance())
+            effects = emptyList()
         )
         val maskGroup = LayerNode(
             name = "Clipped Emblem Group",
@@ -416,7 +354,7 @@ object StarterLibrary {
             ),
             children = listOf(
                 LayerNode(
-                    name = "Gradient Stripes Fill",
+                    name = "Gradient Emblem Fill",
                     type = LayerType.SHAPE,
                     startTimeMs = 0L,
                     endTimeMs = 5000L,
@@ -430,7 +368,7 @@ object StarterLibrary {
                             GradientStop(1f, 0xFF8B5CF6)
                         )
                     ),
-                    effects = listOf(EffectCatalog.findById("stripes")!!.createInstance())
+                    effects = listOfNotNull(EffectCatalog.findById(EffectCatalog.ID_BEVEL_ALPHA)?.createInstance())
                 ),
                 LayerNode(
                     name = "Star Mask Shape",
@@ -545,69 +483,49 @@ object StarterLibrary {
 
     fun defaultElements(): List<SavedElementItem> = listOf(
         SavedElementItem(
-            name = "Beat Drop Shake + CC",
-            category = "Adjustment",
-            accentColor = 0xFFEC4899,
-            layer = LayerNode(
-                name = "Beat Drop Shake + CC",
-                type = LayerType.SHAPE,
-                startTimeMs = 0L,
-                endTimeMs = 1500L,
-                baseWidth = 1080f,
-                baseHeight = 1920f,
-                fillStyle = FillStyle(primaryColor = AnimatedColorProperty(0x00000000)),
-                effects = listOf(
-                    EffectCatalog.findById("copy_background")!!.createInstance(),
-                    EffectCatalog.findById("tiles")!!.createInstance(),
-                    EffectCatalog.findById("oscillate")!!.createInstance(),
-                    EffectCatalog.findById("exposure_gamma")!!.createInstance(),
-                    EffectCatalog.findById("rgb_split")!!.createInstance()
-                )
-            )
-        ),
-        SavedElementItem(
-            name = "Neon Emerald Title",
+            name = "Deep Glow Title",
             category = "Typography",
-            accentColor = 0xFFF59E0B,
+            accentColor = 0xFF00E676,
             layer = LayerNode(
-                name = "Neon Emerald Title",
+                name = "Deep Glow Title",
                 type = LayerType.TEXT,
                 startTimeMs = 0L,
                 endTimeMs = 3000L,
                 baseWidth = 760f,
                 baseHeight = 200f,
-                fillStyle = FillStyle(primaryColor = AnimatedColorProperty(0xFF00E676)),
-                strokeShadowGlow = StrokeShadowGlow(
-                    outerGlowEnabled = true,
-                    outerGlowColor = 0xFF00E676,
-                    outerGlowRadius = AnimatedProperty(24f)
-                ),
+                fillStyle = FillStyle(primaryColor = AnimatedColorProperty(0xFFFFFFFF)),
                 textData = TextLayerData(text = "VELOCITY", fontSize = 84f),
-                effects = listOf(EffectCatalog.findById("text_transform")!!.createInstance())
+                effects = listOfNotNull(
+                    EffectCatalog.findById(EffectCatalog.ID_BEVEL_ALPHA)?.createInstance(),
+                    EffectCatalog.findById(EffectCatalog.ID_DEEP_GLOW)?.createInstance()
+                )
             )
         ),
         SavedElementItem(
-            name = "3D Starfield Burst",
-            category = "Procedural",
-            accentColor = 0xFF14B8A6,
+            name = "Explosive Kinetic Text",
+            category = "Typography",
+            accentColor = 0xFFF59E0B,
             layer = LayerNode(
-                name = "3D Starfield Burst",
-                type = LayerType.SHAPE,
+                name = "Explosive Kinetic Text",
+                type = LayerType.TEXT,
                 startTimeMs = 0L,
-                endTimeMs = 4000L,
-                baseWidth = 900f,
-                baseHeight = 900f,
-                blendMode = LayerBlendMode.SCREEN,
-                fillStyle = FillStyle(primaryColor = AnimatedColorProperty(0xFF000000)),
-                effects = listOf(EffectCatalog.findById("simple_starfield")!!.createInstance())
+                endTimeMs = 3500L,
+                baseWidth = 820f,
+                baseHeight = 220f,
+                fillStyle = FillStyle(primaryColor = AnimatedColorProperty(0xFFF3F4F8)),
+                textData = TextLayerData(text = "IMPACT", fontSize = 88f),
+                effects = listOfNotNull(
+                    EffectCatalog.findById(EffectCatalog.ID_TEXT_EXPLOSION)?.createInstance(),
+                    EffectCatalog.findById(EffectCatalog.ID_DEEP_GLOW)?.createInstance()
+                )
             )
         ),
         SavedElementItem(
-            name = "Pulse Vector Ring",
+            name = "Beveled Glow Ring",
             category = "Vector",
             accentColor = 0xFF8B5CF6,
             layer = LayerNode(
-                name = "Pulse Vector Ring",
+                name = "Beveled Glow Ring",
                 type = LayerType.SHAPE,
                 startTimeMs = 0L,
                 endTimeMs = 3500L,
@@ -623,7 +541,10 @@ object StarterLibrary {
                     outerGlowColor = 0xFF8B5CF6,
                     outerGlowRadius = AnimatedProperty(22f)
                 ),
-                effects = listOf(EffectCatalog.findById("pulse_size")!!.createInstance())
+                effects = listOfNotNull(
+                    EffectCatalog.findById(EffectCatalog.ID_BEVEL_ALPHA)?.createInstance(),
+                    EffectCatalog.findById(EffectCatalog.ID_DEEP_GLOW)?.createInstance()
+                )
             )
         )
     )

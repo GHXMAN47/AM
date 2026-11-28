@@ -477,7 +477,6 @@ private fun ObjectAndElementsContent(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 ObjectTile("3D Null Object", Icons.Filled.ControlCamera, TrackNullColor, Modifier.weight(1f).testTag("btn_add_null"), onAddNull)
-                ObjectTile("Adjustment", Icons.Filled.AutoFixHigh, EmeraldAccent, Modifier.weight(1f).testTag("btn_add_adj"), onAddAdjustment)
             }
         }
         item {

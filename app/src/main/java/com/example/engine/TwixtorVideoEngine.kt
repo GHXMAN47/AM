@@ -494,6 +494,9 @@ object TwixtorVideoEngine {
                     ?: mediaCache.obtainLastValidVideoFramePooled(uri, isExport = true)
                     ?: mediaCache.getExportVideoFrameUs(uri, 0L, workingDim)
             }
+            if (fastDraft) {
+                mediaCache.getLivePreviewVideoFrameUs(uri, clampedSourceUs.roundToLong(), workingDim)?.let { return it }
+            }
             val cached = mediaCache.getExactVideoFrame(uri, clampedMsLong, workingDim)
                 ?: mediaCache.getVideoFrame(uri, clampedMsLong, workingDim)
                 ?: mediaCache.obtainLastValidVideoFramePooled(uri, isExport = false)

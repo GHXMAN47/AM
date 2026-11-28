@@ -4,6 +4,10 @@ import android.graphics.*
 import android.os.Build
 import com.example.data.FontManager
 import com.example.data.MediaCache
+import com.example.engine.effects.EffectControlBus
+import com.example.engine.effects.EffectPipelineDispatcher
+import com.example.engine.effects.EffectRenderContext
+import com.example.engine.effects.NodeMotionTimeRenderer
 import com.example.model.*
 import kotlin.math.*
 
@@ -21,26 +25,51 @@ class RenderEngine(
         override fun sizeOf(key: String, value: Bitmap): Int = (value.byteCount / 1024).coerceAtLeast(1)
     }
 
+    private val exportStaticLayerCache = StaticLayerResultCache()
+
     fun clearRenderCache() {
         synchronized(bakedLayerCacheLock) {
             bakedLayerCache.evictAll()
         }
+        exportStaticLayerCache.clear()
+        TextExplosionRenderer.clearGlyphCache()
         OfflineAiCutoutEngine.clearCache()
         TopazAiEnhancerEngine.clearCache()
     }
 
     fun beginExportSession() {
+        exportStaticLayerCache.clear()
         ExportBufferPool.beginExportSession()
         mediaCache.beginExportSession()
     }
 
     fun endExportSession() {
+        exportStaticLayerCache.clear()
+        TextExplosionRenderer.clearGlyphCache()
         mediaCache.endExportSession()
         ExportBufferPool.endExportSession()
         synchronized(bakedLayerCacheLock) {
             bakedLayerCache.evictAll()
         }
     }
+
+    fun computeFrameStateHash(
+        project: Project,
+        timeMs: Long,
+        timeUs: Long,
+        outWidth: Int,
+        outHeight: Int,
+        useCamera: Boolean
+    ): Long = ExportStateHash.hashFullFrame(
+        project = project,
+        timeMs = timeMs,
+        timeUs = timeUs,
+        outWidth = outWidth,
+        outHeight = outHeight,
+        useCamera = useCamera
+    )
+
+    fun getExportUniqueDecodedSourceFrames(): Int = mediaCache.getExportUniqueDecodedSourceFrames()
 
     fun renderFrame(
         project: Project,
@@ -73,6 +102,7 @@ class RenderEngine(
             Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         }
         val masterCanvas = Canvas(masterBitmap)
+        EffectControlBus.clearForFrame()
 
         // 1. Background
         val customBg = project.customBackgroundColor
@@ -154,7 +184,8 @@ class RenderEngine(
         val hasTimeDepFx = layer.effects.any { fx ->
             fx.enabled && (
                 fx.params.values.any { it.keyframes.isNotEmpty() } ||
-                    fx.definitionId in TIME_DEPENDENT_EFFECT_IDS
+                    fx.definitionId in TIME_DEPENDENT_EFFECT_IDS ||
+                    EffectCatalog.isTimeDependent(fx.definitionId)
                 )
         }
         if (hasTimeDepFx) return false
@@ -181,7 +212,8 @@ class RenderEngine(
         val hasTimeDepFx = layer.effects.any { fx ->
             fx.enabled && (
                 fx.params.values.any { it.keyframes.isNotEmpty() } ||
-                    fx.definitionId in TIME_DEPENDENT_EFFECT_IDS
+                    fx.definitionId in TIME_DEPENDENT_EFFECT_IDS ||
+                    EffectCatalog.isTimeDependent(fx.definitionId)
                 )
         }
         val hasTimeDep3D = layer.is3D && (
@@ -230,92 +262,114 @@ class RenderEngine(
         bypassTopazEnhancer: Boolean = false
     ) {
         if (shouldCancel()) return
-        val world = RiggingSolver.resolveWorldTransform(layer, layerMap, timeMs)
+        // Apply Node Motion -> Posterize Time quantization when active on this layer
+        val effTimeMs = NodeMotionTimeRenderer.resolvePosterizedTimeMs(layer, timeMs)
+        val effTimeUs = if (effTimeMs != timeMs) effTimeMs * 1000L else timeUs
+        val world = RiggingSolver.resolveWorldTransform(layer, layerMap, effTimeMs)
         if (world.opacity <= 0.005f) return
 
         val proj = VirtualCamera3D.project(world, activeCamera)
-        val hasCopyBg = layer.effects.any { it.enabled && it.definitionId == "copy_background" }
-        val hasTextExplosion = layer.effects.any { it.enabled && it.definitionId == "ae_text_explosion" }
-        val hasDeepGlow = layer.effects.any { it.enabled && it.definitionId == "ae_deep_glow" }
+        val hasTextExplosion = layer.effects.any { it.enabled && it.definitionId == EffectCatalog.ID_TEXT_EXPLOSION }
+        val deepGlowFx = layer.effects.firstOrNull { it.enabled && it.definitionId == EffectCatalog.ID_DEEP_GLOW }
+        val hasDeepGlow = deepGlowFx != null
         val useFullFrameTextExplosion = hasTextExplosion && layer.type == LayerType.TEXT
-        val useFullFrameDeepGlow = hasDeepGlow && !hasCopyBg && layer.type != LayerType.GROUP
         val isPerChar3DText = layer.type == LayerType.TEXT &&
             layer.textData != null &&
             (layer.textData.enablePerChar3D || layer.textData.animators.any { it.enabled && it.enable3D })
         val hasExtrusionGeometry = layer.is3D &&
             layer.type.supports3DExtrusion() &&
             !isPerChar3DText &&
-            !hasCopyBg &&
             !useFullFrameTextExplosion &&
-            (layer.geometry3D.extrusionDepth.evaluate(timeMs) > 0.5f ||
-                (layer.geometry3D.bevelStyle != BevelStyle.NONE && layer.geometry3D.bevelDepth.evaluate(timeMs) > 0.5f))
-        val hasActivePixelEffects = layer.effects.any { fx ->
-            fx.enabled && fx.definitionId !in SKIP_PIXEL_EFFECTS &&
-                !(fx.definitionId == "drawing_progress" && layer.type == LayerType.VECTOR_PATH)
+            (layer.geometry3D.extrusionDepth.evaluate(effTimeMs) > 0.5f ||
+                (layer.geometry3D.bevelStyle != BevelStyle.NONE && layer.geometry3D.bevelDepth.evaluate(effTimeMs) > 0.5f))
+
+        // Modular 14-category effects pipeline; legacy/unsupported IDs are safely ignored
+        val postGlowBevelFx = layer.effects.filter {
+            it.enabled && (it.definitionId == EffectCatalog.ID_BEVEL_ALPHA || it.definitionId == EffectCatalog.ID_DEEP_GLOW)
+        }
+        val hasActivePixelEffects = layer.effects.any {
+            it.enabled && EffectCatalog.isSupported(it.definitionId) &&
+                !(it.definitionId == EffectCatalog.ID_TEXT_EXPLOSION && layer.type == LayerType.TEXT)
         }
         val preBakeExtrusionBeforeEffects = hasExtrusionGeometry && (hasActivePixelEffects || proj.dofBlurRadius > 1.2f || proj.fogFactor > 0.02f)
 
-        val dgPad = if (hasDeepGlow) {
-            if (isExport) (min(canvasW, canvasH) * 0.22f).roundToInt().coerceIn(72, 260)
-            else (min(canvasW, canvasH) * 0.16f).roundToInt().coerceIn(48, 128)
+        // Resolve Motion Blur early so we NEVER run Bevel Alpha or Deep Glow inside Motion Blur sub-samples!
+        val mbConfig = VelocityMotionBlurEngine.resolveConfig(layer, project.layers, timeMs)
+        val estLayerDim = max(layer.baseWidth, layer.baseHeight) * scaleToProject
+        val mbMetrics = if (mbConfig.enabled) {
+            VelocityMotionBlurEngine.sampleMotionMetrics(
+                layer = layer,
+                layerMap = layerMap,
+                projectLayers = project.layers,
+                timeMs = timeMs,
+                fps = project.fps,
+                scaleToProject = scaleToProject,
+                layerMaxDimPx = if (useFullFrameTextExplosion || layer.type == LayerType.GROUP) max(canvasW, canvasH).toFloat() else estLayerDim,
+                useCamera = useCamera,
+                config = mbConfig,
+                interactiveFastPath = interactiveFastPath,
+                isExport = isExport
+            )
+        } else {
+            VelocityMotionBlurEngine.MotionVelocityMetrics(isStationary = true)
+        }
+        // Defer Bevel Alpha & Deep Glow until AFTER Motion Blur accumulation so heavy effects execute ONCE per frame!
+        val deferPostFxAfterMotionBlur = mbConfig.enabled && !mbMetrics.isStationary && postGlowBevelFx.isNotEmpty() && !preBakeExtrusionBeforeEffects
+
+        // Tight, right-sized glow margin (eliminates wasteful 1600x2440 full-canvas allocations!)
+        val dgPad = if (hasDeepGlow && !deferPostFxAfterMotionBlur) {
+            val dgRadius = deepGlowFx!!.eval("radius", effTimeMs, 380f).coerceIn(0f, 1200f)
+            val scaledR = (dgRadius * 0.36f * scaleToProject).roundToInt()
+            if (isExport) scaledR.coerceIn(48, 180) else scaledR.coerceIn(32, 96)
         } else 0
-        val canUseCache = !bypassTopazEnhancer && !hasCopyBg && !preBakeExtrusionBeforeEffects && layer.type != LayerType.VIDEO &&
+
+        // During export, use exact 64-bit state-hash caching for ANY non-video layer (including keyframed / static-hold Text Explosion!)
+        val canUseExportHashCache = isExport && !bypassTopazEnhancer && !preBakeExtrusionBeforeEffects &&
+            !deferPostFxAfterMotionBlur && layer.type != LayerType.VIDEO &&
             proj.dofBlurRadius <= 1.2f && proj.fogFactor <= 0.02f &&
-            (if (isExport) isLayerStrictlyStatic(layer) && canvasW <= 2160 && canvasH <= 2160 else canvasW <= 1920 && canvasH <= 1920)
-        val cacheKey = if (canUseCache) {
-            layerContentCacheKey(layer, timeMs, scaleToProject, canvasW, canvasH) + "|fast=$interactiveFastPath|exp=$isExport"
+            canvasW <= 2160 && canvasH <= 2160
+
+        val exportStateHash = if (canUseExportHashCache) {
+            ExportStateHash.hashLayerContent(layer, effTimeMs, effTimeUs, scaleToProject, canvasW, canvasH)
+        } else 0L
+
+        val canUsePreviewCache = !isExport && !bypassTopazEnhancer && !preBakeExtrusionBeforeEffects &&
+            !deferPostFxAfterMotionBlur && layer.type != LayerType.VIDEO &&
+            proj.dofBlurRadius <= 1.2f && proj.fogFactor <= 0.02f &&
+            canvasW <= 1920 && canvasH <= 1920
+        val cacheKey = if (canUsePreviewCache) {
+            layerContentCacheKey(layer, effTimeMs, scaleToProject, canvasW, canvasH) + "|fast=$interactiveFastPath"
         } else null
 
         var fromCache = false
-        var layerBmp: Bitmap? = if (cacheKey != null) {
-            synchronized(bakedLayerCacheLock) {
+        var layerBmp: Bitmap? = when {
+            canUseExportHashCache -> exportStaticLayerCache.getIfHashMatches(layer.id, exportStateHash)?.also { fromCache = true }
+            cacheKey != null -> synchronized(bakedLayerCacheLock) {
                 bakedLayerCache.get(cacheKey)?.takeIf { !it.isRecycled }
             }?.also { fromCache = true }
-        } else null
+            else -> null
+        }
 
         if (layerBmp == null) {
-            // Render layer content into a pooled offscreen buffer (padded full-canvas for Deep Glow, full-frame for Copy BG / Group / Text Explosion, or local box)
             var renderedBmp: Bitmap = when {
                 layer.type == LayerType.GROUP -> renderGroupUnit(
                     group = layer,
                     layerMap = layerMap,
                     project = project,
-                    timeMs = timeMs,
+                    timeMs = effTimeMs,
                     scaleToProject = scaleToProject,
                     canvasW = canvasW,
                     canvasH = canvasH,
                     interactiveFastPath = interactiveFastPath,
                     isExport = isExport,
                     shouldCancel = shouldCancel,
-                    timeUs = timeUs,
+                    timeUs = effTimeUs,
                     bypassTopazEnhancer = bypassTopazEnhancer
                 )
-                hasCopyBg -> {
-                    // Full-frame buffer so Copy Background samples exact canvas pixels seamlessly
-                    ExportBufferPool.obtainBitmap(canvasW, canvasH, clearTransparent = true).also { bmp ->
-                        val c = Canvas(bmp)
-                        drawPrimitiveContent(
-                            canvas = c,
-                            layer = layer,
-                            timeMs = timeMs,
-                            w = canvasW.toFloat(),
-                            h = canvasH.toFloat(),
-                            scaleToProject = scaleToProject,
-                            fullFrame = true,
-                            interactiveFastPath = interactiveFastPath,
-                            isExport = isExport,
-                            timeUs = timeUs,
-                            bypassTopazEnhancer = bypassTopazEnhancer
-                        )
-                    }
-                }
-                useFullFrameDeepGlow -> {
-                    // Padded full-canvas transparent buffer so Deep Glow radiates freely far beyond
-                    // text/layer bounds with ZERO rectangular edge cutoff
-                    val fullW = max(canvasW + dgPad * 2, (layer.baseWidth * scaleToProject).roundToInt() + dgPad * 2)
-                        .coerceAtMost(canvasW * 2 + 520)
-                    val fullH = max(canvasH + dgPad * 2, (layer.baseHeight * scaleToProject).roundToInt() + dgPad * 2)
-                        .coerceAtMost(canvasH * 2 + 520)
+                useFullFrameTextExplosion -> {
+                    // Full-frame buffer (plus tight glow margin only when Deep Glow is also active)
+                    val fullW = canvasW + dgPad * 2
+                    val fullH = canvasH + dgPad * 2
                     ExportBufferPool.obtainBitmap(fullW, fullH, clearTransparent = true).also { bmp ->
                         val c = Canvas(bmp)
                         val boxW = layer.baseWidth * scaleToProject
@@ -324,58 +378,39 @@ class RenderEngine(
                         drawPrimitiveContent(
                             canvas = c,
                             layer = layer,
-                            timeMs = timeMs,
+                            timeMs = effTimeMs,
                             w = boxW,
                             h = boxH,
                             scaleToProject = scaleToProject,
                             fullFrame = false,
                             interactiveFastPath = interactiveFastPath,
                             isExport = isExport,
-                            timeUs = timeUs,
-                            bypassTopazEnhancer = bypassTopazEnhancer
-                        )
-                    }
-                }
-                useFullFrameTextExplosion -> {
-                    // Full-frame unclipped buffer so exploding letters/words/shards can fly across the entire viewport
-                    ExportBufferPool.obtainBitmap(canvasW, canvasH, clearTransparent = true).also { bmp ->
-                        val c = Canvas(bmp)
-                        val boxW = layer.baseWidth * scaleToProject
-                        val boxH = layer.baseHeight * scaleToProject
-                        c.translate((canvasW - boxW) * 0.5f, (canvasH - boxH) * 0.5f)
-                        drawPrimitiveContent(
-                            canvas = c,
-                            layer = layer,
-                            timeMs = timeMs,
-                            w = boxW,
-                            h = boxH,
-                            scaleToProject = scaleToProject,
-                            fullFrame = false,
-                            interactiveFastPath = interactiveFastPath,
-                            isExport = isExport,
-                            timeUs = timeUs,
+                            timeUs = effTimeUs,
                             bypassTopazEnhancer = bypassTopazEnhancer
                         )
                     }
                 }
                 else -> {
-                    val pad = computePadding(layer, timeMs, scaleToProject)
-                    val bw = ((layer.baseWidth * scaleToProject) + pad * 2).toInt().coerceIn(32, canvasW * 2)
-                    val bh = ((layer.baseHeight * scaleToProject) + pad * 2).toInt().coerceIn(32, canvasH * 2)
+                    val basePad = computePadding(layer, effTimeMs, scaleToProject)
+                    val totalPad = max(basePad, dgPad.toFloat())
+                    val bw = ((layer.baseWidth * scaleToProject) + totalPad * 2f).roundToInt().coerceIn(32, canvasW + dgPad * 2)
+                    val bh = ((layer.baseHeight * scaleToProject) + totalPad * 2f).roundToInt().coerceIn(32, canvasH + dgPad * 2)
                     ExportBufferPool.obtainBitmap(bw, bh, clearTransparent = true).also { bmp ->
                         val c = Canvas(bmp)
-                        c.translate(pad, pad)
+                        val boxW = layer.baseWidth * scaleToProject
+                        val boxH = layer.baseHeight * scaleToProject
+                        c.translate((bw - boxW) * 0.5f, (bh - boxH) * 0.5f)
                         drawPrimitiveContent(
                             canvas = c,
                             layer = layer,
-                            timeMs = timeMs,
-                            w = layer.baseWidth * scaleToProject,
-                            h = layer.baseHeight * scaleToProject,
+                            timeMs = effTimeMs,
+                            w = boxW,
+                            h = boxH,
                             scaleToProject = scaleToProject,
                             fullFrame = false,
                             interactiveFastPath = interactiveFastPath,
                             isExport = isExport,
-                            timeUs = timeUs,
+                            timeUs = effTimeUs,
                             bypassTopazEnhancer = bypassTopazEnhancer
                         )
                     }
@@ -387,12 +422,11 @@ class RenderEngine(
                 return
             }
 
-            // When 3D Extruded Text/Shape ALSO has pixel effects (Deep Glow, Electric Edge, Blur, CC, etc.),
-            // project the full volumetric 3D mesh into a pooled buffer first so effects wrap cleanly around the 3D volume.
+            // Bake 3D Extruded geometry FIRST so Bevel Alpha & Deep Glow run ONCE on the final projected mesh
             if (preBakeExtrusionBeforeEffects) {
                 val extPad = dgPad
-                val extW = (canvasW + extPad * 2).coerceAtMost(canvasW * 2 + 520)
-                val extH = (canvasH + extPad * 2).coerceAtMost(canvasH * 2 + 520)
+                val extW = (canvasW + extPad * 2).coerceAtMost(canvasW + 360)
+                val extH = (canvasH + extPad * 2).coerceAtMost(canvasH + 360)
                 val extBmp = ExportBufferPool.obtainBitmap(extW, extH, clearTransparent = true)
                 val extCanvas = Canvas(extBmp)
                 val cx = canvasW / 2f + proj.screenX * scaleToProject + extPad
@@ -432,66 +466,88 @@ class RenderEngine(
                 renderedBmp = extBmp
             }
 
-            // Apply stacked 12-Category Effects in exact order
+            // Modular 14-category Effects Pipeline via EffectPipelineDispatcher (zero stubs, crash-safe)
+            val currentBmpW = renderedBmp.width
+            val currentBmpH = renderedBmp.height
+            val basePadForTemporal = computePadding(layer, effTimeMs, scaleToProject)
+            val temporalSampler: (Long) -> Bitmap? = { targetMs ->
+                val clampedMs = targetMs.coerceIn(0L, project.durationMs.coerceAtLeast(100L))
+                val targetWorld = RiggingSolver.resolveWorldTransform(layer, layerMap, clampedMs, computeVelocity = false)
+                val dxPx = (targetWorld.x - world.x) * scaleToProject
+                val dyPx = (targetWorld.y - world.y) * scaleToProject
+                val dRot = targetWorld.rotationDeg - world.rotationDeg
+                val dScaleX = (targetWorld.scaleX / world.scaleX.coerceAtLeast(0.01f)).coerceIn(0.15f, 4f)
+                val dScaleY = (targetWorld.scaleY / world.scaleY.coerceAtLeast(0.01f)).coerceIn(0.15f, 4f)
+                ExportBufferPool.obtainBitmap(currentBmpW, currentBmpH, clearTransparent = true).also { sampBmp ->
+                    val sc = Canvas(sampBmp)
+                    val boxW = layer.baseWidth * scaleToProject
+                    val boxH = layer.baseHeight * scaleToProject
+                    sc.save()
+                    sc.translate(currentBmpW * 0.5f + dxPx, currentBmpH * 0.5f + dyPx)
+                    sc.rotate(dRot)
+                    sc.scale(dScaleX, dScaleY)
+                    sc.translate(-boxW * 0.5f, -boxH * 0.5f)
+                    drawPrimitiveContent(
+                        canvas = sc,
+                        layer = layer,
+                        timeMs = clampedMs,
+                        w = boxW,
+                        h = boxH,
+                        scaleToProject = scaleToProject,
+                        fullFrame = false,
+                        interactiveFastPath = interactiveFastPath,
+                        isExport = isExport,
+                        timeUs = clampedMs * 1000L,
+                        bypassTopazEnhancer = bypassTopazEnhancer
+                    )
+                    sc.restore()
+                }
+            }
+
+            val fxContext = EffectRenderContext(
+                timeMs = effTimeMs,
+                timeUs = effTimeUs,
+                fps = project.fps,
+                scaleToProject = scaleToProject,
+                interactiveFastPath = interactiveFastPath,
+                isExport = isExport,
+                layer = layer,
+                canvasW = canvasW,
+                canvasH = canvasH,
+                sampleFrameAtTime = temporalSampler
+            )
+
             for (fx in layer.effects) {
                 if (shouldCancel()) {
                     ExportBufferPool.releaseBitmap(renderedBmp)
                     return
                 }
                 if (!fx.enabled) continue
-                if (fx.definitionId in SKIP_PIXEL_EFFECTS) continue
-                if (fx.definitionId == "drawing_progress" && layer.type == LayerType.VECTOR_PATH) continue
-                if (fx.definitionId == "ae_text_explosion") {
-                    if (layer.type == LayerType.TEXT) continue
-                    val exploded = TextExplosionRenderer.processNonTextLayerExplosion(
-                        src = renderedBmp,
-                        fx = fx,
-                        timeMs = timeMs,
-                        scaleToProject = scaleToProject,
-                        outW = canvasW,
-                        outH = canvasH
-                    )
-                    if (exploded !== renderedBmp) {
-                        ExportBufferPool.releaseBitmap(renderedBmp)
-                        renderedBmp = exploded
-                    }
-                    continue
-                }
+                if (!EffectCatalog.isSupported(fx.definitionId)) continue
 
-                // Guarantee padded full-canvas transparent headroom for Deep Glow on Groups / Copy-BG layers too
-                if (fx.definitionId == "ae_deep_glow" && dgPad > 0 && (renderedBmp.width < canvasW + dgPad || renderedBmp.height < canvasH + dgPad)) {
-                    val paddedW = max(renderedBmp.width + dgPad * 2, canvasW + dgPad * 2).coerceAtMost(canvasW * 2 + 520)
-                    val paddedH = max(renderedBmp.height + dgPad * 2, canvasH + dgPad * 2).coerceAtMost(canvasH * 2 + 520)
-                    val padded = ExportBufferPool.obtainBitmap(paddedW, paddedH, clearTransparent = true)
-                    val pc = Canvas(padded)
-                    pc.drawBitmap(
-                        renderedBmp,
-                        (paddedW - renderedBmp.width) * 0.5f,
-                        (paddedH - renderedBmp.height) * 0.5f,
-                        null
-                    )
-                    ExportBufferPool.releaseBitmap(renderedBmp)
-                    renderedBmp = padded
-                }
+                // Text Explosion on TEXT layers is rendered directly inside drawPrimitiveContent
+                if (fx.definitionId == EffectCatalog.ID_TEXT_EXPLOSION && layer.type == LayerType.TEXT) continue
+                // Posterize Time already quantized effTimeMs/effTimeUs before primitive draw
+                if (fx.definitionId == EffectCatalog.ID_NM_POSTERIZE_TIME) continue
 
-                val next = EffectProcessorAePro.process(
+                // If Motion Blur is active, defer Bevel Alpha & Deep Glow until after motion-blur accumulation!
+                if (deferPostFxAfterMotionBlur &&
+                    (fx.definitionId == EffectCatalog.ID_BEVEL_ALPHA || fx.definitionId == EffectCatalog.ID_DEEP_GLOW)
+                ) continue
+
+                val next = EffectPipelineDispatcher.process(
                     src = renderedBmp,
                     fx = fx,
-                    timeMs = timeMs,
-                    scaleToProject = scaleToProject,
-                    interactiveFastPath = interactiveFastPath,
-                    isExport = isExport
+                    ctx = fxContext
                 )
-                    ?: EffectProcessorCat1to6.process(renderedBmp, fx, timeMs, world.velocityX * scaleToProject, world.velocityY * scaleToProject)
-                    ?: EffectProcessorCat7to12.process(renderedBmp, fx, timeMs, targetBitmapSnapshot)
-                if (next != null && next !== renderedBmp) {
+                if (next !== renderedBmp) {
                     ExportBufferPool.releaseBitmap(renderedBmp)
                     renderedBmp = next
                 }
             }
 
             // Apply Camera Depth-of-Field blur via fast downsampled pooled pass if out of focus plane
-            if (proj.dofBlurRadius > 1.2f && !hasCopyBg) {
+            if (proj.dofBlurRadius > 1.2f) {
                 val dofBlurred = applyFastDownsampledDofBlur(
                     src = renderedBmp,
                     radiusPx = proj.dofBlurRadius * scaleToProject,
@@ -505,7 +561,7 @@ class RenderEngine(
             }
 
             // Apply Atmospheric Fog tint if camera fog enabled and layer sits deep in Z
-            if (proj.fogFactor > 0.02f && !hasCopyBg) {
+            if (proj.fogFactor > 0.02f) {
                 val fogged = applyAtmosphericFog(renderedBmp, activeCamera.fogColor.toInt(), proj.fogFactor)
                 ExportBufferPool.releaseBitmap(renderedBmp)
                 renderedBmp = fogged
@@ -513,9 +569,11 @@ class RenderEngine(
 
             layerBmp = renderedBmp
 
-            // Store baked bitmap in LRU cache so subsequent 60fps transform drags & export frames reuse static layers instantaneously
-            val maxCacheBytes = if (isExport) 12 * 1024 * 1024 else 8 * 1024 * 1024
-            if (cacheKey != null && !renderedBmp.isRecycled && renderedBmp.byteCount <= maxCacheBytes) {
+            // Store in export state-hash cache or preview LRU cache
+            if (canUseExportHashCache && !renderedBmp.isRecycled && renderedBmp.byteCount <= 16 * 1024 * 1024) {
+                exportStaticLayerCache.put(layer.id, exportStateHash, renderedBmp)
+                fromCache = true
+            } else if (cacheKey != null && !renderedBmp.isRecycled && renderedBmp.byteCount <= 8 * 1024 * 1024) {
                 synchronized(bakedLayerCacheLock) {
                     bakedLayerCache.put(cacheKey, renderedBmp)
                 }
@@ -525,7 +583,7 @@ class RenderEngine(
 
         val finalBmp = layerBmp
         // Project soft directional 3D Cast Shadows onto background layers behind this 3D caster
-        if (world.is3D && !hasCopyBg && shadowReceiverZ != null && sceneLighting.hasShadowCasters && !preBakeExtrusionBeforeEffects) {
+        if (world.is3D && shadowReceiverZ != null && sceneLighting.hasShadowCasters && !preBakeExtrusionBeforeEffects) {
             val isCenteredFull = layer.type == LayerType.GROUP || useFullFrameTextExplosion
             SceneLighting3DEngine.drawCastShadowsForLayer(
                 targetCanvas = targetCanvas,
@@ -558,67 +616,95 @@ class RenderEngine(
         val blendObj = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) paint.blendMode else null
         val effectivePerspPx = (if (activeCamera.enabled) activeCamera.effectiveFocalLength else world.perspective) * scaleToProject
 
-        // Alight Motion / AE-style Velocity-Based Motion Blur (true sub-frame Bezier + 3D Null + 3D Camera accumulation)
-        val mbConfig = if (!hasCopyBg) {
-            VelocityMotionBlurEngine.resolveConfig(layer, project.layers, timeMs)
-        } else {
-            VelocityMotionBlurEngine.MotionBlurConfig(enabled = false)
-        }
-        val mbMetrics = if (mbConfig.enabled) {
-            VelocityMotionBlurEngine.sampleMotionMetrics(
-                layer = layer,
-                layerMap = layerMap,
-                projectLayers = project.layers,
-                timeMs = timeMs,
-                fps = project.fps,
-                scaleToProject = scaleToProject,
-                layerMaxDimPx = max(finalBmp.width, finalBmp.height).toFloat(),
-                useCamera = useCamera,
-                config = mbConfig,
-                interactiveFastPath = interactiveFastPath,
-                isExport = isExport
-            )
-        } else {
-            VelocityMotionBlurEngine.MotionVelocityMetrics(isStationary = true)
-        }
-
         if (mbConfig.enabled && !mbMetrics.isStationary) {
             val isCenteredFull = layer.type == LayerType.GROUP || useFullFrameTextExplosion
             val hasFullBleedMediaSource = (layer.type == LayerType.VIDEO || layer.type == LayerType.IMAGE) &&
                 layer.mediaData?.aiCutout?.enabled != true &&
-                !useFullFrameDeepGlow &&
+                !hasDeepGlow &&
                 !useFullFrameTextExplosion &&
                 layer.cornerRadius < 1f &&
                 !layer.strokeShadowGlow.shadowEnabled &&
                 !layer.strokeShadowGlow.outerGlowEnabled &&
                 !layer.strokeShadowGlow.strokeEnabled
-            VelocityMotionBlurEngine.compositeLayerWithMotionBlur(
-                targetCanvas = targetCanvas,
-                finalBmp = finalBmp,
-                layer = layer,
-                layerMap = layerMap,
-                projectLayers = project.layers,
-                centerWorld = world,
-                centerProj = proj,
-                activeCamera = activeCamera,
-                sceneLighting = sceneLighting,
-                timeMs = timeMs,
-                scaleToProject = scaleToProject,
-                canvasW = canvasW,
-                canvasH = canvasH,
-                useCamera = useCamera,
-                hasExtrusionGeometry = hasExtrusionGeometry,
-                isCenteredFull = isCenteredFull,
-                hasFullBleedMediaSource = hasFullBleedMediaSource,
-                finalPaint = paint,
-                config = mbConfig,
-                metrics = mbMetrics,
-                interactiveFastPath = interactiveFastPath,
-                isExport = isExport,
-                isPreBakedCanvasSpace = preBakeExtrusionBeforeEffects
-            )
+
+            if (deferPostFxAfterMotionBlur) {
+                // Accumulate ONLY the lightweight base layer across Motion Blur sub-samples,
+                // then execute Bevel Alpha & Deep Glow ONCE on the motion-blurred result!
+                val opaquePaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply { alpha = 255 }
+                var mbAccum = ExportBufferPool.obtainBitmap(canvasW, canvasH, clearTransparent = true)
+                try {
+                    val mbCanvas = Canvas(mbAccum)
+                    VelocityMotionBlurEngine.compositeLayerWithMotionBlur(
+                        targetCanvas = mbCanvas,
+                        finalBmp = finalBmp,
+                        layer = layer,
+                        layerMap = layerMap,
+                        projectLayers = project.layers,
+                        centerWorld = world,
+                        centerProj = proj,
+                        activeCamera = activeCamera,
+                        sceneLighting = sceneLighting,
+                        timeMs = timeMs,
+                        scaleToProject = scaleToProject,
+                        canvasW = canvasW,
+                        canvasH = canvasH,
+                        useCamera = useCamera,
+                        hasExtrusionGeometry = hasExtrusionGeometry,
+                        isCenteredFull = isCenteredFull,
+                        hasFullBleedMediaSource = hasFullBleedMediaSource,
+                        finalPaint = opaquePaint,
+                        config = mbConfig,
+                        metrics = mbMetrics,
+                        interactiveFastPath = interactiveFastPath,
+                        isExport = isExport,
+                        isPreBakedCanvasSpace = false
+                    )
+                    for (fx in postGlowBevelFx) {
+                        val next = EffectProcessorAePro.process(
+                            src = mbAccum,
+                            fx = fx,
+                            timeMs = timeMs,
+                            scaleToProject = scaleToProject,
+                            interactiveFastPath = interactiveFastPath,
+                            isExport = isExport
+                        )
+                        if (next != null && next !== mbAccum) {
+                            ExportBufferPool.releaseBitmap(mbAccum)
+                            mbAccum = next
+                        }
+                    }
+                    targetCanvas.drawBitmap(mbAccum, 0f, 0f, paint)
+                } finally {
+                    ExportBufferPool.releaseBitmap(mbAccum)
+                }
+            } else {
+                VelocityMotionBlurEngine.compositeLayerWithMotionBlur(
+                    targetCanvas = targetCanvas,
+                    finalBmp = finalBmp,
+                    layer = layer,
+                    layerMap = layerMap,
+                    projectLayers = project.layers,
+                    centerWorld = world,
+                    centerProj = proj,
+                    activeCamera = activeCamera,
+                    sceneLighting = sceneLighting,
+                    timeMs = timeMs,
+                    scaleToProject = scaleToProject,
+                    canvasW = canvasW,
+                    canvasH = canvasH,
+                    useCamera = useCamera,
+                    hasExtrusionGeometry = hasExtrusionGeometry,
+                    isCenteredFull = isCenteredFull,
+                    hasFullBleedMediaSource = hasFullBleedMediaSource,
+                    finalPaint = paint,
+                    config = mbConfig,
+                    metrics = mbMetrics,
+                    interactiveFastPath = interactiveFastPath,
+                    isExport = isExport,
+                    isPreBakedCanvasSpace = preBakeExtrusionBeforeEffects
+                )
+            }
         } else if (preBakeExtrusionBeforeEffects) {
-            // Already projected in true 3D perspective into canvas space before pixel effects ran
             targetCanvas.drawBitmap(
                 finalBmp,
                 (canvasW - finalBmp.width) * 0.5f,
@@ -626,7 +712,6 @@ class RenderEngine(
                 paint
             )
         } else if (hasExtrusionGeometry) {
-            // Fast 60fps direct Cinema 4D volumetric 3D extrusion onto targetCanvas
             val cx = canvasW / 2f + proj.screenX * scaleToProject
             val cy = canvasH / 2f + proj.screenY * scaleToProject
             Extrusion3DRenderer.drawExtruded3DLayer(
@@ -659,8 +744,7 @@ class RenderEngine(
                 worldY = world.y,
                 worldZ = world.z
             )
-        } else if (world.is3D && !hasCopyBg) {
-            // True 3D Layer Perspective Plane (Image, Video, or non-extruded Text/Shape)
+        } else if (world.is3D) {
             val cx = canvasW / 2f + proj.screenX * scaleToProject
             val cy = canvasH / 2f + proj.screenY * scaleToProject
             val isCenteredFull = layer.type == LayerType.GROUP || useFullFrameTextExplosion
@@ -689,15 +773,13 @@ class RenderEngine(
                 worldZ = world.z,
                 metallicShine = layer.geometry3D.metallicShine * 0.5f
             )
-        } else if (hasCopyBg || layer.type == LayerType.GROUP || useFullFrameTextExplosion) {
+        } else if (layer.type == LayerType.GROUP || useFullFrameTextExplosion) {
             val cx = canvasW / 2f + proj.screenX * scaleToProject
             val cy = canvasH / 2f + proj.screenY * scaleToProject
             targetCanvas.translate(cx, cy)
             targetCanvas.rotate(world.rotationDeg + proj.rotationDelta)
             if (hasSkew) targetCanvas.skew(tan(skewXRad).toFloat(), tan(skewYRad).toFloat())
-            val totalSx = world.scaleX * if (hasCopyBg) 1f else proj.perspectiveScale
-            val totalSy = world.scaleY * if (hasCopyBg) 1f else proj.perspectiveScale
-            targetCanvas.scale(totalSx, totalSy)
+            targetCanvas.scale(world.scaleX * proj.perspectiveScale, world.scaleY * proj.perspectiveScale)
             targetCanvas.drawBitmap(finalBmp, -finalBmp.width / 2f, -finalBmp.height / 2f, paint)
         } else {
             val cx = canvasW / 2f + proj.screenX * scaleToProject
@@ -1237,28 +1319,10 @@ class RenderEngine(
         }
 
         val td = layer.textData ?: TextLayerData()
-        var displayText = td.text
-
-        // Cat 11 Text Effects
-        val countFx = layer.effects.firstOrNull { it.enabled && it.definitionId == "count_up_down" }
-        if (countFx != null) {
-            val v = countFx.eval("value", timeMs, 100f)
-            val dec = countFx.eval("decimals", timeMs, 0f).toInt().coerceIn(0, 2)
-            val pct = countFx.evalBool("percent", timeMs, false)
-            val fmt = "%.${dec}f".format(v)
-            displayText = if (pct) "$fmt%" else fmt
-        }
-        val randFx = layer.effects.firstOrNull { it.enabled && it.definitionId == "randomize_text" }
-        if (randFx != null) {
-            val amt = randFx.eval("amount", timeMs, 0.5f)
-            val seed = (randFx.eval("seed", timeMs, 1f) + (timeMs / 80L)).toInt()
-            displayText = EffectProcessorCat7to12.applyRandomizeText(displayText, amt, seed)
-        }
-        val spacingFx = layer.effects.firstOrNull { it.enabled && it.definitionId == "text_spacing" }
-        val combinedTrackingEm = td.letterSpacing + (spacingFx?.eval("tracking", timeMs, 0f) ?: 0f)
-        val lineMult = (td.lineHeightMultiplier + ((spacingFx?.eval("lineHeight", timeMs, 1.2f) ?: 1.2f) - 1.2f)).coerceIn(0.45f, 4.0f)
-
-        val transformFx = layer.effects.firstOrNull { it.enabled && it.definitionId == "text_transform" }
+        val displayText = td.text
+        val combinedTrackingEm = td.letterSpacing
+        val lineMult = td.lineHeightMultiplier.coerceIn(0.45f, 4.0f)
+        val transformFx: EffectInstance? = null
 
         val tp = Paint(basePaint).apply {
             flags = flags or Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG or Paint.SUBPIXEL_TEXT_FLAG or Paint.LINEAR_TEXT_FLAG
@@ -2475,24 +2539,234 @@ class RenderEngine(
         if (s.strokeEnabled) pad += s.strokeWidth.evaluate(timeMs) * scale
         if (s.shadowEnabled) pad += (s.shadowBlur.evaluate(timeMs) + max(abs(s.shadowOffsetX), abs(s.shadowOffsetY))) * scale
         if (s.outerGlowEnabled) pad += s.outerGlowRadius.evaluate(timeMs) * scale * 1.3f
-        if (layer.effects.any { it.enabled && it.definitionId in setOf("glow", "extrude_3d", "linear_repeat", "radial_repeat", "scatter_repeat", "echo_trail") }) {
-            pad += 42f
-        }
-        val deepGlowFx = layer.effects.firstOrNull { it.enabled && it.definitionId == "ae_deep_glow" }
+        val deepGlowFx = layer.effects.firstOrNull { it.enabled && it.definitionId == EffectCatalog.ID_DEEP_GLOW }
         if (deepGlowFx != null) {
             val dgRadius = deepGlowFx.eval("radius", timeMs, 380f).coerceAtLeast(0f)
-            // Generous unclipped margin so silhouette-tracking glow dissolves seamlessly to 0% pure black
-            pad += (dgRadius * 0.48f * scale).coerceIn(110f * scale, 480f * scale)
+            pad += (dgRadius * 0.36f * scale).coerceIn(48f * scale, 180f * scale)
         }
-        // Generous unclipped headroom for Electric Edge (Saber) exponential plasma bloom & wind drift
-        val electricSaberFx = layer.effects.firstOrNull { it.enabled && it.definitionId == ProElectricEdgeSaberRenderer.EFFECT_ID }
-        if (electricSaberFx != null) {
-            val spread = electricSaberFx.eval("glowSpread", timeMs, 0.6f).coerceIn(0.1f, 2.0f)
-            pad += ((115f + spread * 95f) * scale).coerceIn(115f * scale, 290f * scale)
+        val bevelFx = layer.effects.firstOrNull { it.enabled && it.definitionId == EffectCatalog.ID_BEVEL_ALPHA }
+        if (bevelFx != null) {
+            val thick = bevelFx.eval("edgeThickness", timeMs, 4.5f).coerceIn(0.5f, 40f)
+            pad += (thick * 2f * scale).coerceIn(8f, 48f)
         }
-        // Generous padding for After Effects Pro drop shadows, Saber halos, S_Glow, Haze/Flare, and displacement
-        if (layer.effects.any { it.enabled && it.definitionId in setOf("ae_drop_shadow", "ae_saber", "ae_turbulent_displace", "ae_s_glow", "ae_looks_haze_flare") }) {
-            pad += 145f * scale
+        val hasBlurOrTimeFx = layer.effects.any {
+            it.enabled && it.definitionId in setOf(
+                EffectCatalog.ID_NM_BLUR_MO_CURVES,
+                EffectCatalog.ID_NM_BOKEH,
+                EffectCatalog.ID_NM_CAMERA_LENS_BLUR,
+                EffectCatalog.ID_NM_CROSS_BLUR,
+                EffectCatalog.ID_NM_DIRECTIONAL_BLUR_2,
+                EffectCatalog.ID_NM_FAST_BOX_BLUR,
+                EffectCatalog.ID_NM_GAUSSIAN_BLUR,
+                EffectCatalog.ID_NM_LENS_BLUR,
+                EffectCatalog.ID_NM_RADIAL_BLUR_2,
+                EffectCatalog.ID_NM_RADIAL_FAST_BLUR,
+                EffectCatalog.ID_NM_ECHO,
+                EffectCatalog.ID_NM_TIME_WARP_RGB,
+                EffectCatalog.ID_NM_WIDE_TIME
+            )
+        }
+        if (hasBlurOrTimeFx) {
+            pad += (42f * scale).coerceIn(16f, 84f)
+        }
+        val hasLightHaloFx = layer.effects.any {
+            it.enabled && it.definitionId in setOf(
+                EffectCatalog.ID_NM_GLINT_2,
+                EffectCatalog.ID_NM_GLOW,
+                EffectCatalog.ID_NM_GLOW_3,
+                EffectCatalog.ID_NM_LIGHT_RAYS,
+                EffectCatalog.ID_NM_OPTICAL_FLARES,
+                EffectCatalog.ID_NM_RAYS,
+                EffectCatalog.ID_NM_SABER
+            )
+        }
+        if (hasLightHaloFx) {
+            pad += (96f * scale).coerceIn(36f, 160f)
+        }
+        val hasBatch3ExpandFx = layer.effects.any {
+            it.enabled && it.definitionId in setOf(
+                EffectCatalog.ID_NM_DROP_SHADOW,
+                EffectCatalog.ID_NM_DROP_SHADOW_2,
+                EffectCatalog.ID_NM_DROP_SHADOW_3,
+                EffectCatalog.ID_NM_LAYER_STYLES,
+                EffectCatalog.ID_NM_GROW_BOUNDS,
+                EffectCatalog.ID_NM_BEVEL_ALPHA,
+                EffectCatalog.ID_NM_SHATTER,
+                EffectCatalog.ID_NM_PARTICULAR,
+                EffectCatalog.ID_NM_SWISH_PAN,
+                EffectCatalog.ID_NM_RIPPLE_DISSOLVE
+            )
+        }
+        if (hasBatch3ExpandFx) {
+            val growFx = layer.effects.firstOrNull { it.enabled && it.definitionId == EffectCatalog.ID_NM_GROW_BOUNDS }
+            val extraGrow = growFx?.eval("pixels", timeMs, 24f)?.coerceIn(0f, 160f) ?: 0f
+            pad += ((56f + extraGrow) * scale).coerceIn(24f, 160f)
+        }
+        val hasBatch4ExpandFx = layer.effects.any {
+            it.enabled && it.definitionId in setOf(
+                EffectCatalog.ID_CL_DARK_GLOW,
+                EffectCatalog.ID_CL_LIGHT_GLOW,
+                EffectCatalog.ID_CL_SOFT_GLOW,
+                EffectCatalog.ID_CL_LONG_SHADOW,
+                EffectCatalog.ID_CL_LONG_SHADOW_PLUS,
+                EffectCatalog.ID_CL_RADIAL_SHADOW,
+                EffectCatalog.ID_CL_RAYS,
+                EffectCatalog.ID_CL_CHROMATIC_ABBERATION,
+                EffectCatalog.ID_CL_RGB_SPLIT,
+                EffectCatalog.ID_CL_RGB_SPLIT_PLUS,
+                EffectCatalog.ID_CL_CUSTOM_RGB_SHIFT
+            )
+        }
+        if (hasBatch4ExpandFx) {
+            pad += (72f * scale).coerceIn(28f, 128f)
+        }
+        val hasBatch5ExpandFx = layer.effects.any {
+            it.enabled && it.definitionId in setOf(
+                EffectCatalog.ID_DE_ADVANCE_SHADOW,
+                EffectCatalog.ID_DE_ADVANCE_STROKE,
+                EffectCatalog.ID_DE_CONTOUR_LIGHT,
+                EffectCatalog.ID_DE_DROP_SHADOW_PLUS,
+                EffectCatalog.ID_DE_GLOW_GAUSSIAN,
+                EffectCatalog.ID_DE_HIGHLIGHT_SPARKLE,
+                EffectCatalog.ID_DE_RIMLIGHT_AE,
+                EffectCatalog.ID_DE_STAR_GLINT,
+                EffectCatalog.ID_DE_STARSGLINT_V2,
+                EffectCatalog.ID_DE_CONTOUR_GRADIENT,
+                EffectCatalog.ID_DE_CONTOUR_LINES,
+                EffectCatalog.ID_DE_EDGE_GLOW,
+                EffectCatalog.ID_DE_ELECTRIC_EDGES,
+                EffectCatalog.ID_DE_GLOW,
+                EffectCatalog.ID_DE_GLOW_SCAN
+            )
+        }
+        if (hasBatch5ExpandFx) {
+            pad += (76f * scale).coerceIn(32f, 136f)
+        }
+        val batch6ExpandFx = layer.effects.firstOrNull {
+            it.enabled && it.definitionId in setOf(
+                EffectCatalog.ID_BLUR_AUTO_MOTION_BLUR_RGB,
+                EffectCatalog.ID_BLUR_CHANNEL_BLUR_AE,
+                EffectCatalog.ID_BLUR_CHROMATIC_GLOW,
+                EffectCatalog.ID_BLUR_DEEP_GLOW_AE,
+                EffectCatalog.ID_BLUR_DEEPGLOW_SOFTBLOOM,
+                EffectCatalog.ID_BLUR_GLOW_PRO,
+                EffectCatalog.ID_BLUR_LENS_BLUR_AE,
+                EffectCatalog.ID_BLUR_GAUSSIAN_BLUR,
+                EffectCatalog.ID_BLUR_BOX_BLUR,
+                EffectCatalog.ID_BLUR_DIRECTIONAL_BLUR,
+                EffectCatalog.ID_BLUR_LINEAR_STREAKS,
+                EffectCatalog.ID_BLUR_SPIN_STREAKS,
+                EffectCatalog.ID_BLUR_ZOOM_STREAKS
+            )
+        }
+        if (batch6ExpandFx != null) {
+            val overdrawOn = batch6ExpandFx.evalBool("overdraw", timeMs, true)
+            if (overdrawOn) {
+                val basePad = when (batch6ExpandFx.definitionId) {
+                    EffectCatalog.ID_BLUR_DEEP_GLOW_AE,
+                    EffectCatalog.ID_BLUR_DEEPGLOW_SOFTBLOOM,
+                    EffectCatalog.ID_BLUR_CHROMATIC_GLOW,
+                    EffectCatalog.ID_BLUR_GLOW_PRO -> 108f
+                    else -> 64f
+                }
+                pad += (basePad * scale).coerceIn(28f, 148f)
+            }
+        }
+        val batch78ExpandFx = layer.effects.firstOrNull {
+            it.enabled && it.definitionId in setOf(
+                EffectCatalog.ID_DW_BCC_RIPPLE,
+                EffectCatalog.ID_DW_CROSS_GLITCH_2,
+                EffectCatalog.ID_DW_CROSS_GLITCH_AE,
+                EffectCatalog.ID_DW_DIRECTIONAL_SKEW,
+                EffectCatalog.ID_DW_DISPLACER_PRO_AE,
+                EffectCatalog.ID_DW_FLUTTER,
+                EffectCatalog.ID_DW_GLITCH_RGB_2,
+                EffectCatalog.ID_DW_GLITCHIFY_AE,
+                EffectCatalog.ID_DW_HOLOMATRIX_AE,
+                EffectCatalog.ID_DW_MELTINGS_SCREEN,
+                EffectCatalog.ID_DW_PERFECT_SLICE,
+                EffectCatalog.ID_DW_SCATTERIZE_AE,
+                EffectCatalog.ID_DW_SHATTER_BREAK,
+                EffectCatalog.ID_DW_SHOCKWAVE,
+                EffectCatalog.ID_DW_TURBULENT_DISPLACE_AE,
+                EffectCatalog.ID_DW_TWITCH_AE,
+                EffectCatalog.ID_DW_WARP_STYLES,
+                EffectCatalog.ID_DW_WAVE_TAILS,
+                EffectCatalog.ID_DW_BEND,
+                EffectCatalog.ID_DW_WAVE_WARP
+            )
+        }
+        if (batch78ExpandFx != null) {
+            val allowExpand = when (batch78ExpandFx.definitionId) {
+                EffectCatalog.ID_DW_BCC_RIPPLE -> !batch78ExpandFx.evalBool("antiOverdraw", timeMs, false)
+                else -> batch78ExpandFx.evalBool("overdraw", timeMs, true)
+            }
+            if (allowExpand) {
+                val basePad = when (batch78ExpandFx.definitionId) {
+                    EffectCatalog.ID_DW_SHATTER_BREAK,
+                    EffectCatalog.ID_DW_PERFECT_SLICE,
+                    EffectCatalog.ID_DW_BEND,
+                    EffectCatalog.ID_DW_MELTINGS_SCREEN -> 96f
+                    else -> 64f
+                }
+                pad += (basePad * scale).coerceIn(24f, 136f)
+            }
+        }
+        val batch9to13ExpandFx = layer.effects.firstOrNull {
+            it.enabled && it.definitionId in setOf(
+                EffectCatalog.ID_MT_CORNER_PIN_FIXED,
+                EffectCatalog.ID_MT_SHAKE_AE,
+                EffectCatalog.ID_MT_SHAKE_LIGHTER,
+                EffectCatalog.ID_MT_TWITCH_2,
+                EffectCatalog.ID_MT_STD_AUTO_SHAKE,
+                EffectCatalog.ID_MT_STD_OSCILLATE,
+                EffectCatalog.ID_MT_STD_RANDOM_DISPLACEMENT,
+                EffectCatalog.ID_MT_STD_RANDOM_JITTER,
+                EffectCatalog.ID_MT_STD_SPIN,
+                EffectCatalog.ID_MT_STD_STRETCH_AXIS,
+                EffectCatalog.ID_MT_STD_SWING,
+                EffectCatalog.ID_REP_MOTION_TILE_AE,
+                EffectCatalog.ID_REP_SCATTER_FIELD,
+                EffectCatalog.ID_REP_STD_GRID_REPEAT,
+                EffectCatalog.ID_REP_STD_LINEAR_REPEAT,
+                EffectCatalog.ID_REP_STD_RADIAL_REPEAT,
+                EffectCatalog.ID_REP_STD_REPEAT,
+                EffectCatalog.ID_REP_STD_REPEAT_ALONG_PATH,
+                EffectCatalog.ID_REP_STD_SCATTER_REPEAT,
+                EffectCatalog.ID_MMK_DEPTH_3D_PHOTO,
+                EffectCatalog.ID_MMK_DUST_WIPE,
+                EffectCatalog.ID_MMK_SCALE_WIPE_AE,
+                EffectCatalog.ID_MMK_SLICE_TRANSITION,
+                EffectCatalog.ID_MMK_STD_MATTE_FRINGE,
+                EffectCatalog.ID_TXT_ANIMATOR,
+                EffectCatalog.ID_TXT_ANIMATOR_2,
+                EffectCatalog.ID_TXT_EVOLUTION,
+                EffectCatalog.ID_TXT_GLITCH,
+                EffectCatalog.ID_TXT_SCATTER,
+                EffectCatalog.ID_TXT_WIGGLE,
+                EffectCatalog.ID_TXT_STD_TEXT_SPACING,
+                EffectCatalog.ID_TXT_STD_TEXT_TRANSFORM
+            )
+        }
+        if (batch9to13ExpandFx != null) {
+            val allowExpand = batch9to13ExpandFx.evalBool("overdraw", timeMs, true)
+            if (allowExpand) {
+                val basePad = when (batch9to13ExpandFx.definitionId) {
+                    EffectCatalog.ID_REP_STD_GRID_REPEAT,
+                    EffectCatalog.ID_REP_STD_LINEAR_REPEAT,
+                    EffectCatalog.ID_REP_STD_RADIAL_REPEAT,
+                    EffectCatalog.ID_REP_STD_REPEAT,
+                    EffectCatalog.ID_REP_STD_REPEAT_ALONG_PATH,
+                    EffectCatalog.ID_REP_STD_SCATTER_REPEAT,
+                    EffectCatalog.ID_REP_SCATTER_FIELD,
+                    EffectCatalog.ID_TXT_SCATTER -> 112f
+                    EffectCatalog.ID_MMK_DUST_WIPE,
+                    EffectCatalog.ID_MMK_SLICE_TRANSITION,
+                    EffectCatalog.ID_MMK_SCALE_WIPE_AE -> 84f
+                    else -> 64f
+                }
+                pad += (basePad * scale).coerceIn(24f, 148f)
+            }
         }
         var hasExtremeTextAnim = false
         if (layer.type == LayerType.TEXT) {
@@ -2507,16 +2781,16 @@ class RenderEngine(
                     )
                 }
                 if (hasExtremeTextAnim) {
-                    pad += 280f * scale
-                } else if (td.enablePerChar3D || td.animators.any { it.enabled } || td.pathOptions.pathShape != TextPathShape.NONE || abs(td.letterSpacing) > 0.1f || layer.effects.any { it.enabled && it.definitionId == "text_spacing" }) {
-                    pad += 155f * scale
+                    pad += 240f * scale
+                } else if (td.enablePerChar3D || td.animators.any { it.enabled } || td.pathOptions.pathShape != TextPathShape.NONE || abs(td.letterSpacing) > 0.1f) {
+                    pad += 120f * scale
                 }
                 if (layer.is3D) {
                     pad += (layer.geometry3D.extrusionDepth.evaluate(timeMs) * 0.9f * scale).coerceIn(0f, 140f * scale)
                 }
             }
         }
-        val maxPad = if (deepGlowFx != null || electricSaberFx != null || hasExtremeTextAnim) 520f else 280f
+        val maxPad = if (deepGlowFx != null || hasExtremeTextAnim) 280f else 220f
         return pad.coerceAtMost(maxPad)
     }
 
@@ -2554,34 +2828,8 @@ class RenderEngine(
     }
 
     companion object {
-        private val SKIP_PIXEL_EFFECTS = setOf(
-            "oscillate", "swing", "auto_shake", "random_jitter", "pulse_size", "spin", "follow_path",
-            "blink", "fade_in_out",
-            "text_transform", "text_spacing", "count_up_down", "randomize_text",
-            "ae_twixtor",
-            VelocityMotionBlurEngine.EFFECT_ID
-        )
-
         private val TIME_DEPENDENT_EFFECT_IDS = setOf(
-            ProElectricEdgeSaberRenderer.EFFECT_ID,
-            "ae_saber",
-            "ae_texture_flux",
-            "ae_turbulent_displace",
-            "ae_text_explosion",
-            "oscillate",
-            "auto_shake",
-            "swing",
-            "random_jitter",
-            "pulse_size",
-            "fractal_warp",
-            "wave_warp",
-            "turbulent_displace",
-            "drawing_progress",
-            "procedural_fractal_ridges",
-            "procedural_turbulent_noise",
-            "procedural_electric_plasma",
-            "procedural_cellular_voronoi",
-            "procedural_starfield"
+            EffectCatalog.ID_TEXT_EXPLOSION
         )
     }
 }

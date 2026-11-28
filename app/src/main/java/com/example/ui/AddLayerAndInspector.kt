@@ -57,456 +57,145 @@ fun DockedLayerInspector(
     onReplaceVideo: () -> Unit = {},
     onReplaceImage: () -> Unit = {}
 ) {
-    // Dedicated 3-Row Dark-Matte Text Layer Edit Panel & Seamless Sub-Panel Navigation
-    if (layer.type == LayerType.TEXT) {
-        if (state.textInspectorShowHub) {
+    // 1. Compact Alight Motion Bottom Action Grid Hub for EVERY selected layer type
+    if (state.textInspectorShowHub) {
+        if (layer.type == LayerType.TEXT) {
             TextLayerEditHubPanel(
                 layer = layer,
                 state = state,
                 viewModel = viewModel
             )
-            return
-        }
-
-        BackHandler {
-            viewModel.returnToTextEditHub()
-        }
-
-        val subTitle = when (state.activeInspectorTab) {
-            InspectorTab.COLOR_FILL -> "Color & Fill"
-            InspectorTab.BORDER_SHADOW -> "Border & Shadow"
-            InspectorTab.BLENDING -> "Blending & Opacity"
-            InspectorTab.TEXT_ANIMATOR -> "Text Animator"
-            InspectorTab.TRANSFORM -> "Move & Transform"
-            InspectorTab.CONTENT -> "Edit Text"
-            InspectorTab.EFFECTS -> if (layer.effects.isEmpty()) "Effects" else "Effects (${layer.effects.size})"
-        }
-
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(StudioPanel)
-                .border(0.5.dp, StudioOutline)
-        ) {
-            // Crisp Dark-Matte Sub-Panel Header with Back to 3-Row Text Edit Hub
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(StudioPanelElevated)
-                    .padding(horizontal = 6.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    IconButton(
-                        onClick = { viewModel.returnToTextEditHub() },
-                        modifier = Modifier.size(40.dp).testTag("btn_text_subpanel_back")
-                    ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = "Back to Text Edit Panel",
-                            tint = EmeraldAccent,
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
-                    Text(
-                        text = subTitle,
-                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
-                        color = StudioTextPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    if (state.activeInspectorTab == InspectorTab.EFFECTS) {
-                        Surface(
-                            color = EmeraldAccentContainer,
-                            shape = RoundedCornerShape(8.dp),
-                            border = BorderStroke(1.dp, EmeraldAccent.copy(alpha = 0.6f)),
-                            modifier = Modifier
-                                .heightIn(min = 34.dp)
-                                .clip(RoundedCornerShape(8.dp))
-                                .clickable { viewModel.setShowPresetsSheet(true) }
-                                .testTag("inspector_btn_presets")
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp)
-                            ) {
-                                Icon(Icons.Filled.AutoAwesome, contentDescription = null, tint = EmeraldAccent, modifier = Modifier.size(14.dp))
-                                Text("Presets", style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold), color = EmeraldAccent)
-                            }
-                        }
-                    }
-
-                    IconButton(
-                        onClick = { viewModel.setShowInspector(false) },
-                        modifier = Modifier.size(36.dp).testTag("btn_close_inspector")
-                    ) {
-                        Icon(Icons.Filled.KeyboardArrowDown, contentDescription = "Close inspector", tint = EmeraldAccent)
-                    }
-                }
-            }
-
-            Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .verticalScroll(rememberScrollState())
-                    .padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                when (state.activeInspectorTab) {
-                    InspectorTab.TRANSFORM -> TransformAndRiggingSection(project, layer, state.playheadMs, viewModel)
-                    InspectorTab.COLOR_FILL -> ColorAndFillSection(layer, state.playheadMs, viewModel)
-                    InspectorTab.BORDER_SHADOW -> BorderShadowGlowSection(layer, state.playheadMs, viewModel)
-                    InspectorTab.BLENDING -> BlendingAndOpacitySection(layer, state.playheadMs, viewModel)
-                    InspectorTab.TEXT_ANIMATOR -> TextAnimatorInspectorSection(
-                        layer = layer,
-                        td = layer.textData ?: TextLayerData(),
-                        playheadMs = state.playheadMs,
-                        viewModel = viewModel
-                    )
-                    InspectorTab.EFFECTS -> EffectsStackSection(layer, state.playheadMs, viewModel)
-                    InspectorTab.CONTENT -> ContextContentSection(layer, state, viewModel, onPickFont, onReplaceVideo, onReplaceImage)
-                }
-            }
+        } else {
+            AlightMotionLayerActionGrid(
+                layer = layer,
+                state = state,
+                viewModel = viewModel
+            )
         }
         return
+    }
+
+    // 2. Back gesture always returns cleanly to the compact bottom action grid
+    BackHandler {
+        viewModel.returnToTextEditHub()
+    }
+
+    // 3. Dedicated Alight Motion 3-column / Left-Rail sub-panels for Move & Transform, Color & Fill, and Effects
+    when (state.activeInspectorTab) {
+        InspectorTab.TRANSFORM -> {
+            AlightMotionMoveTransformPanel(
+                project = project,
+                layer = layer,
+                state = state,
+                viewModel = viewModel,
+                onBack = { viewModel.returnToTextEditHub() },
+                extra3DSection = {
+                    if (layer.is3D && layer.type.supports3DExtrusion()) {
+                        GeometryAndMaterial3DSection(
+                            layer = layer,
+                            playheadMs = state.playheadMs,
+                            viewModel = viewModel
+                        )
+                    }
+                }
+            )
+            return
+        }
+        InspectorTab.COLOR_FILL -> {
+            AlightMotionColorFillStudio(
+                layer = layer,
+                state = state,
+                viewModel = viewModel,
+                onBack = { viewModel.returnToTextEditHub() },
+                onPickMedia = {
+                    if (layer.type == LayerType.VIDEO) onReplaceVideo() else onReplaceImage()
+                }
+            )
+            return
+        }
+        InspectorTab.EFFECTS -> {
+            AlightMotionEffectsPanel(
+                layer = layer,
+                state = state,
+                viewModel = viewModel,
+                onBack = { viewModel.returnToTextEditHub() }
+            )
+            return
+        }
+        else -> Unit
+    }
+
+    // 4. Compact dark-matte sub-panel for Border & Shadow, Blending & Opacity, Text Animator, and Edit Content
+    val subTitle = when (state.activeInspectorTab) {
+        InspectorTab.BORDER_SHADOW -> "Border & Shadow"
+        InspectorTab.BLENDING -> "Blending & Opacity"
+        InspectorTab.TEXT_ANIMATOR -> "Text Animator"
+        InspectorTab.CONTENT -> when (layer.type) {
+            LayerType.TEXT -> "Edit Text"
+            LayerType.VIDEO -> "Speed & Edit"
+            LayerType.CAMERA -> "3D Camera"
+            LayerType.LIGHT -> "3D Light"
+            LayerType.NULL_ADJUSTMENT -> "3D Null Rig"
+            else -> "Edit Layer"
+        }
+        else -> layer.name
     }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(StudioPanel)
+            .background(Color(0xFF0E0E13))
             .border(0.5.dp, StudioOutline)
     ) {
-        // Alight Motion-style Slide-Up Sheet Header + Compact Icon Tabs
-        Column(
+        Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(StudioPanelElevated)
+                .background(Color(0xFF14141B))
+                .padding(horizontal = 6.dp, vertical = 3.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = 5.dp, bottom = 2.dp),
-                contentAlignment = Alignment.Center
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                modifier = Modifier.weight(1f)
             ) {
-                Box(
-                    modifier = Modifier
-                        .width(34.dp)
-                        .height(3.dp)
-                        .clip(CircleShape)
-                        .background(StudioOutline)
+                IconButton(
+                    onClick = { viewModel.returnToTextEditHub() },
+                    modifier = Modifier.size(38.dp).testTag("btn_text_subpanel_back")
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                        contentDescription = "Back to layer tools",
+                        tint = EmeraldAccent,
+                        modifier = Modifier.size(19.dp)
+                    )
+                }
+                Text(
+                    text = subTitle,
+                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                    color = StudioTextPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 8.dp, vertical = 3.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+            IconButton(
+                onClick = { viewModel.setShowInspector(false) },
+                modifier = Modifier.size(34.dp).testTag("btn_close_inspector")
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(9.dp)
-                            .clip(CircleShape)
-                            .background(trackColorFor(layer.type))
-                    )
-                    Text(
-                        text = layer.name,
-                        style = MaterialTheme.typography.titleSmall,
-                        color = StudioTextPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(2.dp)
-                ) {
-                    if (layer.type == LayerType.TEXT) {
-                        val headerTd = layer.textData ?: TextLayerData()
-                        val headerFontFamily = remember(headerTd.fontName, headerTd.customFontPath) {
-                            viewModel.fontManager.resolveComposeFontFamily(headerTd.fontName, headerTd.customFontPath)
-                        }
-                        Surface(
-                            color = if (state.showQuickFontStrip) EmeraldAccentContainer else StudioPanel,
-                            shape = RoundedCornerShape(8.dp),
-                            border = BorderStroke(
-                                1.dp,
-                                if (state.showQuickFontStrip) EmeraldAccent else StudioOutline
-                            ),
-                            modifier = Modifier
-                                .heightIn(min = 34.dp)
-                                .widthIn(max = 132.dp)
-                                .clip(RoundedCornerShape(8.dp))
-                                .clickable { viewModel.setShowQuickFontStrip(!state.showQuickFontStrip) }
-                                .testTag("inspector_header_font_dropdown")
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(3.dp)
-                            ) {
-                                Text(
-                                    text = headerTd.fontName,
-                                    fontFamily = headerFontFamily,
-                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
-                                    color = if (state.showQuickFontStrip) EmeraldAccent else StudioTextPrimary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f, fill = false)
-                                )
-                                Icon(
-                                    imageVector = if (state.showQuickFontStrip) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
-                                    contentDescription = "Open quick font selector",
-                                    tint = EmeraldAccent,
-                                    modifier = Modifier.size(15.dp)
-                                )
-                            }
-                        }
-                    }
-                    if (layer.type == LayerType.GROUP && state.editingGroupId == null) {
-                        IconButton(
-                            onClick = { viewModel.enterEditGroup(layer.id) },
-                            modifier = Modifier.size(34.dp).testTag("inspector_edit_group")
-                        ) {
-                            Icon(
-                                Icons.Outlined.FolderOpen,
-                                contentDescription = "Edit Group",
-                                tint = EmeraldAccent,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
-                        IconButton(
-                            onClick = { viewModel.ungroupSelected() },
-                            modifier = Modifier.size(34.dp).testTag("inspector_ungroup")
-                        ) {
-                            Icon(
-                                Icons.Outlined.UnfoldMore,
-                                contentDescription = "Ungroup",
-                                tint = TrackGroupColor,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
-                    }
-                    IconButton(
-                        onClick = { viewModel.toggleLayerVisibility(layer.id) },
-                        modifier = Modifier.size(34.dp).testTag("inspector_toggle_visibility")
-                    ) {
-                        Icon(
-                            imageVector = if (layer.visible) Icons.Outlined.Visibility else Icons.Outlined.VisibilityOff,
-                            contentDescription = "Toggle layer visibility",
-                            tint = if (layer.visible) StudioTextPrimary else StudioTextMuted,
-                            modifier = Modifier.size(17.dp)
-                        )
-                    }
-                    IconButton(
-                        onClick = { viewModel.toggleLayerLocked(layer.id) },
-                        modifier = Modifier.size(34.dp).testTag("inspector_toggle_lock")
-                    ) {
-                        Icon(
-                            imageVector = if (layer.locked) Icons.Filled.Lock else Icons.Outlined.LockOpen,
-                            contentDescription = if (layer.locked) "Unlock layer" else "Lock layer",
-                            tint = if (layer.locked) StudioWarning else StudioTextSecondary,
-                            modifier = Modifier.size(17.dp)
-                        )
-                    }
-                    IconButton(
-                        onClick = { viewModel.copySelectedLayer() },
-                        modifier = Modifier.size(34.dp).testTag("inspector_copy_layer")
-                    ) {
-                        Icon(
-                            Icons.Outlined.ContentCopy,
-                            contentDescription = "Copy layer",
-                            tint = StudioTextSecondary,
-                            modifier = Modifier.size(17.dp)
-                        )
-                    }
-                    IconButton(
-                        onClick = { viewModel.duplicateSelectedLayers() },
-                        modifier = Modifier.size(34.dp).testTag("inspector_duplicate_layer")
-                    ) {
-                        Icon(
-                            Icons.Outlined.ControlPointDuplicate,
-                            contentDescription = "Duplicate layer",
-                            tint = StudioTextSecondary,
-                            modifier = Modifier.size(17.dp)
-                        )
-                    }
-                    IconButton(
-                        onClick = { viewModel.deleteSelectedLayers() },
-                        modifier = Modifier.size(34.dp).testTag("inspector_delete_layer")
-                    ) {
-                        Icon(
-                            Icons.Outlined.Delete,
-                            contentDescription = "Delete layer",
-                            tint = StudioDanger,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
-                    IconButton(
-                        onClick = { viewModel.setShowInspector(false) },
-                        modifier = Modifier.size(32.dp).testTag("btn_close_inspector")
-                    ) {
-                        Icon(Icons.Filled.KeyboardArrowDown, contentDescription = "Close layer inspector", tint = EmeraldAccent)
-                    }
-                }
+                Icon(Icons.Filled.KeyboardArrowDown, contentDescription = "Close inspector", tint = EmeraldAccent)
             }
         }
 
-        // Authentic Alight Motion Compact Icon + Label Tab Strip
-        val orderedTabs = remember {
-            listOf(
-                InspectorTab.COLOR_FILL,
-                InspectorTab.BORDER_SHADOW,
-                InspectorTab.BLENDING,
-                InspectorTab.TRANSFORM,
-                InspectorTab.EFFECTS,
-                InspectorTab.CONTENT
-            )
-        }
-        LazyRow(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(StudioBackground)
-                .padding(horizontal = 8.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            items(orderedTabs) { tab ->
-                val selected = state.activeInspectorTab == tab
-                val tabIcon = when (tab) {
-                    InspectorTab.COLOR_FILL -> Icons.Outlined.Palette
-                    InspectorTab.BORDER_SHADOW -> Icons.Outlined.BorderStyle
-                    InspectorTab.BLENDING -> Icons.Outlined.Opacity
-                    InspectorTab.TEXT_ANIMATOR -> Icons.Outlined.Animation
-                    InspectorTab.TRANSFORM -> Icons.Outlined.OpenWith
-                    InspectorTab.EFFECTS -> Icons.Outlined.AutoFixHigh
-                    InspectorTab.CONTENT -> when (layer.type) {
-                        LayerType.TEXT -> Icons.Outlined.Title
-                        LayerType.CAMERA -> Icons.Outlined.Videocam
-                        LayerType.LIGHT -> Icons.Outlined.WbSunny
-                        LayerType.NULL_ADJUSTMENT -> Icons.Outlined.ControlCamera
-                        else -> Icons.Outlined.Tune
-                    }
-                }
-                val tabTitle = when (tab) {
-                    InspectorTab.COLOR_FILL -> "Color & Fill"
-                    InspectorTab.BORDER_SHADOW -> "Border & Shadow"
-                    InspectorTab.BLENDING -> "Blending & Opacity"
-                    InspectorTab.TEXT_ANIMATOR -> "Text Animator"
-                    InspectorTab.TRANSFORM -> "Move & Transform"
-                    InspectorTab.EFFECTS -> if (layer.effects.isEmpty()) "Effects" else "Effects (${layer.effects.size})"
-                    InspectorTab.CONTENT -> when (layer.type) {
-                        LayerType.TEXT -> "Edit Text / 3D"
-                        LayerType.VIDEO -> "Speed & Edit"
-                        LayerType.CAMERA -> "3D Camera"
-                        LayerType.LIGHT -> "3D Light"
-                        LayerType.NULL_ADJUSTMENT -> "3D Null Rig"
-                        else -> "Edit"
-                    }
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Surface(
-                        color = if (selected) EmeraldAccentContainer else StudioPanel,
-                        shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(1.dp, if (selected) EmeraldAccent else StudioOutlineSubtle),
-                        modifier = Modifier
-                            .heightIn(min = 48.dp)
-                            .clickable { viewModel.setInspectorTab(tab) }
-                            .testTag("inspector_tab_${tab.name}")
-                    ) {
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.Center,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                        ) {
-                            Icon(
-                                imageVector = tabIcon,
-                                contentDescription = tabTitle,
-                                tint = if (selected) EmeraldAccent else StudioTextSecondary,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(Modifier.height(2.dp))
-                            Text(
-                                text = tabTitle,
-                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                                color = if (selected) EmeraldAccent else StudioTextSecondary,
-                                maxLines = 1
-                            )
-                        }
-                    }
-
-                    // Dedicated "Presets" button positioned directly beside "Effects" for every layer type
-                    if (tab == InspectorTab.EFFECTS) {
-                        Surface(
-                            color = if (state.showPresetsSheet) EmeraldAccentContainer else StudioPanelElevated,
-                            shape = RoundedCornerShape(10.dp),
-                            border = BorderStroke(
-                                1.dp,
-                                if (state.showPresetsSheet) EmeraldAccent else EmeraldAccent.copy(alpha = 0.55f)
-                            ),
-                            modifier = Modifier
-                                .heightIn(min = 48.dp)
-                                .clickable { viewModel.setShowPresetsSheet(true) }
-                                .testTag("inspector_btn_presets")
-                        ) {
-                            Column(
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.Center,
-                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Filled.AutoAwesome,
-                                    contentDescription = "Presets",
-                                    tint = EmeraldAccent,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                                Spacer(Modifier.height(2.dp))
-                                Text(
-                                    text = "Presets",
-                                    style = MaterialTheme.typography.labelSmall.copy(
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.SemiBold
-                                    ),
-                                    color = EmeraldAccent,
-                                    maxLines = 1
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Inspector Content Body
         Column(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
                 .verticalScroll(rememberScrollState())
-                .padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+                .padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             when (state.activeInspectorTab) {
-                InspectorTab.TRANSFORM -> TransformAndRiggingSection(project, layer, state.playheadMs, viewModel)
-                InspectorTab.COLOR_FILL -> ColorAndFillSection(layer, state.playheadMs, viewModel)
                 InspectorTab.BORDER_SHADOW -> BorderShadowGlowSection(layer, state.playheadMs, viewModel)
                 InspectorTab.BLENDING -> BlendingAndOpacitySection(layer, state.playheadMs, viewModel)
                 InspectorTab.TEXT_ANIMATOR -> TextAnimatorInspectorSection(
@@ -515,8 +204,8 @@ fun DockedLayerInspector(
                     playheadMs = state.playheadMs,
                     viewModel = viewModel
                 )
-                InspectorTab.EFFECTS -> EffectsStackSection(layer, state.playheadMs, viewModel)
                 InspectorTab.CONTENT -> ContextContentSection(layer, state, viewModel, onPickFont, onReplaceVideo, onReplaceImage)
+                else -> Unit
             }
         }
     }
@@ -1689,401 +1378,556 @@ private fun BlendingAndOpacitySection(
 }
 
 @Composable
-private fun EffectsStackSection(
+private fun AlightMotionEffectsPanel(
     layer: LayerNode,
+    state: StudioUiState,
+    viewModel: StudioViewModel,
+    onBack: () -> Unit
+) {
+    val playheadMs = state.playheadMs
+    // Only display the 3 core effects (Text Explosion, Deep Glow, Bevel Alpha) plus Motion Blur if enabled
+    val visibleEffects = remember(layer.effects) {
+        layer.effects.filter {
+            EffectCatalog.isSupported(it.definitionId) ||
+                it.definitionId == com.example.engine.VelocityMotionBlurEngine.EFFECT_ID
+        }
+    }
+    var expandedEffectId by remember(layer.id, visibleEffects.size) {
+        mutableStateOf(visibleEffects.lastOrNull()?.id)
+    }
+
+    val focusedFx = visibleEffects.firstOrNull { it.id == expandedEffectId } ?: visibleEffects.firstOrNull()
+    val focusedPrimaryKey = when (focusedFx?.definitionId) {
+        com.example.engine.VelocityMotionBlurEngine.EFFECT_ID -> "tune"
+        null -> null
+        else -> EffectCatalog.findById(focusedFx.definitionId)?.resolvePrimaryKey()
+    }
+    val focusedPrimaryProp = if (focusedFx != null && focusedPrimaryKey != null) {
+        focusedFx.params[focusedPrimaryKey]
+    } else null
+    val focusedSeg = focusedPrimaryProp?.activeSegmentAt(playheadMs)
+
+    Row(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xFF0E0E13))
+            .testTag("am_effects_panel")
+    ) {
+        // Left Vertical Rail: Back | Keyframe Diamond | Graph Editor | Overflow (...) Menu
+        AlightMotionLeftRail(
+            onBack = onBack,
+            hasKeyframeAtPlayhead = focusedPrimaryProp?.hasKeyframeAt(playheadMs) == true,
+            isAnimated = focusedPrimaryProp?.isAnimated == true,
+            onToggleKeyframe = {
+                val fx = focusedFx
+                val key = focusedPrimaryKey
+                if (fx != null && key != null) {
+                    viewModel.updateEffect(fx.id, true) { inst ->
+                        val defDefault = EffectCatalog.findById(inst.definitionId)
+                            ?.params?.firstOrNull { it.key == key }?.defaultValue ?: 0f
+                        val cur = inst.params[key] ?: AnimatedProperty(defDefault)
+                        inst.copy(params = inst.params + (key to cur.toggleKeyframeAt(playheadMs)))
+                    }
+                } else {
+                    viewModel.showSnackbar("Add an effect first to keyframe its parameters")
+                }
+            },
+            canOpenGraph = focusedSeg != null,
+            onOpenGraph = {
+                val fx = focusedFx
+                val key = focusedPrimaryKey
+                val prop = focusedPrimaryProp
+                val seg = focusedSeg
+                if (fx != null && key != null && prop != null && seg != null) {
+                    val fxTitle = EffectCatalog.findById(fx.definitionId)?.name ?: "Effect"
+                    viewModel.openGraphEditorForProperty(
+                        title = "$fxTitle · $key",
+                        prop = prop,
+                        segmentStartKf = seg,
+                        onApplyAll = { curve ->
+                            viewModel.updateEffect(fx.id, true) { inst ->
+                                val cur = inst.params[key] ?: prop
+                                inst.copy(params = inst.params + (key to cur.updateAllEasings(curve)))
+                            }
+                        }
+                    ) { curve ->
+                        viewModel.updateEffect(fx.id, true) { inst ->
+                            val cur = inst.params[key] ?: prop
+                            inst.copy(params = inst.params + (key to cur.updateEasing(seg.id, curve)))
+                        }
+                    }
+                } else {
+                    viewModel.showSnackbar("Add 2 keyframes on an effect parameter and scrub between them for Graph")
+                }
+            },
+            overflowActions = listOf(
+                AmOverflowAction("Copy Effects", Icons.Outlined.ContentCopy, enabled = visibleEffects.isNotEmpty()) {
+                    viewModel.copySelectedEffectsAndStyle()
+                },
+                AmOverflowAction("Paste Effects", Icons.Outlined.ContentPaste, enabled = state.hasClipboardEffects) {
+                    viewModel.pasteEffectsAndStyleToSelected()
+                },
+                AmOverflowAction(
+                    "Clear All Effects",
+                    Icons.Outlined.DeleteSweep,
+                    enabled = visibleEffects.isNotEmpty(),
+                    destructive = true
+                ) {
+                    viewModel.updateSelectedLayer(true) { l ->
+                        l.copy(effects = l.effects.filter { it.definitionId == com.example.engine.VelocityMotionBlurEngine.EFFECT_ID })
+                    }
+                    viewModel.showSnackbar("Cleared layer effects")
+                }
+            )
+        )
+
+        // Main Effects Stack Body
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxHeight()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            // Compact Top "+ Add Effect" Bar + Presets Pill
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(7.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Button(
+                    onClick = { viewModel.setShowEffectsBrowser(true) },
+                    colors = ButtonDefaults.buttonColors(containerColor = EmeraldAccent, contentColor = StudioBackground),
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    modifier = Modifier
+                        .weight(1.4f)
+                        .height(40.dp)
+                        .testTag("btn_add_effect")
+                ) {
+                    Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(17.dp))
+                    Spacer(Modifier.width(5.dp))
+                    Text("Add Effect", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                }
+                OutlinedButton(
+                    onClick = { viewModel.setShowPresetsSheet(true) },
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = EmeraldAccentContainer,
+                        contentColor = EmeraldAccent
+                    ),
+                    border = BorderStroke(1.dp, EmeraldAccent.copy(alpha = 0.7f)),
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    modifier = Modifier
+                        .weight(0.95f)
+                        .height(40.dp)
+                        .testTag("btn_effects_section_presets")
+                ) {
+                    Icon(Icons.Filled.AutoAwesome, contentDescription = null, modifier = Modifier.size(15.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Presets", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                }
+            }
+
+            if (visibleEffects.isEmpty()) {
+                Surface(
+                    color = Color(0xFF17171F),
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(0.75.dp, Color(0xFF2C2C38)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        "No effects added yet. Tap + Add Effect to browse Custom GPU effects & Node Motion (Blur, Time, Shake, Controls).",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = StudioTextSecondary,
+                        modifier = Modifier.padding(12.dp)
+                    )
+                }
+            }
+
+            val defOccurrences = remember(visibleEffects) {
+                val counts = mutableMapOf<String, Int>()
+                visibleEffects.associate { fx ->
+                    val idx = (counts[fx.definitionId] ?: 0) + 1
+                    counts[fx.definitionId] = idx
+                    fx.id to idx
+                }
+            }
+
+            visibleEffects.forEachIndexed { fxIdx, fx ->
+                val isMotionBlur = fx.definitionId == com.example.engine.VelocityMotionBlurEngine.EFFECT_ID
+                val def = EffectCatalog.findById(fx.definitionId)
+                if (!isMotionBlur && def == null) return@forEachIndexed
+                val occIndex = defOccurrences[fx.id] ?: 1
+                val baseName = if (isMotionBlur) "Motion Blur" else def!!.name
+                val displayTitle = if (occIndex > 1) "$baseName $occIndex" else baseName
+                val accentColor = if (isMotionBlur) EmeraldAccent else Color(def!!.nodeMotionSubCategory?.accentHex ?: def.category.accentHex)
+                val isExpanded = expandedEffectId == fx.id
+
+                Surface(
+                    color = Color(0xFF1A1A22),
+                    shape = RoundedCornerShape(11.dp),
+                    border = BorderStroke(
+                        width = if (isExpanded && fx.enabled) 1.dp else 0.75.dp,
+                        color = if (isExpanded && fx.enabled) accentColor.copy(alpha = 0.65f) else Color(0xFF2D2D39)
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(horizontal = 9.dp, vertical = 7.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                        // Compact Collapsible Card Header with Visibility, Reorder Up/Down, Duplicate & Remove
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { expandedEffectId = if (isExpanded) null else fx.id },
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Switch(
+                                    checked = fx.enabled,
+                                    onCheckedChange = { en -> viewModel.updateEffect(fx.id, true) { it.copy(enabled = en) } },
+                                    colors = SwitchDefaults.colors(checkedTrackColor = EmeraldAccent, checkedThumbColor = StudioBackground)
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = displayTitle,
+                                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                        color = if (fx.enabled) StudioTextPrimary else StudioTextMuted,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    if (def != null) {
+                                        val tagLabel = def.nodeMotionSubCategory?.let { "Node Motion · ${it.label}" } ?: def.category.label
+                                        Text(
+                                            text = tagLabel,
+                                            style = StudioTimecodeStyle.copy(fontSize = 9.sp),
+                                            color = accentColor.copy(alpha = 0.85f),
+                                            maxLines = 1
+                                        )
+                                    }
+                                }
+                            }
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                if (visibleEffects.size > 1) {
+                                    IconButton(
+                                        onClick = { viewModel.moveEffect(fx.id, true) },
+                                        enabled = fxIdx > 0,
+                                        modifier = Modifier.size(26.dp).testTag("btn_move_up_effect_${fx.id}")
+                                    ) {
+                                        Icon(
+                                            Icons.Filled.KeyboardArrowUp,
+                                            contentDescription = "Move $baseName up",
+                                            tint = if (fxIdx > 0) StudioTextSecondary else StudioTextMuted.copy(alpha = 0.35f),
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = { viewModel.moveEffect(fx.id, false) },
+                                        enabled = fxIdx < visibleEffects.lastIndex,
+                                        modifier = Modifier.size(26.dp).testTag("btn_move_down_effect_${fx.id}")
+                                    ) {
+                                        Icon(
+                                            Icons.Filled.KeyboardArrowDown,
+                                            contentDescription = "Move $baseName down",
+                                            tint = if (fxIdx < visibleEffects.lastIndex) StudioTextSecondary else StudioTextMuted.copy(alpha = 0.35f),
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                }
+                                if (!isMotionBlur) {
+                                    IconButton(
+                                        onClick = { viewModel.duplicateEffect(fx.id) },
+                                        modifier = Modifier.size(26.dp).testTag("btn_dup_effect_${fx.id}")
+                                    ) {
+                                        Icon(Icons.Outlined.ContentCopy, contentDescription = "Duplicate $baseName", tint = EmeraldAccent, modifier = Modifier.size(14.dp))
+                                    }
+                                }
+                                IconButton(
+                                    onClick = { viewModel.removeEffect(fx.id) },
+                                    modifier = Modifier.size(26.dp).testTag("btn_remove_effect_${fx.id}")
+                                ) {
+                                    Icon(Icons.Outlined.Delete, contentDescription = "Remove $baseName", tint = StudioDanger, modifier = Modifier.size(15.dp))
+                                }
+                                Icon(
+                                    imageVector = if (isExpanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+                                    contentDescription = if (isExpanded) "Collapse $baseName" else "Expand $baseName",
+                                    tint = StudioTextSecondary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+
+                        if (isExpanded) {
+                            if (fx.definitionId == EffectCatalog.ID_TEXT_EXPLOSION) {
+                                TextExplosionQuickPresetRow(layer = layer, fx = fx, playheadMs = playheadMs, viewModel = viewModel)
+                            }
+
+                            if (fx.definitionId == EffectCatalog.ID_DEEP_GLOW && def != null) {
+                                DeepGlowInspectorSection(
+                                    fx = fx,
+                                    def = def,
+                                    playheadMs = playheadMs,
+                                    viewModel = viewModel
+                                )
+                            } else if (fx.definitionId == EffectCatalog.ID_NM_CC_TOOLS && def != null) {
+                                CcToolsInspectorSection(
+                                    fx = fx,
+                                    def = def,
+                                    playheadMs = playheadMs,
+                                    viewModel = viewModel
+                                )
+                            } else if (fx.definitionId == EffectCatalog.ID_NM_CURVES && def != null) {
+                                CurvesInspectorSection(
+                                    fx = fx,
+                                    def = def,
+                                    playheadMs = playheadMs,
+                                    viewModel = viewModel
+                                )
+                            } else if (fx.definitionId == EffectCatalog.ID_NM_COLORAMA && def != null) {
+                                ColoramaInspectorSection(
+                                    fx = fx,
+                                    def = def,
+                                    playheadMs = playheadMs,
+                                    viewModel = viewModel
+                                )
+                            } else if (fx.definitionId == EffectCatalog.ID_NM_HUE_SATURATION && def != null) {
+                                HueSaturationInspectorSection(
+                                    fx = fx,
+                                    def = def,
+                                    playheadMs = playheadMs,
+                                    viewModel = viewModel
+                                )
+                            } else if (fx.definitionId == EffectCatalog.ID_NM_OPTICAL_FLARES && def != null) {
+                                PresetBackedGroupedEffectInspector(
+                                    fx = fx,
+                                    def = def,
+                                    playheadMs = playheadMs,
+                                    accentColor = accentColor,
+                                    viewModel = viewModel,
+                                    onApplyPreset = com.example.model.effects.NodeMotionLightEffects::applyOpticalFlaresPreset
+                                )
+                            } else if (fx.definitionId == EffectCatalog.ID_NM_SABER && def != null) {
+                                PresetBackedGroupedEffectInspector(
+                                    fx = fx,
+                                    def = def,
+                                    playheadMs = playheadMs,
+                                    accentColor = accentColor,
+                                    viewModel = viewModel,
+                                    onApplyPreset = com.example.model.effects.NodeMotionLightEffects::applySaberPreset
+                                )
+                            } else if (fx.definitionId == EffectCatalog.ID_NM_MESH_WARP && def != null) {
+                                MeshWarpInspectorSection(
+                                    fx = fx,
+                                    def = def,
+                                    playheadMs = playheadMs,
+                                    viewModel = viewModel
+                                )
+                            } else if (fx.definitionId == EffectCatalog.ID_NM_PUPPET && def != null) {
+                                PuppetInspectorSection(
+                                    fx = fx,
+                                    def = def,
+                                    playheadMs = playheadMs,
+                                    viewModel = viewModel
+                                )
+                            } else if (fx.definitionId == EffectCatalog.ID_NM_LAYER_STYLES && def != null) {
+                                LayerStylesInspectorSection(
+                                    fx = fx,
+                                    def = def,
+                                    playheadMs = playheadMs,
+                                    accentColor = accentColor,
+                                    viewModel = viewModel
+                                )
+                            } else if (fx.definitionId == EffectCatalog.ID_NM_PAINT && def != null) {
+                                PaintInspectorSection(
+                                    fx = fx,
+                                    def = def,
+                                    playheadMs = playheadMs,
+                                    viewModel = viewModel
+                                )
+                            } else if (isMotionBlur) {
+                                MotionBlurInspectorSection(
+                                    fx = fx,
+                                    playheadMs = playheadMs,
+                                    viewModel = viewModel,
+                                    isCameraLayer = layer.type == LayerType.CAMERA
+                                )
+                            } else if (def != null) {
+                                // 1. Top-level ungrouped parameters
+                                val topParams = def.params.filter { it.groupId == null }
+                                topParams.forEach { pDef ->
+                                    EffectTypedParamControl(
+                                        fx = fx,
+                                        def = def,
+                                        pDef = pDef,
+                                        playheadMs = playheadMs,
+                                        viewModel = viewModel
+                                    )
+                                }
+
+                                // 2. Collapsible Parameter Groups (e.g. Shake X/Y/Z, Twitch Blur/Color/Light/Scale/Slide/Time)
+                                def.groups.forEach { grp ->
+                                    val grpParams = def.params.filter { it.groupId == grp.id }
+                                    if (grpParams.isNotEmpty()) {
+                                        var grpExpanded by remember(fx.id, grp.id) { mutableStateOf(grp.defaultExpanded) }
+                                        val toggleKey = grp.toggleKey
+                                        val isGroupEnabled = if (toggleKey != null) {
+                                            fx.evalBool(toggleKey, playheadMs, grp.toggleDefault)
+                                        } else true
+
+                                        Surface(
+                                            color = Color(0xFF13141C),
+                                            shape = RoundedCornerShape(9.dp),
+                                            border = BorderStroke(
+                                                0.75.dp,
+                                                if (isGroupEnabled && grpExpanded) accentColor.copy(alpha = 0.55f) else Color(0xFF262836)
+                                            ),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .testTag("fx_group_${fx.definitionId}_${grp.id}")
+                                        ) {
+                                            Column(
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .clickable { grpExpanded = !grpExpanded },
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.SpaceBetween
+                                                ) {
+                                                    Row(
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                                    ) {
+                                                        if (toggleKey != null) {
+                                                            Switch(
+                                                                checked = isGroupEnabled,
+                                                                onCheckedChange = { checked ->
+                                                                    viewModel.updateEffect(fx.id, true) { inst ->
+                                                                        val cur = inst.params[toggleKey] ?: AnimatedProperty(if (grp.toggleDefault) 1f else 0f)
+                                                                        inst.copy(params = inst.params + (toggleKey to cur.setValueAt(playheadMs, if (checked) 1f else 0f)))
+                                                                    }
+                                                                    if (checked) grpExpanded = true
+                                                                },
+                                                                colors = SwitchDefaults.colors(
+                                                                    checkedTrackColor = accentColor,
+                                                                    checkedThumbColor = StudioBackground
+                                                                )
+                                                            )
+                                                        }
+                                                        Text(
+                                                            text = grp.title,
+                                                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                                            color = if (isGroupEnabled) StudioTextPrimary else StudioTextMuted
+                                                        )
+                                                    }
+                                                    Icon(
+                                                        imageVector = if (grpExpanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+                                                        contentDescription = if (grpExpanded) "Collapse ${grp.title}" else "Expand ${grp.title}",
+                                                        tint = StudioTextSecondary,
+                                                        modifier = Modifier.size(18.dp)
+                                                    )
+                                                }
+
+                                                if (grpExpanded) {
+                                                    grpParams.forEach { gp ->
+                                                        EffectTypedParamControl(
+                                                            fx = fx,
+                                                            def = def,
+                                                            pDef = gp,
+                                                            playheadMs = playheadMs,
+                                                            viewModel = viewModel
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TextExplosionQuickPresetRow(
+    layer: LayerNode,
+    fx: EffectInstance,
     playheadMs: Long,
     viewModel: StudioViewModel
 ) {
+    val flickerOn = fx.evalBool("flickerEnable", playheadMs, true)
+    val isAnimatedExplosion = fx.params["progress"]?.isAnimated == true
+    val cleanActive = isAnimatedExplosion && !flickerOn
+    val flickerActive = isAnimatedExplosion && flickerOn
     Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        modifier = Modifier.fillMaxWidth()
     ) {
-        Button(
-            onClick = { viewModel.setShowEffectsBrowser(true) },
-            colors = ButtonDefaults.buttonColors(containerColor = EmeraldAccent, contentColor = StudioBackground),
-            shape = RoundedCornerShape(10.dp),
-            modifier = Modifier
-                .weight(1.35f)
-                .heightIn(min = 48.dp)
-                .testTag("btn_add_effect")
-        ) {
-            Icon(Icons.Filled.AutoFixHigh, contentDescription = null, modifier = Modifier.size(18.dp))
-            Spacer(Modifier.width(6.dp))
-            Text("Add Effect", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
-        }
-        OutlinedButton(
-            onClick = { viewModel.setShowPresetsSheet(true) },
-            colors = ButtonDefaults.outlinedButtonColors(
-                containerColor = EmeraldAccentContainer,
-                contentColor = EmeraldAccent
-            ),
-            border = BorderStroke(1.dp, EmeraldAccent),
-            shape = RoundedCornerShape(10.dp),
-            modifier = Modifier
-                .weight(1f)
-                .heightIn(min = 48.dp)
-                .testTag("btn_effects_section_presets")
-        ) {
-            Icon(Icons.Filled.AutoAwesome, contentDescription = null, modifier = Modifier.size(17.dp))
-            Spacer(Modifier.width(5.dp))
-            Text("Presets", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
-        }
-    }
-
-    if (layer.effects.isEmpty()) {
-        Text(
-            "No effects stacked yet. Try After Effects Pro (Deep Glow, Saber, S_TextureFlux, Bevel Alpha, Turbulent Displace) or stack 12-category FX.",
-            style = MaterialTheme.typography.bodySmall,
-            color = StudioTextSecondary
+        StudioChoiceChip(
+            label = "Clean Burst",
+            selected = cleanActive,
+            modifier = Modifier.weight(1f).testTag("fx_text_explosion_preset_clean"),
+            onClick = {
+                viewModel.updateEffect(fx.id, true) { inst ->
+                    com.example.engine.TextExplosionRenderer.buildCleanExplosionPreset(
+                        inst = inst,
+                        layerStartMs = layer.startTimeMs,
+                        layerEndMs = layer.endTimeMs
+                    )
+                }
+                viewModel.showSnackbar("Applied Clean Explosion (No Flicker)")
+            }
+        )
+        StudioChoiceChip(
+            label = "Flicker Burst",
+            selected = flickerActive,
+            modifier = Modifier.weight(1f).testTag("fx_text_explosion_preset_flicker"),
+            onClick = {
+                viewModel.updateEffect(fx.id, true) { inst ->
+                    com.example.engine.TextExplosionRenderer.buildFlickerExplosionPreset(
+                        inst = inst,
+                        layerStartMs = layer.startTimeMs,
+                        layerEndMs = layer.endTimeMs
+                    )
+                }
+                viewModel.showSnackbar("Applied Flicker Explosion (Per-Char Flicker)")
+            }
         )
     }
-
-    val defOccurrences = remember(layer.effects) {
-        val counts = mutableMapOf<String, Int>()
-        layer.effects.associate { fx ->
-            val idx = (counts[fx.definitionId] ?: 0) + 1
-            counts[fx.definitionId] = idx
-            fx.id to idx
-        }
-    }
-
-    layer.effects.forEach { fx ->
-        val def = EffectCatalog.findById(fx.definitionId) ?: return@forEach
-        val isAePro = def.category == EffectCategory.AFTER_EFFECTS_PRO
-        val occIndex = defOccurrences[fx.id] ?: 1
-        val displayTitle = if (occIndex > 1) "${def.name} $occIndex" else def.name
-        Surface(
-            color = StudioSurfaceVariant,
-            shape = RoundedCornerShape(12.dp),
-            border = BorderStroke(1.dp, if (fx.enabled) Color(def.category.accentHex).copy(alpha = 0.55f) else StudioOutlineSubtle),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-                        Switch(
-                            checked = fx.enabled,
-                            onCheckedChange = { en -> viewModel.updateEffect(fx.id, true) { it.copy(enabled = en) } },
-                            colors = SwitchDefaults.colors(checkedTrackColor = EmeraldAccent, checkedThumbColor = StudioBackground)
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        Column {
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                                Text(displayTitle, style = MaterialTheme.typography.titleSmall, color = StudioTextPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                if (isAePro) {
-                                    Surface(
-                                        color = EmeraldAccentContainer,
-                                        shape = RoundedCornerShape(4.dp),
-                                        border = BorderStroke(0.5.dp, EmeraldAccent.copy(alpha = 0.7f))
-                                    ) {
-                                        Text(
-                                            "AE PRO",
-                                            style = StudioTimecodeStyle.copy(fontSize = 8.sp),
-                                            color = EmeraldAccent,
-                                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
-                                        )
-                                    }
-                                }
-                            }
-                            Text(def.category.label, style = MaterialTheme.typography.labelSmall, color = Color(def.category.accentHex))
-                        }
+    val presetLabels = listOf(
+        "Radial Blast",
+        "3D Shatter",
+        "Glitch Scatter",
+        "Shockwave Pop",
+        "Drift"
+    )
+    LazyRow(
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        items(presetLabels.indices.toList()) { presetIdx ->
+            StudioChoiceChip(
+                label = presetLabels[presetIdx],
+                selected = false,
+                onClick = {
+                    viewModel.updateEffect(fx.id, true) { inst ->
+                        applyTextExplosionPreset(inst, presetIdx, playheadMs)
                     }
-                    Row {
-                        IconButton(
-                            onClick = { viewModel.duplicateEffect(fx.id) },
-                            modifier = Modifier.size(30.dp).testTag("btn_dup_effect_${fx.id}")
-                        ) {
-                            Icon(Icons.Outlined.ContentCopy, contentDescription = "Stack another ${def.name}", tint = EmeraldAccent, modifier = Modifier.size(16.dp))
-                        }
-                        IconButton(onClick = { viewModel.moveEffect(fx.id, true) }, modifier = Modifier.size(30.dp)) {
-                            Icon(Icons.Filled.KeyboardArrowUp, contentDescription = "Move effect up", tint = StudioTextSecondary, modifier = Modifier.size(18.dp))
-                        }
-                        IconButton(onClick = { viewModel.moveEffect(fx.id, false) }, modifier = Modifier.size(30.dp)) {
-                            Icon(Icons.Filled.KeyboardArrowDown, contentDescription = "Move effect down", tint = StudioTextSecondary, modifier = Modifier.size(18.dp))
-                        }
-                        IconButton(onClick = { viewModel.removeEffect(fx.id) }, modifier = Modifier.size(30.dp)) {
-                            Icon(Icons.Outlined.Delete, contentDescription = "Remove effect", tint = StudioDanger, modifier = Modifier.size(18.dp))
-                        }
-                    }
-                }
-
-                if (fx.definitionId == "ae_text_explosion") {
-                    Text(
-                        text = "1-TAP EXPLOSION PRESETS",
-                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp, fontWeight = FontWeight.Bold),
-                        color = EmeraldAccent
-                    )
-                    val flickerOn = fx.evalBool("flickerEnable", playheadMs, true)
-                    val isAnimatedExplosion = fx.params["progress"]?.isAnimated == true
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        val cleanActive = isAnimatedExplosion && !flickerOn
-                        val flickerActive = isAnimatedExplosion && flickerOn
-                        Surface(
-                            color = if (cleanActive) EmeraldAccentContainer else StudioBackground,
-                            shape = RoundedCornerShape(10.dp),
-                            border = BorderStroke(
-                                width = if (cleanActive) 1.25.dp else 0.85.dp,
-                                color = if (cleanActive) EmeraldAccent else StudioOutline
-                            ),
-                            modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = 52.dp)
-                                .clip(RoundedCornerShape(10.dp))
-                                .clickable {
-                                    viewModel.updateEffect(fx.id, true) { inst ->
-                                        com.example.engine.TextExplosionRenderer.buildCleanExplosionPreset(
-                                            inst = inst,
-                                            layerStartMs = layer.startTimeMs,
-                                            layerEndMs = layer.endTimeMs
-                                        )
-                                    }
-                                    viewModel.showSnackbar("Applied Clean Explosion (No Flicker)")
-                                }
-                                .testTag("fx_text_explosion_preset_clean")
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                                verticalArrangement = Arrangement.spacedBy(2.dp)
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Outlined.AutoAwesome,
-                                        contentDescription = null,
-                                        tint = if (cleanActive) EmeraldAccent else StudioTextPrimary,
-                                        modifier = Modifier.size(14.dp)
-                                    )
-                                    Text(
-                                        text = "Clean Explosion",
-                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-                                        color = if (cleanActive) EmeraldAccent else StudioTextPrimary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                                Text(
-                                    text = "360° burst · drift · no flicker",
-                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp),
-                                    color = StudioTextMuted,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                        }
-
-                        Surface(
-                            color = if (flickerActive) EmeraldAccentContainer else StudioBackground,
-                            shape = RoundedCornerShape(10.dp),
-                            border = BorderStroke(
-                                width = if (flickerActive) 1.25.dp else 0.85.dp,
-                                color = if (flickerActive) EmeraldAccent else StudioOutline
-                            ),
-                            modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = 52.dp)
-                                .clip(RoundedCornerShape(10.dp))
-                                .clickable {
-                                    viewModel.updateEffect(fx.id, true) { inst ->
-                                        com.example.engine.TextExplosionRenderer.buildFlickerExplosionPreset(
-                                            inst = inst,
-                                            layerStartMs = layer.startTimeMs,
-                                            layerEndMs = layer.endTimeMs
-                                        )
-                                    }
-                                    viewModel.showSnackbar("Applied Flicker Explosion (Per-Char Flicker)")
-                                }
-                                .testTag("fx_text_explosion_preset_flicker")
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                                verticalArrangement = Arrangement.spacedBy(2.dp)
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Outlined.Bolt,
-                                        contentDescription = null,
-                                        tint = if (flickerActive) EmeraldAccent else StudioTextPrimary,
-                                        modifier = Modifier.size(14.dp)
-                                    )
-                                    Text(
-                                        text = "Flicker Explosion",
-                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-                                        color = if (flickerActive) EmeraldAccent else StudioTextPrimary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                                Text(
-                                    text = "360° burst · per-char flicker",
-                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp),
-                                    color = StudioTextMuted,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                        }
-                    }
-
-                    val presetLabels = listOf(
-                        "Radial Blast + Flicker",
-                        "3D Camera Shatter",
-                        "Glitch Scatter",
-                        "Shockwave Pop",
-                        "Disintegrate Drift"
-                    )
-                    LazyRow(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        items(presetLabels.indices.toList()) { presetIdx ->
-                            StudioChoiceChip(
-                                label = presetLabels[presetIdx],
-                                selected = false,
-                                onClick = {
-                                    viewModel.updateEffect(fx.id, true) { inst ->
-                                        applyTextExplosionPreset(inst, presetIdx, playheadMs)
-                                    }
-                                    viewModel.showSnackbar("Applied ${presetLabels[presetIdx]}")
-                                },
-                                modifier = Modifier.testTag("fx_text_explosion_preset_$presetIdx")
-                            )
-                        }
-                    }
-                }
-
-                if (fx.definitionId == "ae_deep_glow") {
-                    DeepGlowInspectorSection(
-                        fx = fx,
-                        def = def,
-                        playheadMs = playheadMs,
-                        viewModel = viewModel
-                    )
-                } else if (fx.definitionId == com.example.engine.ProElectricEdgeSaberRenderer.EFFECT_ID) {
-                    ElectricEdgeSaberInspectorSection(
-                        layer = layer,
-                        fx = fx,
-                        def = def,
-                        playheadMs = playheadMs,
-                        viewModel = viewModel
-                    )
-                } else if (fx.definitionId in com.example.engine.ProceduralTexturesRenderer.SUPPORTED_IDS) {
-                    ProceduralTextureInspectorSection(
-                        fx = fx,
-                        def = def,
-                        playheadMs = playheadMs,
-                        viewModel = viewModel
-                    )
-                } else if (fx.definitionId == com.example.engine.VelocityMotionBlurEngine.EFFECT_ID) {
-                    MotionBlurInspectorSection(
-                        fx = fx,
-                        playheadMs = playheadMs,
-                        viewModel = viewModel,
-                        isCameraLayer = layer.type == LayerType.CAMERA
-                    )
-                } else {
-                // Every parameter slider in every effect reads fresh state inside updateEffect (fixes stale drag/keyframe closures)
-                def.params.forEach { pDef ->
-                    val animProp = fx.params[pDef.key] ?: AnimatedProperty(pDef.defaultValue)
-                    when (pDef.kind) {
-                        ParamKind.TOGGLE -> {
-                            ToggleRow(pDef.label, animProp.evaluate(playheadMs) >= 0.5f) { checked ->
-                                viewModel.updateEffect(fx.id, true) { inst ->
-                                    val cur = inst.params[pDef.key] ?: AnimatedProperty(pDef.defaultValue)
-                                    inst.copy(params = inst.params + (pDef.key to cur.setValueAt(playheadMs, if (checked) 1f else 0f)))
-                                }
-                            }
-                        }
-                        ParamKind.COLOR -> {
-                            val currentColor = fx.evalColor(pDef.key, pDef.defaultColor)
-                            ProColorSwatchRow(
-                                label = pDef.label,
-                                selectedColor = currentColor,
-                                onColorSelect = { c ->
-                                    viewModel.updateEffect(fx.id, true) { inst ->
-                                        val isPrimary = def.params.firstOrNull { it.kind == ParamKind.COLOR }?.key == pDef.key
-                                        inst.copy(
-                                            colorValue = if (isPrimary) c else inst.colorValue,
-                                            colors = inst.colors + (pDef.key to c)
-                                        )
-                                    }
-                                }
-                            )
-                        }
-                        ParamKind.DROPDOWN -> {
-                            val selectedIdx = fx.evalInt(pDef.key, playheadMs, pDef.defaultValue.toInt())
-                            ProDropdownSelector(
-                                label = pDef.label,
-                                options = pDef.options,
-                                selectedIndex = selectedIdx,
-                                onSelect = { idx ->
-                                    viewModel.updateEffect(fx.id, true) { inst ->
-                                        if (fx.definitionId == "ae_saber" && pDef.key == "preset") {
-                                            applySaberPresetDefaults(inst, idx, playheadMs)
-                                        } else {
-                                            val cur = inst.params[pDef.key] ?: AnimatedProperty(pDef.defaultValue)
-                                            inst.copy(params = inst.params + (pDef.key to cur.setValueAt(playheadMs, idx.toFloat())))
-                                        }
-                                    }
-                                }
-                            )
-                        }
-                        ParamKind.SLIDER -> {
-                            KeyframeSliderRow(
-                                label = pDef.label,
-                                prop = animProp,
-                                timeMs = playheadMs,
-                                range = pDef.min..pDef.max,
-                                unit = pDef.unit,
-                                onValueChange = { v ->
-                                    viewModel.updateEffect(fx.id, false) { inst ->
-                                        val cur = inst.params[pDef.key] ?: AnimatedProperty(pDef.defaultValue)
-                                        inst.copy(params = inst.params + (pDef.key to cur.setValueAt(playheadMs, v)))
-                                    }
-                                },
-                                onToggleKf = {
-                                    viewModel.updateEffect(fx.id, true) { inst ->
-                                        val cur = inst.params[pDef.key] ?: AnimatedProperty(pDef.defaultValue)
-                                        inst.copy(params = inst.params + (pDef.key to cur.toggleKeyframeAt(playheadMs)))
-                                    }
-                                },
-                                onJumpTime = { viewModel.setPlayhead(it, false) },
-                                onOpenEasing = { kf ->
-                                    viewModel.openGraphEditorForProperty(
-                                        title = "${def.name} · ${pDef.label}",
-                                        prop = animProp,
-                                        segmentStartKf = kf,
-                                        onApplyAll = { curve ->
-                                            viewModel.updateEffect(fx.id, true) { inst ->
-                                                val cur = inst.params[pDef.key] ?: AnimatedProperty(pDef.defaultValue)
-                                                inst.copy(params = inst.params + (pDef.key to cur.updateAllEasings(curve)))
-                                            }
-                                        }
-                                    ) { curve ->
-                                        viewModel.updateEffect(fx.id, true) { inst ->
-                                            val cur = inst.params[pDef.key] ?: AnimatedProperty(pDef.defaultValue)
-                                            inst.copy(params = inst.params + (pDef.key to cur.updateEasing(kf.id, curve)))
-                                        }
-                                    }
-                                },
-                                testTagPrefix = "fx_${fx.definitionId}_${pDef.key}"
-                            )
-                        }
-                    }
-                }
-                }
-            }
+                    viewModel.showSnackbar("Applied ${presetLabels[presetIdx]}")
+                },
+                modifier = Modifier.testTag("fx_text_explosion_preset_$presetIdx")
+            )
         }
     }
 }
@@ -2993,14 +2837,37 @@ fun KeyframeSliderRow(
     onOpenEasing: (Keyframe) -> Unit,
     onDragStart: (() -> Unit)? = null,
     onDragFinished: (() -> Unit)? = null,
-    testTagPrefix: String? = null
+    testTagPrefix: String? = null,
+    valueFormatter: ((Float) -> String)? = null,
+    defaultValue: Float? = null,
+    inputBounds: ClosedFloatingPointRange<Float>? = null
 ) {
-    val currentVal = prop.evaluate(timeMs).coerceIn(range.start, range.endInclusive)
+    val safeBounds = inputBounds ?: com.example.model.effects.EffectParamRangePolicy.resolveSafeInputBounds(range, label)
+    val rawVal = prop.evaluate(timeMs).coerceIn(safeBounds.start, safeBounds.endInclusive)
+    val isOutOfSliderRange = rawVal < range.start - 1e-4f || rawVal > range.endInclusive + 1e-4f
+    val effectiveRange = kotlin.math.min(range.start, rawVal)..kotlin.math.max(range.endInclusive, rawVal)
     val hasKfHere = prop.hasKeyframeAt(timeMs)
     val activeSegment = prop.activeSegmentAt(timeMs)
 
-    var isEditingNumber by remember(label) { mutableStateOf(false) }
-    var textValue by remember(label) { mutableStateOf("") }
+    var showCustomInputDialog by remember(label, testTagPrefix) { mutableStateOf(false) }
+
+    if (showCustomInputDialog) {
+        NumericValueInputDialog(
+            label = label,
+            unit = unit,
+            currentValue = rawVal,
+            sliderRange = range,
+            safeInputBounds = safeBounds,
+            defaultValue = defaultValue,
+            onDismiss = { showCustomInputDialog = false },
+            onApply = { nextVal ->
+                onDragStart?.invoke()
+                onValueChange(nextVal.coerceIn(safeBounds.start, safeBounds.endInclusive))
+                onDragFinished?.invoke()
+                showCustomInputDialog = false
+            }
+        )
+    }
 
     Column(
         modifier = if (testTagPrefix != null) Modifier.testTag("row_$testTagPrefix") else Modifier
@@ -3017,76 +2884,34 @@ fun KeyframeSliderRow(
                 modifier = Modifier.weight(1f)
             )
 
-            // Interactive Numeric Input Pill (tap to type exact degrees/values)
-            if (isEditingNumber) {
-                Surface(
-                    color = StudioBackground,
-                    shape = RoundedCornerShape(6.dp),
-                    border = BorderStroke(1.dp, EmeraldAccent),
-                    modifier = Modifier.width(74.dp)
-                ) {
-                    BasicTextField(
-                        value = textValue,
-                        onValueChange = { raw ->
-                            val filtered = raw.filter { it.isDigit() || it == '-' || it == '.' }
-                            textValue = filtered
-                            filtered.toFloatOrNull()?.let { parsed ->
-                                onValueChange(parsed.coerceIn(range.start, range.endInclusive))
-                            }
-                        },
-                        singleLine = true,
-                        textStyle = MaterialTheme.typography.labelSmall.copy(
-                            fontFamily = JetBrainsMonoFontFamily,
-                            color = EmeraldAccent,
-                            textAlign = TextAlign.End
-                        ),
-                        cursorBrush = SolidColor(EmeraldAccent),
-                        keyboardOptions = KeyboardOptions(
-                            keyboardType = KeyboardType.Decimal,
-                            imeAction = ImeAction.Done
-                        ),
-                        keyboardActions = KeyboardActions(
-                            onDone = {
-                                textValue.toFloatOrNull()?.let { parsed ->
-                                    onValueChange(parsed.coerceIn(range.start, range.endInclusive))
-                                }
-                                isEditingNumber = false
-                            }
-                        ),
-                        modifier = Modifier
-                            .padding(horizontal = 6.dp, vertical = 3.dp)
-                            .then(if (testTagPrefix != null) Modifier.testTag("input_$testTagPrefix") else Modifier)
-                    )
-                }
-                IconButton(
-                    onClick = { isEditingNumber = false },
-                    modifier = Modifier.size(22.dp)
-                ) {
-                    Icon(Icons.Filled.Check, contentDescription = "Apply value", tint = EmeraldAccent, modifier = Modifier.size(14.dp))
-                }
-            } else {
-                Surface(
-                    color = StudioBackground.copy(alpha = 0.7f),
-                    shape = RoundedCornerShape(6.dp),
-                    border = BorderStroke(0.75.dp, if (prop.isAnimated) EmeraldAccent.copy(alpha = 0.6f) else StudioOutlineSubtle),
-                    modifier = Modifier
-                        .clickable {
-                            textValue = if (range.endInclusive - range.start >= 20f) {
-                                "%.1f".format(currentVal)
-                            } else {
-                                "%.2f".format(currentVal)
-                            }
-                            isEditingNumber = true
-                        }
-                        .then(if (testTagPrefix != null) Modifier.testTag("num_$testTagPrefix") else Modifier)
-                ) {
-                    Text(
-                        text = "${if (range.endInclusive - range.start >= 20f) "%.1f".format(currentVal) else "%.2f".format(currentVal)}$unit",
-                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
-                        color = if (prop.isAnimated) EmeraldAccent else StudioTextPrimary,
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                    )
-                }
+            // Tappable Dark-Matte Numeric Value Pill -> Opens Custom Value Input Dialog
+            Surface(
+                color = if (isOutOfSliderRange) Color(0xFF1F1D2E) else StudioBackground.copy(alpha = 0.78f),
+                shape = RoundedCornerShape(6.dp),
+                border = BorderStroke(
+                    width = if (isOutOfSliderRange || prop.isAnimated) 1.dp else 0.75.dp,
+                    color = when {
+                        isOutOfSliderRange -> Color(0xFFF59E0B)
+                        prop.isAnimated -> EmeraldAccent.copy(alpha = 0.7f)
+                        else -> StudioOutlineSubtle
+                    }
+                ),
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .clickable { showCustomInputDialog = true }
+                    .then(if (testTagPrefix != null) Modifier.testTag("num_$testTagPrefix") else Modifier)
+            ) {
+                Text(
+                    text = valueFormatter?.invoke(rawVal)
+                        ?: "${if (range.endInclusive - range.start >= 20f) "%.1f".format(rawVal) else "%.2f".format(rawVal)}$unit",
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                    color = when {
+                        isOutOfSliderRange -> Color(0xFFFBBF24)
+                        prop.isAnimated -> EmeraldAccent
+                        else -> StudioTextPrimary
+                    },
+                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                )
             }
 
             Spacer(Modifier.width(4.dp))
@@ -3194,19 +3019,239 @@ fun KeyframeSliderRow(
                 }
             }
         }
-        ProPrecisionSlider(
-            value = currentVal,
-            onValueChange = { v ->
-                isEditingNumber = false
-                onValueChange(v)
-            },
-            valueRange = range,
+        AlightMotionRulerScrubber(
+            value = rawVal,
+            onValueChange = { v -> onValueChange(v) },
+            valueRange = effectiveRange,
             accentColor = if (hasKfHere || prop.isAnimated) EmeraldAccent else EmeraldAccent.copy(alpha = 0.85f),
             onDragStart = onDragStart,
             onDragFinished = onDragFinished,
             modifier = Modifier
+                .padding(top = 4.dp)
                 .then(if (testTagPrefix != null) Modifier.testTag("slider_$testTagPrefix") else Modifier)
         )
+    }
+}
+
+/**
+ * Clean dark-matte Tap-to-Type Custom Value Dialog shared across ALL sliders in the app.
+ * Supports negative signs (-), decimals (.), +/- toggle, Reset to Default, and out-of-slider-range
+ * entry clamped strictly to crash-safe [safeInputBounds] with instant live preview & keyframing.
+ */
+@Composable
+fun NumericValueInputDialog(
+    label: String,
+    unit: String,
+    currentValue: Float,
+    sliderRange: ClosedFloatingPointRange<Float>,
+    safeInputBounds: ClosedFloatingPointRange<Float>,
+    defaultValue: Float?,
+    onDismiss: () -> Unit,
+    onApply: (Float) -> Unit
+) {
+    val initialText = remember(currentValue) {
+        val rounded = kotlin.math.round(currentValue)
+        val raw = if (kotlin.math.abs(currentValue - rounded) < 1e-4f) {
+            rounded.toInt().toString()
+        } else {
+            "%.3f".format(currentValue).trimEnd('0').trimEnd('.')
+        }
+        raw
+    }
+    var textValue by remember(initialText) { mutableStateOf(initialText) }
+    val parsed = textValue.toFloatOrNull()
+    val allowsNegative = safeInputBounds.start < 0f
+
+    androidx.compose.ui.window.Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            color = Color(0xFF141620),
+            shape = RoundedCornerShape(14.dp),
+            border = BorderStroke(1.dp, Color(0xFF2D3145)),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("dialog_custom_numeric_input")
+        ) {
+            Column(
+                modifier = Modifier.padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = label,
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                            color = StudioTextPrimary
+                        )
+                        Text(
+                            text = buildString {
+                                append("Slider: ${"%.1f".format(sliderRange.start)} .. ${"%.1f".format(sliderRange.endInclusive)}$unit")
+                                append(" · Custom entry enabled")
+                            },
+                            style = StudioTimecodeStyle.copy(fontSize = 10.sp),
+                            color = StudioTextSecondary
+                        )
+                    }
+                    IconButton(onClick = onDismiss, modifier = Modifier.size(32.dp)) {
+                        Icon(Icons.Filled.Close, contentDescription = "Close numeric dialog", tint = StudioTextSecondary, modifier = Modifier.size(18.dp))
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (allowsNegative) {
+                        Surface(
+                            color = Color(0xFF1F2232),
+                            shape = RoundedCornerShape(9.dp),
+                            border = BorderStroke(0.8.dp, Color(0xFF343952)),
+                            modifier = Modifier
+                                .size(44.dp)
+                                .clip(RoundedCornerShape(9.dp))
+                                .clickable {
+                                    textValue = if (textValue.startsWith("-")) {
+                                        textValue.removePrefix("-")
+                                    } else {
+                                        "-$textValue"
+                                    }
+                                }
+                                .testTag("btn_numeric_toggle_sign")
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Text(
+                                    text = "±",
+                                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                                    color = EmeraldAccent
+                                )
+                            }
+                        }
+                    }
+
+                    Surface(
+                        color = Color(0xFF0C0E15),
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.2.dp, if (parsed != null) EmeraldAccent else StudioDanger),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(46.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(horizontal = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            BasicTextField(
+                                value = textValue,
+                                onValueChange = { raw ->
+                                    val sb = StringBuilder()
+                                    var seenDot = false
+                                    raw.forEachIndexed { idx, ch ->
+                                        when {
+                                            ch.isDigit() -> sb.append(ch)
+                                            ch == '-' && idx == 0 && allowsNegative -> sb.append(ch)
+                                            ch == '.' && !seenDot -> {
+                                                seenDot = true
+                                                sb.append(ch)
+                                            }
+                                        }
+                                    }
+                                    textValue = sb.toString()
+                                },
+                                singleLine = true,
+                                textStyle = MaterialTheme.typography.titleMedium.copy(
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                    color = EmeraldAccent,
+                                    fontWeight = FontWeight.Bold
+                                ),
+                                cursorBrush = SolidColor(EmeraldAccent),
+                                keyboardOptions = KeyboardOptions(
+                                    keyboardType = KeyboardType.Text,
+                                    imeAction = ImeAction.Done
+                                ),
+                                keyboardActions = KeyboardActions(
+                                    onDone = {
+                                        parsed?.let { onApply(it.coerceIn(safeInputBounds.start, safeInputBounds.endInclusive)) }
+                                    }
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("field_custom_numeric_input")
+                            )
+                            if (unit.isNotBlank()) {
+                                Text(
+                                    text = unit,
+                                    style = StudioTimecodeStyle.copy(fontSize = 12.sp),
+                                    color = StudioTextSecondary
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if (parsed != null && (parsed < safeInputBounds.start || parsed > safeInputBounds.endInclusive)) {
+                    Text(
+                        text = "Will clamp to crash-safe bounds (${"%.2f".format(safeInputBounds.start)} .. ${"%.1f".format(safeInputBounds.endInclusive)})",
+                        style = StudioTimecodeStyle.copy(fontSize = 10.sp),
+                        color = StudioWarning
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (defaultValue != null) {
+                        OutlinedButton(
+                            onClick = { onApply(defaultValue) },
+                            shape = RoundedCornerShape(9.dp),
+                            border = BorderStroke(0.8.dp, Color(0xFF393E56)),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            modifier = Modifier
+                                .height(38.dp)
+                                .testTag("btn_numeric_reset_default")
+                        ) {
+                            Text(
+                                text = "Reset (${"%.1f".format(defaultValue)})",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = StudioTextSecondary
+                            )
+                        }
+                    }
+                    Spacer(Modifier.weight(1f))
+                    TextButton(
+                        onClick = onDismiss,
+                        modifier = Modifier.height(38.dp)
+                    ) {
+                        Text("Cancel", color = StudioTextSecondary)
+                    }
+                    Button(
+                        onClick = {
+                            parsed?.let { onApply(it.coerceIn(safeInputBounds.start, safeInputBounds.endInclusive)) }
+                        },
+                        enabled = parsed != null,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = EmeraldAccent,
+                            contentColor = StudioBackground
+                        ),
+                        shape = RoundedCornerShape(9.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                        modifier = Modifier
+                            .height(38.dp)
+                            .testTag("btn_numeric_apply")
+                    ) {
+                        Text("Apply", fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
     }
 }
 

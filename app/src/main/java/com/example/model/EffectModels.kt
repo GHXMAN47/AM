@@ -1,24 +1,79 @@
 package com.example.model
 
+import com.example.model.effects.EffectRegistry
 import java.util.UUID
+import kotlin.math.round
 
-enum class EffectCategory(val number: Int, val label: String, val accentHex: Long) {
-    AFTER_EFFECTS_PRO(0, "After Effects Pro", 0xFF00E676),
-    THREE_D(1, "3D", 0xFF8B5CF6),
-    BLUR(2, "Blur", 0xFF06B6D4),
-    COLOR_LIGHT(3, "Color & Light", 0xFFF59E0B),
-    DISTORTION(4, "Distortion / Warp", 0xFFEC4899),
-    DRAWING_EDGE(5, "Drawing & Edge", 0xFF10B981),
-    MATTE_MASK_KEY(6, "Matte / Mask / Key", 0xFF3B82F6),
-    MOVE_TRANSFORM(7, "Move & Transform", 0xFF00E676),
-    OPACITY_VISIBILITY(8, "Opacity / Visibility", 0xFFA855F7),
-    PROCEDURAL(9, "Procedural", 0xFF14B8A6),
-    REPEAT(10, "Repeat", 0xFFF97316),
-    TEXT(11, "Text", 0xFFEAB308),
-    OTHER_UTILITY(12, "Other / Utility", 0xFFEF4444)
+/**
+ * Modular 14-Category Top-Level Effects Taxonomy.
+ * Each category lives in its own dedicated Kotlin module file under `com.example.model.effects`
+ * so adding future category batches never breaks existing categories or exhaustive when expressions.
+ */
+enum class EffectCategory(
+    val number: Int,
+    val label: String,
+    val accentHex: Long,
+    val shortDescription: String
+) {
+    CUSTOM(1, "Custom", 0xFF00E676, "High-speed custom studio GPU effects"),
+    NODE_MOTION(2, "Node Motion", 0xFF38BDF8, "Node-based pro Blur, Time, Shake & Controls suite"),
+    COLOR_LIGHT(3, "Color & Light", 0xFFF59E0B, "Exposure, glow, grading & lighting tools"),
+    DRAWING_EDGE(4, "Drawing & Edge", 0xFF10B981, "Bevels, strokes, contours & edge stylers"),
+    BLUR(5, "Blur", 0xFF60A5FA, "Optical, directional & radial blur filters"),
+    DISTORTION_WARP(6, "Distortion/Warp", 0xFFA855F7, "Displacement, ripples, warps & lenses"),
+    PROCEDURAL(7, "Procedural", 0xFFEC4899, "Noise, fractals, grids & generative fills"),
+    THREE_D(8, "3D", 0xFF06B6D4, "3D extrusions, flips & volumetric depth"),
+    MOVE_TRANSFORM(9, "Move/Transform", 0xFF22C55E, "Procedural motion, swings & offsets"),
+    REPEAT(10, "Repeat", 0xFFFB923C, "Linear, radial & mirrored kaleido repeats"),
+    MATTE_MASK_KEY(11, "Matte/Mask/Key", 0xFF14B8A6, "Chroma/luma keying, wipe & alpha mattes"),
+    OPACITY_VISIBILITY(12, "Opacity/Visibility", 0xFF94A3B8, "Fades, blinks & dissolve visibility"),
+    TEXT(13, "Text", 0xFFEAB308, "Kinetic typography & character transforms"),
+    OTHER(14, "Other", 0xFF818CF8, "Utilities, expressions & channel helpers")
 }
 
-enum class ParamKind { SLIDER, TOGGLE, COLOR, DROPDOWN }
+/**
+ * Exact 12 internal sub-categories inside the "Node Motion" category.
+ */
+enum class NodeMotionSubCategory(
+    val order: Int,
+    val label: String,
+    val accentHex: Long
+) {
+    BLUR(1, "Blur", 0xFF38BDF8),
+    COLOR(2, "Color", 0xFFF59E0B),
+    LIGHT(3, "Light", 0xFFFDE047),
+    DISTORT(4, "Distort", 0xFFA855F7),
+    STYLIZE(5, "Stylize", 0xFFEC4899),
+    GENERATE(6, "Generate", 0xFF2DD4BF),
+    TEXTURE(7, "Texture", 0xFFFB923C),
+    CHANNEL(8, "Channel", 0xFF6366F1),
+    TRANSITION(9, "Transition", 0xFF22C55E),
+    TIME(10, "Time", 0xFF06B6D4),
+    SHAKE(11, "Shake", 0xFFF43F5E),
+    CONTROLS(12, "Controls", 0xFF10B981)
+}
+
+enum class ParamKind {
+    SLIDER,
+    TOGGLE,
+    COLOR,
+    DROPDOWN,
+    POINT_2D,
+    POINT_3D,
+    ANGLE
+}
+
+/**
+ * Collapsible parameter group definition (e.g. Shake's X/Y/Z Shake groups, or Twitch's toggleable
+ * Blur/Color/Light/Scale/Slide/Time sub-groups).
+ */
+data class EffectParamGroup(
+    val id: String,
+    val title: String,
+    val toggleKey: String? = null,
+    val toggleDefault: Boolean = false,
+    val defaultExpanded: Boolean = false
+)
 
 data class EffectParamDef(
     val key: String,
@@ -29,29 +84,96 @@ data class EffectParamDef(
     val unit: String = "",
     val kind: ParamKind = ParamKind.SLIDER,
     val options: List<String> = emptyList(),
-    val defaultColor: Long = 0xFF00E676
+    val defaultColor: Long = 0xFF00E676,
+    val groupId: String? = null,
+    val defaultY: Float = 0f,
+    val defaultZ: Float = 0f,
+    val decimals: Int = 2
 )
 
+/**
+ * Typed specification for any registered effect in the modular 14-category EffectRegistry.
+ * Aliased as [EffectSpec] for registry clarity while keeping full compatibility with [EffectDefinition].
+ */
 data class EffectDefinition(
     val id: String,
     val name: String,
     val category: EffectCategory,
     val summary: String,
     val params: List<EffectParamDef>,
-    val secondaryCategories: Set<EffectCategory> = emptySet()
+    val secondaryCategories: Set<EffectCategory> = emptySet(),
+    val nodeMotionSubCategory: NodeMotionSubCategory? = null,
+    val groups: List<EffectParamGroup> = emptyList(),
+    val rendererId: String = id,
+    val isTimeDependent: Boolean = false,
+    val primaryKey: String? = null
 ) {
+    /**
+     * Builds a safe [EffectInstance] pre-populated with all default scalar, toggle,
+     * group-toggle, Point2D/Point3D axis keys, and RGBA color entries.
+     */
     fun createInstance(): EffectInstance {
-        val colorMap = params.filter { it.kind == ParamKind.COLOR }
-            .associate { it.key to it.defaultColor }
+        val paramMap = LinkedHashMap<String, AnimatedProperty>(params.size + groups.size + 4)
+        for (grp in groups) {
+            val tKey = grp.toggleKey
+            if (!tKey.isNullOrBlank()) {
+                paramMap[tKey] = AnimatedProperty(if (grp.toggleDefault) 1f else 0f)
+            }
+        }
+        val colorMap = LinkedHashMap<String, Long>()
+        for (p in params) {
+            when (p.kind) {
+                ParamKind.COLOR -> {
+                    colorMap[p.key] = p.defaultColor
+                    paramMap[p.key] = AnimatedProperty(0f)
+                }
+                ParamKind.POINT_2D -> {
+                    paramMap["${p.key}X"] = AnimatedProperty(p.defaultValue)
+                    paramMap["${p.key}Y"] = AnimatedProperty(p.defaultY)
+                }
+                ParamKind.POINT_3D -> {
+                    paramMap["${p.key}X"] = AnimatedProperty(p.defaultValue)
+                    paramMap["${p.key}Y"] = AnimatedProperty(p.defaultY)
+                    paramMap["${p.key}Z"] = AnimatedProperty(p.defaultZ)
+                }
+                else -> {
+                    paramMap[p.key] = AnimatedProperty(p.defaultValue)
+                }
+            }
+        }
         val primaryColor = colorMap.values.firstOrNull() ?: 0xFFFFFFFF
         return EffectInstance(
             definitionId = id,
             enabled = true,
-            params = params.associate { it.key to AnimatedProperty(it.defaultValue) },
+            params = paramMap,
             colorValue = primaryColor,
             colors = colorMap
         )
     }
+
+    /** Primary keyframeable parameter key used by the left vertical rail's quick keyframe/graph buttons. */
+    fun resolvePrimaryKey(): String? {
+        if (!primaryKey.isNullOrBlank()) return primaryKey
+        val firstAnim = params.firstOrNull {
+            it.kind == ParamKind.SLIDER || it.kind == ParamKind.ANGLE ||
+                it.kind == ParamKind.POINT_2D || it.kind == ParamKind.POINT_3D
+        } ?: return params.firstOrNull()?.key
+        return when (firstAnim.kind) {
+            ParamKind.POINT_2D, ParamKind.POINT_3D -> "${firstAnim.key}X"
+            else -> firstAnim.key
+        }
+    }
+}
+
+typealias EffectSpec = EffectDefinition
+
+/**
+ * Contract implemented by each dedicated category file in `com.example.model.effects`.
+ */
+interface EffectCategoryModule {
+    val category: EffectCategory
+    val effects: List<EffectSpec>
+    val upcomingBatchNote: String? get() = null
 }
 
 data class EffectInstance(
@@ -60,7 +182,8 @@ data class EffectInstance(
     val enabled: Boolean = true,
     val params: Map<String, AnimatedProperty> = emptyMap(),
     val colorValue: Long = 0xFF00E676,
-    val colors: Map<String, Long> = emptyMap()
+    val colors: Map<String, Long> = emptyMap(),
+    val extraData: Map<String, String> = emptyMap()
 ) {
     fun eval(key: String, timeMs: Long, fallback: Float = 0f): Float =
         params[key]?.evaluate(timeMs) ?: fallback
@@ -69,1086 +192,780 @@ data class EffectInstance(
         (params[key]?.evaluate(timeMs) ?: if (fallback) 1f else 0f) >= 0.5f
 
     fun evalInt(key: String, timeMs: Long, fallback: Int = 0): Int =
-        kotlin.math.round(params[key]?.evaluate(timeMs) ?: fallback.toFloat()).toInt()
+        round(params[key]?.evaluate(timeMs) ?: fallback.toFloat()).toInt()
 
     fun evalColor(key: String, fallback: Long = colorValue): Long =
         colors[key] ?: fallback
+
+    fun evalPoint2D(key: String, timeMs: Long, defX: Float = 0f, defY: Float = 0f): Pair<Float, Float> =
+        eval("${key}X", timeMs, defX) to eval("${key}Y", timeMs, defY)
+
+    fun evalPoint3D(
+        key: String,
+        timeMs: Long,
+        defX: Float = 0f,
+        defY: Float = 0f,
+        defZ: Float = 0f
+    ): Triple<Float, Float, Float> =
+        Triple(eval("${key}X", timeMs, defX), eval("${key}Y", timeMs, defY), eval("${key}Z", timeMs, defZ))
 }
 
+/**
+ * Backward-compatible facade backed directly by the modular 14-category [EffectRegistry].
+ * Any legacy/removed effect IDs loaded from older saved projects safely resolve to null via [findById]
+ * and are ignored during rendering and editing without crashing.
+ */
 object EffectCatalog {
 
-    private fun p(
-        key: String,
-        label: String,
-        def: Float,
-        min: Float,
-        max: Float,
-        unit: String = "",
-        kind: ParamKind = ParamKind.SLIDER
-    ) = EffectParamDef(key, label, def, min, max, unit, kind)
+    // Category 1: Custom (preserved exact IDs)
+    const val ID_TEXT_EXPLOSION = "ae_text_explosion"
+    const val ID_DEEP_GLOW = "ae_deep_glow"
+    const val ID_BEVEL_ALPHA = "ae_bevel_alpha"
 
-    private fun toggle(key: String, label: String, def: Boolean = false) =
-        EffectParamDef(key, label, if (def) 1f else 0f, 0f, 1f, "", ParamKind.TOGGLE)
+    // Category 2: Node Motion -> Blur (15 effects)
+    const val ID_NM_BLUR_MO_CURVES = "nm_blur_mo_curves"
+    const val ID_NM_BOKEH = "nm_bokeh"
+    const val ID_NM_CAMERA_LENS_BLUR = "nm_camera_lens_blur"
+    const val ID_NM_COMPOUND_BLUR = "nm_compound_blur"
+    const val ID_NM_CROSS_BLUR = "nm_cross_blur"
+    const val ID_NM_DIRECTIONAL_BLUR_2 = "nm_directional_blur_2"
+    const val ID_NM_FAST_BOX_BLUR = "nm_fast_box_blur"
+    const val ID_NM_GAUSSIAN_BLUR = "nm_gaussian_blur"
+    const val ID_NM_LENS_BLUR = "nm_lens_blur"
+    const val ID_NM_RADIAL_BLUR_2 = "nm_radial_blur_2"
+    const val ID_NM_RADIAL_FAST_BLUR = "nm_radial_fast_blur"
+    const val ID_NM_SHARPEN = "nm_sharpen"
+    const val ID_NM_SHARPEN_2 = "nm_sharpen_2"
+    const val ID_NM_UNSHARP_MASK = "nm_unsharp_mask"
+    const val ID_NM_VECTOR_BLUR = "nm_vector_blur"
 
-    private fun colorParam(key: String = "color", label: String = "Color", defaultColor: Long = 0xFF00E676) =
-        EffectParamDef(key, label, 0f, 0f, 1f, "", ParamKind.COLOR, defaultColor = defaultColor)
+    // Category 2: Node Motion -> Time (7 effects)
+    const val ID_NM_ECHO = "nm_echo"
+    const val ID_NM_FRAME_INTERPOLATION = "nm_frame_interpolation"
+    const val ID_NM_MOTION_BLUR_2 = "nm_motion_blur_2"
+    const val ID_NM_POSTERIZE_TIME = "nm_posterize_time"
+    const val ID_NM_TIME_SLICE = "nm_time_slice"
+    const val ID_NM_TIME_WARP_RGB = "nm_time_warp_rgb"
+    const val ID_NM_WIDE_TIME = "nm_wide_time"
 
-    private fun dropdown(key: String, label: String, options: List<String>, defaultIndex: Int = 0) =
-        EffectParamDef(
-            key = key,
-            label = label,
-            defaultValue = defaultIndex.toFloat(),
-            min = 0f,
-            max = (options.size - 1).coerceAtLeast(0).toFloat(),
-            unit = "",
-            kind = ParamKind.DROPDOWN,
-            options = options
-        )
+    // Category 2: Node Motion -> Shake (2 effects)
+    const val ID_NM_SHAKE = "nm_shake"
+    const val ID_NM_TWITCH = "nm_twitch"
 
-    val allEffects: List<EffectDefinition> = listOf(
-        // ===================== 0. AFTER EFFECTS PRO =====================
-        EffectDefinition(
-            id = "ae_deep_glow",
-            name = "Deep Glow",
-            category = EffectCategory.AFTER_EFFECTS_PRO,
-            summary = "Pro multi-pass atmospheric halo Deep Glow with smooth exponential falloff, angle flare, tint & Unmult",
-            params = listOf(
-                dropdown("blendMode", "Blend Mode", listOf("Screen", "Add", "Normal", "Lighten"), 0),
-                p("radius", "Radius", 380f, 0f, 2000f, "px"),
-                p("exposure", "Exposure", 0.45f, 0f, 5f, ""),
-                p("threshold", "Threshold", 0f, 0f, 100f, "%"),
-                p("aspectRatio", "Aspect Ratio", 1.0f, 0.1f, 4.0f, ""),
-                toggle("enableAngle", "Enable Angle", false),
-                p("angle", "Angle", 0f, 0f, 360f, "°"),
-                dropdown("tintMode", "Tint Mode", listOf("Off", "Color Tint"), 0),
-                colorParam("tintColor", "Tint Color", 0xFF00E676),
-                p("sourceOpacity", "Source Opacity", 100f, 0f, 100f, "%"),
-                toggle("unmult", "Unmult", true)
-            )
-        ),
-        EffectDefinition(
-            id = "ae_drop_shadow",
-            name = "Drop Shadow",
-            category = EffectCategory.AFTER_EFFECTS_PRO,
-            summary = "Adobe AE Perspective Drop Shadow with direction, distance, softness & Shadow Only",
-            params = listOf(
-                colorParam("shadowColor", "Shadow Color", 0xFF000000),
-                p("opacity", "Opacity", 70f, 0f, 100f, "%"),
-                p("direction", "Direction", 135f, 0f, 360f, "°"),
-                p("distance", "Distance", 18f, 0f, 500f, "px"),
-                p("softness", "Softness", 22f, 0f, 250f, "px"),
-                toggle("shadowOnly", "Shadow Only", false)
-            )
-        ),
-        EffectDefinition(
-            id = "ae_bevel_alpha",
-            name = "Bevel Alpha",
-            category = EffectCategory.AFTER_EFFECTS_PRO,
-            summary = "Adobe AE Perspective 3D lit beveled alpha edges with directional lighting",
-            params = listOf(
-                p("edgeThickness", "Edge Thickness", 8f, 0f, 50f, "px"),
-                p("lightAngle", "Light Angle", 315f, 0f, 360f, "°"),
-                colorParam("lightColor", "Light Color", 0xFFFFFFFF),
-                p("lightIntensity", "Light Intensity", 0.65f, 0f, 1f, "")
-            )
-        ),
-        EffectDefinition(
-            id = "ae_saber",
-            name = "Saber",
-            category = EffectCategory.AFTER_EFFECTS_PRO,
-            summary = "Video Copilot glowing energy & neon outline / beam tracer with evolution & distortion",
-            params = listOf(
-                dropdown("preset", "Preset", listOf("Default", "Neon", "Electric", "Energy", "Fire", "Plasma", "Arc Reactor", "Portal", "Ghost"), 0),
-                dropdown("coreType", "Core Type", listOf("Layer Alpha Outline", "Saber Beam"), 0),
-                colorParam("glowColor", "Glow Color", 0xFF00D8FF),
-                p("glowIntensity", "Glow Intensity", 85f, 0f, 200f, "%"),
-                p("glowSpread", "Glow Spread", 0.45f, 0f, 2.0f, ""),
-                p("glowBias", "Glow Bias", 0.6f, 0f, 2.0f, ""),
-                p("coreSize", "Core Size", 3.5f, 0.1f, 20.0f, ""),
-                p("startSize", "Start Size", 100f, 0f, 200f, "%"),
-                p("endSize", "End Size", 100f, 0f, 200f, "%"),
-                p("startOffset", "Start Offset", 0f, 0f, 100f, "%"),
-                p("endOffset", "End Offset", 100f, 0f, 100f, "%"),
-                p("maskEvolution", "Mask Evolution", 0f, 0f, 360f, "°"),
-                p("glowDistortion", "Glow Distortion", 25f, 0f, 100f, "%"),
-                p("coreDistortion", "Core Distortion", 12f, 0f, 100f, "%"),
-                p("noiseScale", "Noise Scale", 1.2f, 0.1f, 5.0f, ""),
-                p("windSpeed", "Wind Speed", 1.5f, -5f, 5f, ""),
-                p("flickerIntensity", "Flicker Intensity", 18f, 0f, 100f, "%"),
-                p("flickerSpeed", "Flicker Speed", 8f, 0f, 30f, ""),
-                dropdown("compositeMode", "Composite Mode", listOf("Transparent", "Add", "Black"), 0)
-            )
-        ),
-        EffectDefinition(
-            id = "ae_texture_flux",
-            name = "S_TextureFlux",
-            category = EffectCategory.AFTER_EFFECTS_PRO,
-            summary = "Boris FX Sapphire animated plasma & liquid texture flux clipped cleanly to layer/text alpha",
-            params = listOf(
-                p("brightness", "Brightness", 1.15f, 0f, 3.0f, ""),
-                colorParam("color1", "Color 1", 0xFF00E676),
-                colorParam("color2", "Color 2", 0xFF7C3AED),
-                p("frequency", "Frequency", 4.5f, 0.5f, 25f, ""),
-                p("freqRelX", "Frequency Rel X", 1.0f, 0.1f, 4.0f, ""),
-                p("freqRelY", "Frequency Rel Y", 1.0f, 0.1f, 4.0f, ""),
-                p("octaves", "Octaves", 4f, 1f, 8f, ""),
-                p("shiftX", "Shift X", 0f, -500f, 500f, "px"),
-                p("shiftY", "Shift Y", 0f, -500f, 500f, "px"),
-                p("shiftSpeed", "Shift Speed", 1.2f, -10f, 10f, ""),
-                p("evolution", "Evolution / Seed", 0f, 0f, 360f, "°"),
-                p("saturation", "Saturation", 1.15f, 0f, 2.5f, ""),
-                p("hueShift", "Hue Shift", 0f, -180f, 180f, "°"),
-                p("mixSource", "Mix with Source", 0f, 0f, 100f, "%")
-            )
-        ),
-        EffectDefinition(
-            id = "ae_4color_gradient",
-            name = "AE 4-Color Gradient",
-            category = EffectCategory.AFTER_EFFECTS_PRO,
-            summary = "4-point spatial gradient with jitter & blend modes clipped cleanly to text/layer alpha",
-            params = listOf(
-                colorParam("color1", "Color 1", 0xFF00E676),
-                p("p1x", "Point 1 X", 15f, 0f, 100f, "%"),
-                p("p1y", "Point 1 Y", 15f, 0f, 100f, "%"),
-                colorParam("color2", "Color 2", 0xFF22D3EE),
-                p("p2x", "Point 2 X", 85f, 0f, 100f, "%"),
-                p("p2y", "Point 2 Y", 15f, 0f, 100f, "%"),
-                colorParam("color3", "Color 3", 0xFFA78BFA),
-                p("p3x", "Point 3 X", 15f, 0f, 100f, "%"),
-                p("p3y", "Point 3 Y", 85f, 0f, 100f, "%"),
-                colorParam("color4", "Color 4", 0xFFEC4899),
-                p("p4x", "Point 4 X", 85f, 0f, 100f, "%"),
-                p("p4y", "Point 4 Y", 85f, 0f, 100f, "%"),
-                p("blend", "Blend", 50f, 0f, 100f, "%"),
-                p("jitter", "Jitter", 0f, 0f, 100f, "%"),
-                dropdown("blendMode", "Blending Mode", listOf("Normal", "Multiply", "Screen", "Overlay", "Add"), 0)
-            )
-        ),
-        EffectDefinition(
-            id = "ae_tritone",
-            name = "AE Tritone / CC Toner",
-            category = EffectCategory.AFTER_EFFECTS_PRO,
-            summary = "Luminance-mapped Highlights, Midtones & Shadows color grading clipped to layer alpha",
-            params = listOf(
-                colorParam("highlights", "Highlights", 0xFFFFFFFF),
-                colorParam("midtones", "Midtones", 0xFF00E676),
-                colorParam("shadows", "Shadows", 0xFF0B1026),
-                p("blendOriginal", "Blend With Original", 0f, 0f, 100f, "%")
-            )
-        ),
-        EffectDefinition(
-            id = "ae_turbulent_displace",
-            name = "AE Turbulent Displace",
-            category = EffectCategory.AFTER_EFFECTS_PRO,
-            summary = "Multi-octave Perlin/Simplex turbulent displacement with 8 modes, evolution & edge pinning",
-            params = listOf(
-                dropdown(
-                    "displacement",
-                    "Displacement",
-                    listOf(
-                        "Turbulent", "Bulge", "Twist",
-                        "Turbulent Smoother", "Bulge Smoother", "Twist Smoother",
-                        "Vertical Displacement", "Horizontal Displacement"
-                    ),
-                    0
-                ),
-                p("amount", "Amount", 50f, -1000f, 1000f, ""),
-                p("size", "Size", 90f, 2f, 1000f, "px"),
-                p("offsetX", "Offset X", 0f, -500f, 500f, "px"),
-                p("offsetY", "Offset Y", 0f, -500f, 500f, "px"),
-                p("complexity", "Complexity", 3.0f, 1f, 10f, ""),
-                p("evolution", "Evolution", 0f, 0f, 1440f, "°"),
-                p("randomSeed", "Random Seed", 0f, 0f, 100f, ""),
-                dropdown("pinning", "Pinning", listOf("None", "Pin All", "Pin Horizontal", "Pin Vertical"), 0)
-            )
-        ),
-        EffectDefinition(
-            id = "ae_magic_bullet_looks",
-            name = "Magic Bullet Looks",
-            category = EffectCategory.AFTER_EFFECTS_PRO,
-            summary = "Master Magic Bullet Looks cinematic color pipeline strength & filmic highlight rolloff",
-            params = listOf(
-                p("strength", "Strength", 21.0f, 0f, 100f, "%")
-            )
-        ),
-        EffectDefinition(
-            id = "ae_looks_colorista",
-            name = "Looks: Colorista",
-            category = EffectCategory.AFTER_EFFECTS_PRO,
-            summary = "Magic Bullet Looks Colorista 3-Way Wheels, Shadows Lift RGB, Exposure, Saturation & Pop",
-            params = listOf(
-                p("strength", "Strength", 100f, 0f, 100f, "%"),
-                p("exposure", "Exposure", 0.00f, -3.0f, 3.0f, "EV"),
-                p("saturation", "Saturation", 100f, 0f, 200f, "%"),
-                p("shadowsLiftR", "Shadows (Lift) R", 1.00f, 0.50f, 1.50f, ""),
-                p("shadowsLiftG", "Shadows (Lift) G", 1.00f, 0.50f, 1.50f, ""),
-                p("shadowsLiftB", "Shadows (Lift) B", 1.00f, 0.50f, 1.50f, ""),
-                colorParam("shadowsColor", "Shadows Wheel Tint", 0xFF808080),
-                p("shadowsWeight", "Shadows Tint Mix", 0f, 0f, 100f, "%"),
-                colorParam("midtonesColor", "Midtones Wheel Tint", 0xFF808080),
-                p("midtonesWeight", "Midtones Tint Mix", 0f, 0f, 100f, "%"),
-                colorParam("highlightsColor", "Highlights Wheel Tint", 0xFF808080),
-                p("highlightsWeight", "Highlights Tint Mix", 0f, 0f, 100f, "%"),
-                p("contrast", "Contrast", 0f, -100f, 100f, "%"),
-                p("highlights", "Highlights", 0f, -100f, 100f, "%"),
-                p("shadows", "Shadows", 0f, -100f, 100f, "%"),
-                p("pop", "Pop / Clarity", 0f, 0f, 100f, "%")
-            )
-        ),
-        EffectDefinition(
-            id = "ae_looks_hue_sat",
-            name = "Looks: Hue/Saturation",
-            category = EffectCategory.AFTER_EFFECTS_PRO,
-            summary = "Magic Bullet Looks Hue/Saturation with Luma RGB Weights & 6-Band HSL",
-            params = listOf(
-                p("masterHue", "Hue", 0f, -180f, 180f, "°"),
-                p("saturation", "Saturation", 100f, 0f, 200f, "%"),
-                p("lumaWeightR", "Luma Weight R", 0.30f, 0f, 1.0f, ""),
-                p("lumaWeightG", "Luma Weight G", 0.59f, 0f, 1.0f, ""),
-                p("lumaWeightB", "Luma Weight B", 0.11f, 0f, 1.0f, ""),
-                p("masterLight", "Master Lightness", 0f, -100f, 100f, "%"),
-                p("redsSat", "Reds Saturation", 0f, -100f, 100f, "%"),
-                p("redsHue", "Reds Hue", 0f, -60f, 60f, "°"),
-                p("yellowsSat", "Yellows Saturation", 0f, -100f, 100f, "%"),
-                p("yellowsHue", "Yellows Hue", 0f, -60f, 60f, "°"),
-                p("greensSat", "Greens Saturation", 0f, -100f, 100f, "%"),
-                p("greensHue", "Greens Hue", 0f, -60f, 60f, "°"),
-                p("cyansSat", "Cyans Saturation", 0f, -100f, 100f, "%"),
-                p("cyansHue", "Cyans Hue", 0f, -60f, 60f, "°"),
-                p("bluesSat", "Blues Saturation", 0f, -100f, 100f, "%"),
-                p("bluesHue", "Blues Hue", 0f, -60f, 60f, "°"),
-                p("magentasSat", "Magentas Saturation", 0f, -100f, 100f, "%"),
-                p("magentasHue", "Magentas Hue", 0f, -60f, 60f, "°")
-            )
-        ),
-        EffectDefinition(
-            id = "ae_looks_ca",
-            name = "Looks: Chromatic Aberration",
-            category = EffectCategory.AFTER_EFFECTS_PRO,
-            summary = "Magic Bullet Looks optical Red/Cyan, Green/Magenta & Blue/Yellow lens chromatic fringing",
-            params = listOf(
-                p("redCyan", "Red / Cyan", -0.02f, -10f, 10f, ""),
-                p("greenMagenta", "Green / Magenta", -0.11f, -10f, 10f, ""),
-                p("blueYellow", "Blue / Yellow", -0.07f, -10f, 10f, ""),
-                p("falloff", "Radial Edge Falloff", 60f, 0f, 100f, "%"),
-                p("centerX", "Center X", 50f, 0f, 100f, "%"),
-                p("centerY", "Center Y", 50f, 0f, 100f, "%")
-            )
-        ),
-        EffectDefinition(
-            id = "ae_looks_haze_flare",
-            name = "Looks: Haze/Flare",
-            category = EffectCategory.AFTER_EFFECTS_PRO,
-            summary = "Magic Bullet Looks atmospheric bloom haze, reflection flare, matte box & warm tint",
-            params = listOf(
-                p("spillage", "Spillage", 42.9f, 0f, 100f, "%"),
-                p("softness", "Softness", 72.2f, 4f, 180f, "%"),
-                p("reach", "Reach", 47.4f, 0f, 100f, "%"),
-                p("exposure", "Exposure", 0.10f, -2.0f, 2.0f, "EV"),
-                p("reflectionExposure", "Reflection Exposure", -0.30f, -2.0f, 2.0f, "EV"),
-                toggle("reflectionOn", "Reflection", true),
-                p("matteBoxSize", "Matte Box Size", 50.0f, 0f, 100f, "%"),
-                p("shade", "Shade", 75.0f, 0f, 100f, "%"),
-                p("tintR", "Tint R", 1.00f, 0f, 1.0f, ""),
-                p("tintG", "Tint G", 0.73f, 0f, 1.0f, ""),
-                p("tintB", "Tint B", 0.63f, 0f, 1.0f, ""),
-                colorParam("flareColor", "Haze / Flare Color", 0xFFFFBAA1),
-                dropdown("blendMode", "Blend Mode", listOf("Screen", "Add"), 0)
-            )
-        ),
-        EffectDefinition(
-            id = "ae_looks_edge_softness",
-            name = "Looks: Edge Softness",
-            category = EffectCategory.AFTER_EFFECTS_PRO,
-            summary = "Magic Bullet Looks radial lens edge softening with Quality, Center X, Radius & Spread",
-            params = listOf(
-                p("blurAmount", "Blur Size", 3.00f, 0f, 60f, "px"),
-                p("quality", "Quality", 3f, 1f, 5f, ""),
-                p("centerX", "Center X", 0.00f, -1.0f, 1.0f, ""),
-                p("radius", "Radius", 1.03f, 0.10f, 2.50f, ""),
-                p("spread", "Spread", 0.25f, 0.01f, 1.50f, ""),
-                p("aspectRatio", "Aspect", 1.00f, 0.3f, 3.0f, "")
-            )
-        ),
-        EffectDefinition(
-            id = "ae_s_sharpen",
-            name = "S_Sharpen",
-            category = EffectCategory.AFTER_EFFECTS_PRO,
-            summary = "Boris FX Sapphire multi-scale detail sharpening with Luma/Chroma, RGB & Tiny-to-Large detail levels",
-            params = listOf(
-                p("amount", "Amp", 0.70f, 0f, 5.0f, ""),
-                p("threshold", "Edge Threshold", 0.09f, 0f, 1.0f, ""),
-                p("width", "Small Detail Size", 6.00f, 0.5f, 20.0f, "px"),
-                p("luma", "Luma", 1.00f, 0f, 3.0f, ""),
-                p("chroma", "Chroma", 1.00f, 0f, 3.0f, ""),
-                p("rgbR", "RGB Red", 1.00f, 0f, 2.5f, ""),
-                p("rgbG", "RGB Green", 1.00f, 0f, 2.5f, ""),
-                p("rgbB", "RGB Blue", 1.00f, 0f, 2.5f, ""),
-                p("detailTiny", "Detail Tiny", 1.00f, 0f, 3.0f, ""),
-                p("detailSmall", "Detail Small", 1.00f, 0f, 3.0f, ""),
-                p("detailMedium", "Detail Medium", 1.00f, 0f, 3.0f, ""),
-                p("detailLarge", "Detail Large", 1.00f, 0f, 3.0f, ""),
-                p("mixSource", "Mix With Source", 0f, 0f, 100f, "%")
-            )
-        ),
-        EffectDefinition(
-            id = "ae_bcc_unsharp_mask",
-            name = "BCC Unsharp Mask 3",
-            category = EffectCategory.AFTER_EFFECTS_PRO,
-            summary = "Boris FX Continuum multi-radius unsharp mask with Gain, Radius, Blur Type, Blend & Mix",
-            params = listOf(
-                p("gain", "Gain", 0.15f, 0f, 2.5f, ""),
-                p("radius", "Radius", 12.4f, 0.5f, 80.0f, "px"),
-                p("threshold", "Threshold", 0.00f, 0f, 1.0f, ""),
-                dropdown("blurType", "Blur", listOf("Box", "Gaussian", "Fast"), 0),
-                dropdown("blendMode", "Blend", listOf("Normal", "Screen", "Overlay", "Luminance"), 0),
-                p("mix", "Mix", 1.00f, 0f, 1.0f, "")
-            )
-        ),
-        EffectDefinition(
-            id = "ae_s_glow",
-            name = "S_Glow",
-            category = EffectCategory.AFTER_EFFECTS_PRO,
-            summary = "Boris FX Sapphire smooth optical glow with per-channel RGB width, Edge Mode & Subpixel",
-            params = listOf(
-                p("brightness", "Brightness", 0.93f, 0f, 5.0f, ""),
-                colorParam("glowColor", "Glow Color", 0xFFFFCE9E),
-                p("threshold", "Threshold", 0.49f, 0f, 1.0f, ""),
-                p("glowWidth", "Glow Width", 68f, 0f, 400f, "px"),
-                dropdown("combineMode", "Combine", listOf("Screen", "Add", "Normal"), 0),
-                dropdown("edgeMode", "Edge Mode", listOf("Reflect", "Clamp", "Transparent"), 0),
-                p("widthX", "Width X", 1.00f, 0.1f, 3.0f, ""),
-                p("widthY", "Width Y", 1.00f, 0.1f, 3.0f, ""),
-                p("widthR", "Width Red", 1.00f, 0.1f, 3.0f, ""),
-                p("widthG", "Width Green", 1.20f, 0.1f, 3.0f, ""),
-                p("widthB", "Width Blue", 1.40f, 0.1f, 3.0f, ""),
-                toggle("subpixel", "Subpixel", true),
-                p("subGlow", "Sub-Glow / Atmosphere", 0.28f, 0f, 2.0f, ""),
-                p("mixSource", "Mix With Source", 0f, 0f, 100f, "%")
-            )
-        ),
-        EffectDefinition(
-            id = "ae_hue_saturation",
-            name = "AE Hue/Saturation",
-            category = EffectCategory.AFTER_EFFECTS_PRO,
-            summary = "Adobe AE Hue/Saturation with Master Lightness, Colorize & custom Reds Range",
-            params = listOf(
-                dropdown("channelRange", "Channel Range", listOf("Master", "Reds", "Yellows", "Greens", "Cyans", "Blues", "Magentas"), 0),
-                p("masterHue", "Master Hue", 0f, -180f, 180f, "°"),
-                p("masterSat", "Master Saturation", 0f, -100f, 100f, "%"),
-                p("masterLight", "Master Lightness", 0.00f, -100f, 100f, "%"),
-                toggle("colorize", "Colorize", false),
-                p("redsRangeMin", "Reds Outer Low", 315f, 0f, 360f, "°"),
-                p("redsRangeCoreMin", "Reds Inner Low", 345f, 0f, 360f, "°"),
-                p("redsRangeCoreMax", "Reds Inner High", 15.0f, 0f, 360f, "°"),
-                p("redsRangeMax", "Reds Outer High", 45.0f, 0f, 360f, "°"),
-                p("colorizeHue", "Colorize Hue", 150f, 0f, 360f, "°"),
-                p("colorizeSat", "Colorize Saturation", 55f, 0f, 100f, "%"),
-                p("colorizeLight", "Colorize Lightness", 0f, -100f, 100f, "%")
-            )
-        ),
-        EffectDefinition(
-            id = "ae_text_explosion",
-            name = "Text Explosion",
-            category = EffectCategory.AFTER_EFFECTS_PRO,
-            secondaryCategories = setOf(EffectCategory.TEXT),
-            summary = "3D Per-Character, Per-Word & Shatter Fragment blast with physics, Z-depth & independent after-blast flicker",
-            params = listOf(
-                dropdown("mode", "Explosion Mode", listOf("Per-Character", "Per-Word", "Shatter Fragments"), 0),
-                p("progress", "Explosion Progress", 35f, 0f, 100f, "%"),
-                p("speed", "Speed", 1.4f, 0.1f, 5.0f, "x"),
-                p("distance", "Distance", 420f, 0f, 2000f, "px"),
-                p("originX", "Origin X", 0f, -500f, 500f, "px"),
-                p("originY", "Origin Y", 0f, -500f, 500f, "px"),
-                p("spreadAngle", "Spread Angle", 360f, 0f, 360f, "°"),
-                p("blastDirection", "Blast Direction", 0f, 0f, 360f, "°"),
-                p("zBlast", "3D Depth / Z-Blast", 320f, -1000f, 1000f, ""),
-                p("randomSeed", "Random Seed", 42f, 0f, 9999f, ""),
-                p("drag", "Deceleration / Drag", 55f, 0f, 100f, "%"),
-                p("gravity", "Gravity", 60f, -500f, 500f, ""),
-                p("spin3D", "Spin / 3D Tumble", 240f, 0f, 1080f, "°"),
-                p("turbulence", "Turbulence / Drift", 28f, 0f, 200f, ""),
-                p("scaleDecay", "Scale Decay", -25f, -100f, 200f, "%"),
-                p("fadeOutStart", "Fade Out Start", 72f, 0f, 100f, "%"),
-                toggle("flickerEnable", "After-Blast Flicker", true),
-                p("flickerStart", "Flicker Start Threshold", 25f, 0f, 100f, "%"),
-                p("flickerSpeed", "Flicker Speed", 22f, 1f, 60f, "Hz"),
-                p("flickerIntensity", "Flicker Intensity", 75f, 0f, 100f, "%"),
-                p("flickerRandomness", "Flicker Randomness", 85f, 0f, 100f, "%"),
-                toggle("motionBlurTrail", "Motion Blur / Echo Trail", false)
-            )
-        ),
+    // Category 2: Node Motion -> Controls (6 effects)
+    const val ID_NM_CTRL_3D_POINT = "nm_ctrl_3d_point"
+    const val ID_NM_CTRL_ANGLE = "nm_ctrl_angle"
+    const val ID_NM_CTRL_CHECKBOX = "nm_ctrl_checkbox"
+    const val ID_NM_CTRL_COLOR = "nm_ctrl_color"
+    const val ID_NM_CTRL_POINT = "nm_ctrl_point"
+    const val ID_NM_CTRL_SLIDER = "nm_ctrl_slider"
 
-        // ===================== 1. 3D =====================
-        EffectDefinition("flip_layer", "Flip Layer", EffectCategory.THREE_D, "3D X/Y/Z axis perspective rotation", listOf(
-            p("angleX", "Angle X", 0f, -360f, 360f, "°"),
-            p("angleY", "Angle Y", 25f, -360f, 360f, "°"),
-            p("axis", "Axis Tilt", 0f, -180f, 180f, "°")
-        )),
-        EffectDefinition("cube_3d", "Cube", EffectCategory.THREE_D, "Project layer onto a rotating 3D cube", listOf(
-            p("rotX", "Rotate X", 18f, -360f, 360f, "°"),
-            p("rotY", "Rotate Y", 30f, -360f, 360f, "°"),
-            p("depth", "Depth", 0.5f, 0.1f, 1.5f)
-        )),
-        EffectDefinition("sphere_3d", "Sphere", EffectCategory.THREE_D, "Wrap layer onto a shaded 3D sphere", listOf(
-            p("rotX", "Spin X", 0f, -360f, 360f, "°"),
-            p("rotY", "Spin Y", 20f, -360f, 360f, "°"),
-            p("light", "Spec Light", 0.5f, 0f, 1f)
-        )),
-        EffectDefinition("cylinder_3d", "Cylinder", EffectCategory.THREE_D, "Curve layer around a 3D cylinder", listOf(
-            p("radius", "Curvature", 0.65f, 0.1f, 1.5f),
-            p("rotY", "Rotate", 15f, -180f, 180f, "°")
-        )),
-        EffectDefinition("box_3d", "Box", EffectCategory.THREE_D, "3D beveled box perspective projection", listOf(
-            p("rotX", "Tilt X", 15f, -180f, 180f, "°"),
-            p("rotY", "Tilt Y", -25f, -180f, 180f, "°"),
-            p("thickness", "Depth", 24f, 4f, 80f, "px")
-        )),
-        EffectDefinition("viewer_360", "360° Viewer", EffectCategory.THREE_D, "Equirectangular 360° camera projection", listOf(
-            p("yaw", "Yaw", 0f, -180f, 180f, "°"),
-            p("pitch", "Pitch", 0f, -90f, 90f, "°"),
-            p("fov", "FOV", 90f, 40f, 150f, "°")
-        )),
-        EffectDefinition("reorient_360", "360° Reorient Sphere", EffectCategory.THREE_D, "Reorient spherical coordinates", listOf(
-            p("yaw", "Yaw Offset", 30f, -180f, 180f, "°"),
-            p("pitch", "Pitch Offset", 0f, -90f, 90f, "°"),
-            p("roll", "Roll", 0f, -180f, 180f, "°")
-        )),
-        EffectDefinition("extrude_3d", "Extrude", EffectCategory.THREE_D, "3D stacked depth extrusion for text & shapes", listOf(
-            p("depth", "Depth", 18f, 1f, 60f, "px"),
-            p("angle", "Angle", 135f, 0f, 360f, "°"),
-            p("shade", "Shading", 0.55f, 0f, 1f)
-        )),
-        EffectDefinition("page_curl", "Page Curl", EffectCategory.THREE_D, "3D page curl with highlight & curl radius", listOf(
-            p("progress", "Curl Progress", 0.35f, 0f, 1f),
-            p("radius", "Curl Radius", 0.25f, 0.05f, 0.6f),
-            p("light", "Lighting", 0.65f, 0f, 1f)
-        )),
+    // Category 2: Node Motion -> Color (12 effects — Batch 2)
+    const val ID_NM_CC_TOOLS = "nm_cc_tools"
+    const val ID_NM_BLACK_AND_WHITE = "nm_black_and_white"
+    const val ID_NM_BRIGHTNESS_CONTRAST = "nm_brightness_contrast"
+    const val ID_NM_COLORAMA = "nm_colorama"
+    const val ID_NM_CURVES = "nm_curves"
+    const val ID_NM_EXPOSURE = "nm_exposure"
+    const val ID_NM_HUE_SATURATION = "nm_hue_saturation"
+    const val ID_NM_HUE_SATURATION_2 = "nm_hue_saturation_2"
+    const val ID_NM_LEVELS = "nm_levels"
+    const val ID_NM_PSEUDO_COLOR = "nm_pseudo_color"
+    const val ID_NM_TINT = "nm_tint"
+    const val ID_NM_TRITONE = "nm_tritone"
 
-        // ===================== 2. BLUR =====================
-        EffectDefinition("gaussian_blur", "Gaussian Blur", EffectCategory.BLUR, "Smooth isotropic Gaussian blur", listOf(
-            p("strength", "Strength", 0.3f, 0f, 1f)
-        )),
-        EffectDefinition("box_blur", "Box Blur", EffectCategory.BLUR, "Fast uniform box convolution blur", listOf(
-            p("radius", "Radius", 8f, 0f, 35f, "px")
-        )),
-        EffectDefinition("motion_blur", "Motion Blur", EffectCategory.BLUR, "Velocity-based sub-frame motion blur synced with Graph Editor & 3D Camera", listOf(
-            p("tune", "Tune / Strength", 1.0f, 0f, 4.0f),
-            p("shutterAngle", "Shutter Angle", 180f, 0f, 360f, "°"),
-            toggle("posBlur", "Position Blur", true),
-            toggle("scaleBlur", "Scale (Zoom) Blur", true),
-            toggle("angleBlur", "Angle (2D/3D Rot) Blur", true),
-            toggle("mirrorEdges", "Mirror / Clamp Edges", true)
-        )),
-        EffectDefinition("directional_blur", "Directional Blur", EffectCategory.BLUR, "Linear smear along a custom angle", listOf(
-            p("strength", "Strength", 0.35f, 0f, 1f),
-            p("angle", "Angle", 0f, 0f, 360f, "°")
-        )),
-        EffectDefinition("zoom_blur", "Zoom Blur", EffectCategory.BLUR, "Radial zoom burst from center point", listOf(
-            p("strength", "Strength", 0.3f, 0f, 1f),
-            p("centerX", "Center X", 0f, -1f, 1f),
-            p("centerY", "Center Y", 0f, -1f, 1f)
-        )),
-        EffectDefinition("radial_blur", "Radial Blur", EffectCategory.BLUR, "Circular spin blur around center", listOf(
-            p("angle", "Spin Angle", 12f, 0f, 60f, "°")
-        )),
-        EffectDefinition("lens_blur", "Lens Blur", EffectCategory.BLUR, "Optical bokeh & highlight bloom", listOf(
-            p("radius", "Blur Radius", 10f, 0f, 30f, "px"),
-            p("bloom", "Highlight Bloom", 0.45f, 0f, 1f)
-        )),
-        EffectDefinition("sharpen", "Sharpen", EffectCategory.BLUR, "High-pass edge crispness boost", listOf(
-            p("strength", "Strength", 0.6f, 0f, 2f)
-        )),
-        EffectDefinition("inner_blur", "Inner Blur", EffectCategory.BLUR, "Softens alpha edges inward", listOf(
-            p("strength", "Strength", 0.4f, 0f, 1f)
-        )),
+    // Category 2: Node Motion -> Light (8 effects — Batch 2)
+    const val ID_NM_GLINT_2 = "nm_glint_2"
+    const val ID_NM_GLOW = "nm_glow"
+    const val ID_NM_GLOW_3 = "nm_glow_3"
+    const val ID_NM_LIGHT_RAYS = "nm_light_rays"
+    const val ID_NM_LIGHT_SWEEP = "nm_light_sweep"
+    const val ID_NM_OPTICAL_FLARES = "nm_optical_flares"
+    const val ID_NM_RAYS = "nm_rays"
+    const val ID_NM_SABER = "nm_saber"
 
-        // ===================== 3. COLOR & LIGHT =====================
-        EffectDefinition("exposure_gamma", "Exposure / Gamma", EffectCategory.COLOR_LIGHT, "Stops exposure, gamma & offset", listOf(
-            p("exposure", "Exposure", 0.4f, -2f, 2f, "EV"),
-            p("gamma", "Gamma", 1.0f, 0.2f, 2.5f),
-            p("offset", "Offset", 0f, -0.5f, 0.5f)
-        )),
-        EffectDefinition("brightness_contrast", "Brightness / Contrast", EffectCategory.COLOR_LIGHT, "Adjust luminance & dynamic contrast", listOf(
-            p("brightness", "Brightness", 0.05f, -1f, 1f),
-            p("contrast", "Contrast", 0.2f, -1f, 1.5f)
-        )),
-        EffectDefinition("hue_shift", "Hue Shift", EffectCategory.COLOR_LIGHT, "Rotate color wheel hue in degrees", listOf(
-            p("hue", "Hue Shift", 45f, -180f, 180f, "°")
-        )),
-        EffectDefinition("saturation_vibrance", "Saturation / Vibrance", EffectCategory.COLOR_LIGHT, "Boost or desaturate chroma", listOf(
-            p("saturation", "Saturation", 0.35f, -1f, 1.5f),
-            p("vibrance", "Vibrance", 0.2f, -1f, 1f)
-        )),
-        EffectDefinition("color_balance", "Color Balance", EffectCategory.COLOR_LIGHT, "Shift RGB shadow/mid/highlight tint", listOf(
-            p("red", "Red", 0.1f, -1f, 1f),
-            p("green", "Green", 0f, -1f, 1f),
-            p("blue", "Blue", -0.1f, -1f, 1f)
-        )),
-        EffectDefinition("color_temp", "Color Temperature", EffectCategory.COLOR_LIGHT, "Warm amber to cool cyan balance", listOf(
-            p("temp", "Temperature", 0.25f, -1f, 1f),
-            p("tint", "Green/Mag Tint", 0f, -1f, 1f)
-        )),
-        EffectDefinition("curves", "Curves", EffectCategory.COLOR_LIGHT, "Shadow, midtone & highlight tone curve", listOf(
-            p("shadows", "Shadows", 0f, -0.5f, 0.5f),
-            p("midtones", "Midtones", 0.15f, -0.5f, 0.5f),
-            p("highlights", "Highlights", 0.1f, -0.5f, 0.5f)
-        )),
-        EffectDefinition("lift_gamma_gain", "Lift / Gamma / Gain", EffectCategory.COLOR_LIGHT, "Cinema 3-way color grading wheels", listOf(
-            p("lift", "Lift", 0f, -0.5f, 0.5f),
-            p("gamma", "Gamma", 1f, 0.3f, 2.2f),
-            p("gain", "Gain", 1.15f, 0.2f, 2.2f)
-        )),
-        EffectDefinition("colorize", "Colorize", EffectCategory.COLOR_LIGHT, "Monochrome recolor preserving luminance", listOf(
-            colorParam("color", "Target Color"),
-            p("mix", "Amount", 0.85f, 0f, 1f)
-        )),
-        EffectDefinition("tint", "Tint", EffectCategory.COLOR_LIGHT, "Blend a color wash over the layer", listOf(
-            colorParam("color", "Tint Color"),
-            p("amount", "Amount", 0.45f, 0f, 1f)
-        )),
-        EffectDefinition("replace_color", "Replace Color", EffectCategory.COLOR_LIGHT, "Swap hue range with target color", listOf(
-            colorParam("color", "New Color"),
-            p("sourceHue", "Source Hue", 140f, 0f, 360f, "°"),
-            p("threshold", "Threshold", 0.25f, 0.05f, 0.8f)
-        )),
-        EffectDefinition("glow", "Glow", EffectCategory.COLOR_LIGHT, "Luminous bloom aura around highlights", listOf(
-            p("radius", "Radius", 16f, 0f, 40f, "px"),
-            p("intensity", "Intensity", 0.8f, 0f, 2f),
-            colorParam("color", "Glow Color")
-        )),
-        EffectDefinition("rays", "Rays", EffectCategory.COLOR_LIGHT, "Volumetric radial light beams", listOf(
-            p("length", "Length", 0.45f, 0.05f, 1f),
-            p("intensity", "Intensity", 0.7f, 0f, 2f),
-            p("centerX", "Source X", 0f, -1f, 1f),
-            p("centerY", "Source Y", -0.3f, -1f, 1f)
-        )),
-        EffectDefinition("vignette", "Vignette", EffectCategory.COLOR_LIGHT, "Darkened cinematic corner falloff", listOf(
-            p("size", "Size", 0.7f, 0.2f, 1.3f),
-            p("strength", "Strength", 0.65f, 0f, 1f)
-        )),
-        EffectDefinition("highlight_shadow", "Highlight & Shadow", EffectCategory.COLOR_LIGHT, "Recover highlights & lift shadows", listOf(
-            p("highlights", "Highlights", 0.2f, -1f, 1f),
-            p("shadows", "Shadows", 0.25f, -1f, 1f)
-        )),
-        EffectDefinition("posterize", "Posterize", EffectCategory.COLOR_LIGHT, "Quantize color into flat stepped bands", listOf(
-            p("levels", "Levels", 5f, 2f, 16f)
-        )),
-        EffectDefinition("threshold", "Threshold", EffectCategory.COLOR_LIGHT, "High-contrast 2-tone luminance cutoff", listOf(
-            p("cutoff", "Threshold", 0.5f, 0f, 1f)
-        )),
-        EffectDefinition("invert", "Invert", EffectCategory.COLOR_LIGHT, "Invert RGB color channels", listOf(
-            p("amount", "Amount", 1f, 0f, 1f)
-        )),
-        EffectDefinition("channel_remap", "Channel Remap (RGB)", EffectCategory.COLOR_LIGHT, "Swap or isolate R, G, B channels", listOf(
-            p("rMap", "Red Src (0R 1G 2B)", 2f, 0f, 2f),
-            p("gMap", "Green Src (0R 1G 2B)", 1f, 0f, 2f),
-            p("bMap", "Blue Src (0R 1G 2B)", 0f, 0f, 2f)
-        )),
+    // Category 2: Node Motion -> Texture (10 effects — Batch 2)
+    const val ID_NM_BURN_FILM = "nm_burn_film"
+    const val ID_NM_FLICKER = "nm_flicker"
+    const val ID_NM_FRACTAL_NOISE = "nm_fractal_noise"
+    const val ID_NM_GRAIN_STATIC = "nm_grain_static"
+    const val ID_NM_SCAN_LINES = "nm_scan_lines"
+    const val ID_NM_TEXTURE_CELLS = "nm_texture_cells"
+    const val ID_NM_TEXTURE_FLUX = "nm_texture_flux"
+    const val ID_NM_TEXTURE_LOOPS = "nm_texture_loops"
+    const val ID_NM_TEXTURE_PLASMA = "nm_texture_plasma"
+    const val ID_NM_TURBULENT_NOISE = "nm_turbulent_noise"
 
-        // ===================== 4. DISTORTION / WARP =====================
-        EffectDefinition("tiles", "Tiles", EffectCategory.DISTORTION, "Tile crop with seamless Mirror toggle", listOf(
-            p("crop", "Crop / Scale", 1.0f, 0.25f, 3.0f),
-            p("offset", "Offset", 0f, -2f, 2f),
-            toggle("mirror", "Mirror Edges", true)
-        )),
-        EffectDefinition("turbulent_displace", "Turbulent Displace", EffectCategory.DISTORTION, "Organic noise-driven liquid warp", listOf(
-            p("strength", "Strength", 0.25f, 0f, 1f),
-            p("scale", "Scale", 1.2f, 0.2f, 4f),
-            p("evolution", "Evolution", 0f, 0f, 20f)
-        )),
-        EffectDefinition("wave_warp", "Wave Warp", EffectCategory.DISTORTION, "Sinusoidal traveling wave distortion", listOf(
-            p("phase", "Phase", 0f, 0f, 20f),
-            p("spacing", "Spacing", 20f, 4f, 60f),
-            p("magnitude", "Magnitude", 14f, 0f, 60f, "px"),
-            p("angle", "Angle", 0f, 0f, 360f, "°")
-        )),
-        EffectDefinition("pinch_bulge", "Pinch / Bulge", EffectCategory.DISTORTION, "Convex bulge or concave pinch lens", listOf(
-            p("strength", "Strength", 0.45f, -1f, 1f),
-            p("radius", "Radius", 0.65f, 0.1f, 1.2f)
-        )),
-        EffectDefinition("spherize", "Spherize", EffectCategory.DISTORTION, "Fisheye spherical magnification", listOf(
-            p("strength", "Strength", 0.55f, -1f, 1f)
-        )),
-        EffectDefinition("swirl", "Swirl / Twirl", EffectCategory.DISTORTION, "Vortex spiral twist around center", listOf(
-            p("strength", "Twist", 0.6f, -2f, 2f),
-            p("radius", "Radius", 0.75f, 0.1f, 1.2f)
-        )),
-        EffectDefinition("bend", "Bend", EffectCategory.DISTORTION, "Arc-bend the layer vertically or horizontally", listOf(
-            p("angle", "Bend Angle", 35f, -120f, 120f, "°")
-        )),
-        EffectDefinition("circular_ripple", "Circular Ripple", EffectCategory.DISTORTION, "Concentric water drop ripples", listOf(
-            p("frequency", "Frequency", 12f, 2f, 40f),
-            p("strength", "Strength", 0.25f, 0f, 1f),
-            p("phase", "Phase", 0f, 0f, 20f)
-        )),
-        EffectDefinition("displacement_map", "Displacement Map", EffectCategory.DISTORTION, "Procedural luminance map displacement", listOf(
-            p("offsetX", "Offset X", 16f, -60f, 60f, "px"),
-            p("offsetY", "Offset Y", 12f, -60f, 60f, "px")
-        )),
-        EffectDefinition("bump_map", "Bump Map", EffectCategory.DISTORTION, "Embossed directional light relief", listOf(
-            p("height", "Height", 0.6f, 0f, 2f),
-            p("angle", "Light Angle", 45f, 0f, 360f, "°")
-        )),
-        EffectDefinition("polar_coords", "Polar Coordinates", EffectCategory.DISTORTION, "Cartesian to polar circular warp", listOf(
-            p("amount", "Amount", 0.7f, 0f, 1f)
-        )),
-        EffectDefinition("pinch_stretch", "Pinch / Stretch", EffectCategory.DISTORTION, "Anamorphic X/Y axis stretch warp", listOf(
-            p("amount", "Stretch", 0.35f, -1f, 1f),
-            p("angle", "Angle", 0f, 0f, 180f, "°")
-        )),
-        EffectDefinition("pixelate", "Pixelate", EffectCategory.DISTORTION, "Retro coarse pixel block quantization", listOf(
-            p("size", "Pixel Size", 10f, 1f, 48f, "px")
-        )),
-        EffectDefinition("mosaic", "Mosaic", EffectCategory.DISTORTION, "Stained-tile mosaic cells with grout", listOf(
-            p("cells", "Tile Count", 16f, 4f, 48f),
-            p("grout", "Border", 0.15f, 0f, 0.4f)
-        )),
-        EffectDefinition("squeeze", "Squeeze", EffectCategory.DISTORTION, "Waist squeeze / barrel distortion", listOf(
-            p("strength", "Strength", 0.4f, -1f, 1f)
-        )),
+    // Category 2: Node Motion -> Distort (22 effects — Batch 3)
+    const val ID_NM_CYLINDER = "nm_cylinder"
+    const val ID_NM_DISPLACEMENT_MAP = "nm_displacement_map"
+    const val ID_NM_DISTORT_RGB = "nm_distort_rgb"
+    const val ID_NM_HEATWAVE = "nm_heatwave"
+    const val ID_NM_LENS = "nm_lens"
+    const val ID_NM_MESH_WARP = "nm_mesh_warp"
+    const val ID_NM_MIRROR = "nm_mirror"
+    const val ID_NM_OFFSET = "nm_offset"
+    const val ID_NM_OPTICS_COMPENSATION = "nm_optics_compensation"
+    const val ID_NM_PAGE_TURN = "nm_page_turn"
+    const val ID_NM_POLAR_COORDINATES = "nm_polar_coordinates"
+    const val ID_NM_PUPPET = "nm_puppet"
+    const val ID_NM_SLANT = "nm_slant"
+    const val ID_NM_SMEAR = "nm_smear"
+    const val ID_NM_TRANSFORM = "nm_transform"
+    const val ID_NM_TURBULENT_DISPLACE = "nm_turbulent_displace"
+    const val ID_NM_TWIRL = "nm_twirl"
+    const val ID_NM_WARP = "nm_warp"
+    const val ID_NM_WARP_CHROMA = "nm_warp_chroma"
+    const val ID_NM_WARP_PUDDLE = "nm_warp_puddle"
+    const val ID_NM_WARP_WAVES_2 = "nm_warp_waves_2"
+    const val ID_NM_WAVE_WARP = "nm_wave_warp"
 
-        // ===================== 5. DRAWING & EDGE =====================
-        EffectDefinition(
-            id = "electric_edge_saber",
-            name = "Electric Edge (Saber)",
-            category = EffectCategory.DRAWING_EDGE,
-            summary = "After Effects Saber-grade white-hot electric core, 4-octave exponential plasma bloom, contour draw-on tracing, dual distortion & wind physics",
-            params = listOf(
-                dropdown(
-                    "preset",
-                    "Preset",
-                    listOf(
-                        "Electric",
-                        "Arc Reactor (Cyan)",
-                        "Fire",
-                        "Solar (Gold/Orange)",
-                        "Energize (Purple)",
-                        "Plasma",
-                        "Neon",
-                        "Portal",
-                        "Ghost"
-                    ),
-                    0
-                ),
-                colorParam("glowColor", "Glow Color", 0xFF38BDF8),
-                p("coreSize", "Core Size", 2.4f, 0.2f, 20.0f, ""),
-                p("glowIntensity", "Glow Intensity", 128f, 0f, 200f, "%"),
-                p("glowSpread", "Glow Spread", 0.58f, 0.05f, 2.0f, ""),
-                p("glowBias", "Glow Bias", 0.72f, 0.05f, 2.0f, ""),
-                p("startOffset", "Start Offset", 0f, 0f, 100f, "%"),
-                p("endOffset", "End Offset", 100f, 0f, 100f, "%"),
-                p("startSize", "Start Size", 100f, 5f, 200f, "%"),
-                p("endSize", "End Size", 100f, 5f, 200f, "%"),
-                p("maskEvolution", "Mask Evolution", 0f, 0f, 360f, "°"),
-                dropdown("distortionType", "Distortion Type", listOf("Energy", "Fluid", "Smoke"), 0),
-                p("coreDistortion", "Core Distortion", 52f, 0f, 100f, "%"),
-                p("noiseScale", "Noise Scale", 2.1f, 0.1f, 5.0f, ""),
-                p("noiseSpeed", "Noise Speed", 4.2f, 0f, 10.0f, ""),
-                p("glowDistortion", "Glow Distortion", 48f, 0f, 100f, "%"),
-                p("windSpeed", "Wind Speed", 0.9f, -5.0f, 5.0f, ""),
-                p("windDirection", "Wind Direction", 270f, 0f, 360f, "°"),
-                p("flickerIntensity", "Flicker Intensity", 38f, 0f, 100f, "%"),
-                p("flickerSpeed", "Flicker Speed", 16f, 0f, 30f, "Hz"),
-                dropdown("compositeMode", "Composite Mode", listOf("Transparent", "Add", "Screen"), 0)
-            )
-        ),
-        EffectDefinition("drawing_progress", "Drawing Progress", EffectCategory.DRAWING_EDGE, "Animated start/end vector stroke reveal", listOf(
-            p("start", "Start", 0f, 0f, 1f),
-            p("end", "End", 0.75f, 0f, 1f),
-            p("phase", "Phase", 0f, 0f, 1f)
-        )),
-        EffectDefinition("glow_scan", "Glow Scan", EffectCategory.DRAWING_EDGE, "Luminous laser sweep line across edges", listOf(
-            p("progress", "Progress", 0.5f, 0f, 1f),
-            p("width", "Band Width", 0.18f, 0.04f, 0.5f),
-            colorParam("color", "Scan Color")
-        )),
-        EffectDefinition("find_edges", "Find Edges", EffectCategory.DRAWING_EDGE, "Sobel gradient edge detector", listOf(
-            p("strength", "Strength", 1.0f, 0.2f, 2.5f),
-            toggle("invert", "Invert Paper", false)
-        )),
-        EffectDefinition("contour", "Contour", EffectCategory.DRAWING_EDGE, "Topographic iso-contour line art", listOf(
-            p("bands", "Bands", 6f, 2f, 16f),
-            colorParam("color", "Line Color")
-        )),
-        EffectDefinition("halftone", "Halftone", EffectCategory.DRAWING_EDGE, "Comic print dot matrix screen", listOf(
-            p("dotSize", "Dot Spacing", 8f, 3f, 24f, "px"),
-            p("contrast", "Contrast", 1.1f, 0.5f, 2f)
-        )),
-        EffectDefinition("rough_edges", "Rough Edges", EffectCategory.DRAWING_EDGE, "Organic distressed torn edge erosion", listOf(
-            p("scale", "Scale", 12f, 2f, 40f),
-            p("intensity", "Intensity", 0.45f, 0f, 1f)
-        )),
-        EffectDefinition("electric_edges", "Electric Edges", EffectCategory.DRAWING_EDGE, "Animated neon lightning edge outline", listOf(
-            p("intensity", "Intensity", 0.9f, 0f, 2f),
-            p("seed", "Seed", 1f, 0f, 20f),
-            colorParam("color", "Arc Color")
-        )),
+    // Category 2: Node Motion -> Stylize (21 effects — Batch 3)
+    const val ID_NM_BEVEL_ALPHA = "nm_bevel_alpha"
+    const val ID_NM_BLOBBYLIZE = "nm_blobbylize"
+    const val ID_NM_CARTOON = "nm_cartoon"
+    const val ID_NM_DROP_SHADOW = "nm_drop_shadow"
+    const val ID_NM_DROP_SHADOW_2 = "nm_drop_shadow_2"
+    const val ID_NM_DROP_SHADOW_3 = "nm_drop_shadow_3"
+    const val ID_NM_EMBOSS_SHINY = "nm_emboss_shiny"
+    const val ID_NM_FIND_EDGES = "nm_find_edges"
+    const val ID_NM_FIND_EDGES_2 = "nm_find_edges_2"
+    const val ID_NM_GLASS = "nm_glass"
+    const val ID_NM_GROW_BOUNDS = "nm_grow_bounds"
+    const val ID_NM_HALFTONE = "nm_halftone"
+    const val ID_NM_HALFTONE_2 = "nm_halftone_2"
+    const val ID_NM_LAYER_STYLES = "nm_layer_styles"
+    const val ID_NM_MOSAIC = "nm_mosaic"
+    const val ID_NM_MOTION_TILE = "nm_motion_tile"
+    const val ID_NM_PIXEL_SORT = "nm_pixel_sort"
+    const val ID_NM_REPETILE = "nm_repetile"
+    const val ID_NM_ROUGHEN_EDGES = "nm_roughen_edges"
+    const val ID_NM_THRESHOLD = "nm_threshold"
+    const val ID_NM_VIGNETTE_2 = "nm_vignette_2"
 
-        // ===================== 6. MATTE / MASK / KEY =====================
-        EffectDefinition("chroma_key", "Chroma Key", EffectCategory.MATTE_MASK_KEY, "Color key removal with threshold & feather", listOf(
-            colorParam("color", "Key Color"),
-            p("threshold", "Threshold", 0.28f, 0.02f, 0.8f),
-            p("feather", "Feather", 0.15f, 0f, 0.5f)
-        )),
-        EffectDefinition("luma_key", "Luma Key", EffectCategory.MATTE_MASK_KEY, "Key out dark or bright luminance ranges", listOf(
-            p("low", "Low Cut", 0.15f, 0f, 1f),
-            p("high", "High Cut", 1.0f, 0f, 1f),
-            p("feather", "Feather", 0.1f, 0f, 0.4f)
-        )),
-        EffectDefinition("wipe", "Wipe", EffectCategory.MATTE_MASK_KEY, "Directional reveal wipe with soft edge", listOf(
-            p("start", "Start", 0f, 0f, 1f),
-            p("end", "End", 0.7f, 0f, 1f),
-            p("feather", "Feather", 0.08f, 0f, 0.4f)
-        )),
-        EffectDefinition("linear_wipe", "Linear Wipe", EffectCategory.MATTE_MASK_KEY, "Angled linear matte cut", listOf(
-            p("progress", "Progress", 0.5f, 0f, 1f),
-            p("angle", "Angle", 45f, 0f, 360f, "°"),
-            p("feather", "Feather", 0.1f, 0f, 0.4f)
-        )),
-        EffectDefinition("radial_wipe", "Radial Wipe", EffectCategory.MATTE_MASK_KEY, "Clock-sweep angular reveal", listOf(
-            p("progress", "Progress", 0.65f, 0f, 1f),
-            p("startAngle", "Start Angle", -90f, -180f, 180f, "°"),
-            p("feather", "Feather", 0.05f, 0f, 0.3f)
-        )),
-        EffectDefinition("vignette_mask", "Vignette Mask", EffectCategory.MATTE_MASK_KEY, "Elliptical alpha feather mask", listOf(
-            p("size", "Radius", 0.75f, 0.1f, 1.2f),
-            p("feather", "Feather", 0.3f, 0.02f, 0.8f)
-        )),
-        EffectDefinition("crop", "Crop", EffectCategory.MATTE_MASK_KEY, "Trim Left, Right, Top & Bottom edges", listOf(
-            p("left", "Left", 0f, 0f, 0.49f),
-            p("right", "Right", 0f, 0f, 0.49f),
-            p("top", "Top", 0f, 0f, 0.49f),
-            p("bottom", "Bottom", 0f, 0f, 0.49f)
-        )),
-        EffectDefinition("feather", "Feather", EffectCategory.MATTE_MASK_KEY, "Soften layer perimeter opacity", listOf(
-            p("amount", "Feather", 0.18f, 0f, 0.5f)
-        )),
-        EffectDefinition("block_dissolve", "Block Dissolve", EffectCategory.MATTE_MASK_KEY, "Digital block grid alpha dissolve", listOf(
-            p("progress", "Dissolve", 0.35f, 0f, 1f),
-            p("blockSize", "Block Size", 16f, 4f, 48f, "px")
-        )),
+    // Category 2: Node Motion -> Generate (16 effects — Batch 3)
+    const val ID_NM_4_COLOR_GRADIENT = "nm_4_color_gradient"
+    const val ID_NM_AUDIO_SPECTRUM = "nm_audio_spectrum"
+    const val ID_NM_AUDIO_WAVEFORM = "nm_audio_waveform"
+    const val ID_NM_BALL_ACTION = "nm_ball_action"
+    const val ID_NM_CHECKERBOARD = "nm_checkerboard"
+    const val ID_NM_FILL = "nm_fill"
+    const val ID_NM_GRADIENT = "nm_gradient"
+    const val ID_NM_GRADIENT_RAMP = "nm_gradient_ramp"
+    const val ID_NM_GRID = "nm_grid"
+    const val ID_NM_GRID_2 = "nm_grid_2"
+    const val ID_NM_NUMBERS = "nm_numbers"
+    const val ID_NM_PARTICULAR = "nm_particular"
+    const val ID_NM_SCRIBBLE = "nm_scribble"
+    const val ID_NM_SHATTER = "nm_shatter"
+    const val ID_NM_STROKE = "nm_stroke"
+    const val ID_NM_VEGAS = "nm_vegas"
 
-        // ===================== 7. MOVE & TRANSFORM =====================
-        EffectDefinition("oscillate", "Oscillate", EffectCategory.MOVE_TRANSFORM, "Harmonic back-and-forth motion", listOf(
-            p("angle", "Angle", 45f, 0f, 360f, "°"),
-            p("frequency", "Frequency", 2.0f, 0.1f, 16f, "Hz"),
-            p("magnitude", "Magnitude", 28f, 0f, 200f, "px")
-        )),
-        EffectDefinition("swing", "Swing", EffectCategory.MOVE_TRANSFORM, "Pendulum rotational swing", listOf(
-            p("frequency", "Frequency", 1.5f, 0.1f, 10f, "Hz"),
-            p("angle1", "Angle 1", -20f, -180f, 180f, "°"),
-            p("angle2", "Angle 2", 20f, -180f, 180f, "°")
-        )),
-        EffectDefinition("auto_shake", "Auto-Shake", EffectCategory.MOVE_TRANSFORM, "Organic procedural camera/layer shake", listOf(
-            p("magnitude", "Magnitude", 24f, 0f, 180f, "px"),
-            p("speed", "Speed", 6f, 0.5f, 25f),
-            p("evolution", "Evolution", 0f, 0f, 20f)
-        )),
-        EffectDefinition("random_jitter", "Random Jitter", EffectCategory.MOVE_TRANSFORM, "High-energy stepped position & rotation jitter", listOf(
-            p("magnitude", "Magnitude", 16f, 0f, 120f, "px"),
-            p("frequency", "Frequency", 12f, 1f, 30f, "Hz")
-        )),
-        EffectDefinition("pulse_size", "Pulse Size", EffectCategory.MOVE_TRANSFORM, "Rhythmic beat-pulse scaling", listOf(
-            p("frequency", "Frequency", 2.0f, 0.2f, 12f, "Hz"),
-            p("shrink", "Min Scale", 0.9f, 0.3f, 1.2f),
-            p("grow", "Max Scale", 1.15f, 0.8f, 2.0f)
-        )),
-        EffectDefinition("spin", "Spin", EffectCategory.MOVE_TRANSFORM, "Continuous constant angular velocity", listOf(
-            p("speed", "Speed (rev/s)", 0.5f, -5f, 5f)
-        )),
-        EffectDefinition("follow_path", "Follow Path", EffectCategory.MOVE_TRANSFORM, "Orbit / figure-8 motion path with auto-orient", listOf(
-            p("progress", "Progress", 0f, 0f, 4f),
-            p("radiusX", "Radius X", 120f, 0f, 400f, "px"),
-            p("radiusY", "Radius Y", 80f, 0f, 400f, "px"),
-            toggle("autoOrient", "Auto Orient", true)
-        )),
+    // Category 2: Node Motion -> Channel (15 effects — Batch 3)
+    const val ID_NM_AUTO_MATTE = "nm_auto_matte"
+    const val ID_NM_COMPOSITE = "nm_composite"
+    const val ID_NM_INVERT = "nm_invert"
+    const val ID_NM_LINEAR_COLOR_KEY = "nm_linear_color_key"
+    const val ID_NM_LINEAR_COLOR_KEY_2 = "nm_linear_color_key_2"
+    const val ID_NM_LUMA_KEY = "nm_luma_key"
+    const val ID_NM_MATTE_CHOKER = "nm_matte_choker"
+    const val ID_NM_MINIMAX = "nm_minimax"
+    const val ID_NM_PAINT = "nm_paint"
+    const val ID_NM_SET_CHANNELS = "nm_set_channels"
+    const val ID_NM_SET_MATTE = "nm_set_matte"
+    const val ID_NM_SHIFT_CHANNELS = "nm_shift_channels"
+    const val ID_NM_SOLID_COMPOSITE = "nm_solid_composite"
+    const val ID_NM_TWO_WAY_KEY = "nm_two_way_key"
+    const val ID_NM_UNMULT = "nm_unmult"
 
-        // ===================== 8. OPACITY / VISIBILITY =====================
-        EffectDefinition("blink", "Blink", EffectCategory.OPACITY_VISIBILITY, "Strobe visibility toggle at frequency", listOf(
-            p("frequency", "Frequency", 4f, 0.5f, 20f, "Hz")
-        )),
-        EffectDefinition("fade_in_out", "Fade In / Fade Out", EffectCategory.OPACITY_VISIBILITY, "Automatic start & end opacity ramp", listOf(
-            p("inSec", "Fade In", 0.5f, 0f, 3f, "s"),
-            p("outSec", "Fade Out", 0.5f, 0f, 3f, "s")
-        )),
-        EffectDefinition("dissolve", "Dissolve", EffectCategory.OPACITY_VISIBILITY, "Speckled stochastic pixel fade", listOf(
-            p("amount", "Dissolve", 0.35f, 0f, 1f)
-        )),
+    // Category 2: Node Motion -> Transition (15 effects — Batch 3)
+    const val ID_NM_CARD_WIPE = "nm_card_wipe"
+    const val ID_NM_CROSS_GLITCH = "nm_cross_glitch"
+    const val ID_NM_GRADIENT_WIPE = "nm_gradient_wipe"
+    const val ID_NM_JAWS = "nm_jaws"
+    const val ID_NM_LINEAR_WIPE = "nm_linear_wipe"
+    const val ID_NM_RADIAL_WIPE = "nm_radial_wipe"
+    const val ID_NM_RIPPLE_DISSOLVE = "nm_ripple_dissolve"
+    const val ID_NM_SCALE_WIPE = "nm_scale_wipe"
+    const val ID_NM_SWISH_PAN = "nm_swish_pan"
+    const val ID_NM_VENETIAN_BLINDS = "nm_venetian_blinds"
+    const val ID_NM_WIPE_CIRCLE = "nm_wipe_circle"
+    const val ID_NM_WIPE_PLASMA = "nm_wipe_plasma"
+    const val ID_NM_WIPE_RINGS = "nm_wipe_rings"
+    const val ID_NM_WIPE_STRIPES = "nm_wipe_stripes"
+    const val ID_NM_WIPE_WEDGE = "nm_wipe_wedge"
 
-        // ===================== 9. PROCEDURAL =====================
-        EffectDefinition(
-            id = "pro_texture_cells",
-            name = "Texture Cells",
-            category = EffectCategory.PROCEDURAL,
-            summary = "Animated Voronoi cellular mosaic with rotating centers, shift, colors, invert & combine modes",
-            params = listOf(
-                p("frequency", "Frequency", 16.00f, 0.5f, 80f),
-                p("freqRelX", "Frequency Rel X", 1.00f, 0.1f, 5.0f),
-                p("seed", "Seed", 0.23f, 0f, 10f),
-                p("rotateCenters", "Rotate Centers", 0f, -360f, 360f, "°"),
-                p("rotateSpeed", "Rotate Speed", -90f, -360f, 360f, "°/s"),
-                p("shiftX", "Shift X", 0.00f, -2f, 2f),
-                p("shiftY", "Shift Y", 0.00f, -2f, 2f),
-                p("brightness1", "Brightness1", 1.000f, 0f, 4f),
-                colorParam("color1", "Color1", 0xFFFFFFFF),
-                colorParam("color0", "Color0", 0xFF000000),
-                p("offset0", "Offset0", 0.00f, -1f, 1f),
-                toggle("invert", "Invert", false),
-                dropdown("combine", "Combine", listOf("Texture Only", "Add", "Screen", "Multiply", "Overlay"), 0)
-            ),
-            secondaryCategories = setOf(EffectCategory.AFTER_EFFECTS_PRO)
-        ),
-        EffectDefinition(
-            id = "pro_texture_flux",
-            name = "Texture Flux",
-            category = EffectCategory.PROCEDURAL,
-            summary = "Organic bubbling & morphing domain-warped liquid texture flux with directional warp controls",
-            params = listOf(
-                p("frequency", "Frequency", 4.00f, 0.2f, 30f),
-                p("freqRelX", "Frequency Rel X", 1.00f, 0.1f, 5.0f),
-                p("octaves", "Octaves", 2f, 1f, 8f),
-                p("seed", "Seed", 0.23f, 0f, 10f),
-                p("shiftX", "Shift X", 0.00f, -2f, 2f),
-                p("shiftY", "Shift Y", 0.00f, -2f, 2f),
-                p("bubbleAmount", "Bubble Amount", 1.00f, 0f, 3f),
-                p("bubbleSmooth", "Bubble Smooth", 60.0f, 0f, 100f),
-                p("rotateWarpDir", "Rotate Warp Dir", 0f, -360f, 360f, "°"),
-                p("morphSpeed", "Morph Speed", 0.300f, -5f, 5f),
-                p("morphX", "Morph X", 0.000f, -2f, 2f),
-                p("morphY", "Morph Y", 1.000f, -2f, 2f),
-                p("brightness1", "Brightness1", 1.000f, 0f, 4f),
-                colorParam("color1", "Color1", 0xFFFFFFFF),
-                colorParam("color0", "Color0", 0xFF000000),
-                p("offset0", "Offset0", 0.00f, -1f, 1f),
-                dropdown("combine", "Combine", listOf("Texture Only", "Add", "Screen", "Multiply", "Overlay"), 0)
-            ),
-            secondaryCategories = setOf(EffectCategory.AFTER_EFFECTS_PRO)
-        ),
-        EffectDefinition(
-            id = "pro_texture_loops",
-            name = "Texture Loops",
-            category = EffectCategory.PROCEDURAL,
-            summary = "Topographic flowing concentric contour loops with 3 independent harmonic loop layers & Diff/Add/Max",
-            params = listOf(
-                p("frequency", "Frequency", 3.00f, 0.2f, 25f),
-                p("freqRelX", "Frequency Rel X", 1.00f, 0.1f, 5.0f),
-                p("loopFreq", "Loop Freq", 4.00f, 0.5f, 25f),
-                p("phaseStart", "Phase Start", 0.000f, -10f, 10f),
-                p("phaseSpeed", "Phase Speed", 0.100f, -5f, 5f),
-                p("seed", "Seed", 1.00f, 0f, 10f),
-                p("thickness", "Thickness", 0.100f, 0.01f, 1.0f),
-                p("softness", "Softness", 0.200f, 0.01f, 1.0f),
-                p("smooth", "Smooth", 0.00f, 0f, 10f),
-                p("shiftX", "Shift X", 0.00f, -2f, 2f),
-                p("shiftY", "Shift Y", 0.00f, -2f, 2f),
-                p("brightness1", "Brightness1", 1.000f, 0f, 4f),
-                colorParam("color1", "Color1", 0xFFFFFFFF),
-                colorParam("color0", "Color0", 0xFF000000),
-                p("offset0", "Offset0", 0.00f, -1f, 1f),
-                p("loops1Freq", "Loops1 Freq", 1.00f, 0f, 10f),
-                p("loops1Thick", "Loops1 Thick", 1.00f, 0f, 2f),
-                p("loops1Bright", "Loops1 Bright", 1.00f, 0f, 3f),
-                colorParam("loops1Color", "Loops1 Color", 0xFFFFFFFF),
-                p("loops2Freq", "Loops2 Freq", 2.00f, 0f, 10f),
-                p("loops2Thick", "Loops2 Thick", 0.75f, 0f, 2f),
-                p("loops2Bright", "Loops2 Bright", 0.00f, 0f, 3f),
-                colorParam("loops2Color", "Loops2 Color", 0xFF00E676),
-                p("loops3Freq", "Loops3 Freq", 4.00f, 0f, 10f),
-                p("loops3Thick", "Loops3 Thick", 0.50f, 0f, 2f),
-                p("loops3Bright", "Loops3 Bright", 0.00f, 0f, 3f),
-                colorParam("loops3Color", "Loops3 Color", 0xFF38BDF8),
-                toggle("invert", "Invert", false),
-                dropdown("combineLoops", "Combine Loops", listOf("Diff", "Add", "Max"), 0),
-                dropdown("combine", "Combine", listOf("Texture Only", "Add", "Screen", "Multiply", "Overlay"), 0)
-            ),
-            secondaryCategories = setOf(EffectCategory.AFTER_EFFECTS_PRO)
-        ),
-        EffectDefinition(
-            id = "pro_texture_plasma",
-            name = "Texture Plasma",
-            category = EffectCategory.PROCEDURAL,
-            summary = "Electric layered contour plasma filaments with chromatic per-channel RGB optical glow",
-            params = listOf(
-                p("noiseFreq", "Noise Frequency", 1.20f, 0.1f, 20f),
-                p("noiseFreqRelX", "Noise Freq Rel X", 1.00f, 0.1f, 5.0f),
-                p("noiseOctaves", "Noise Octaves", 4f, 1f, 8f),
-                p("noiseSeed", "Noise Seed", 0.12f, 0f, 10f),
-                p("addGradX", "Add Grad X", 0.00f, -5f, 5f),
-                p("addGradY", "Add Grad Y", 0.00f, -5f, 5f),
-                p("layers", "Layers", 4.50f, 0.5f, 20f),
-                p("threshold", "Threshold", 0.500f, 0f, 1f),
-                p("shiftX", "Shift X", 0.00f, -2f, 2f),
-                p("shiftY", "Shift Y", 0.00f, -2f, 2f),
-                p("phaseStart", "Phase Start", 0.00f, -10f, 10f),
-                p("phaseSpeed", "Phase Speed", 1.00f, -5f, 5f),
-                p("brightness", "Brightness", 1.00f, 0f, 4f),
-                colorParam("color", "Color", 0xFFFFFFFF),
-                p("glowBrightness", "Glow Brightness", 3.00f, 0f, 8f),
-                colorParam("glowColor", "Glow Color", 0xFF38BDF8),
-                p("glowWidth", "Glow Width", 240f, 0f, 600f, "px"),
-                p("glowWidthRed", "Glow Width Red", 0.60f, 0.1f, 3.0f),
-                p("glowWidthGrn", "Glow Width Grn", 1.20f, 0.1f, 3.0f),
-                p("glowWidthBlue", "Glow Width Blue", 1.80f, 0.1f, 3.0f),
-                dropdown("combine", "Combine", listOf("Texture Only", "Add", "Screen", "Multiply", "Overlay"), 0)
-            ),
-            secondaryCategories = setOf(EffectCategory.AFTER_EFFECTS_PRO)
-        ),
-        EffectDefinition(
-            id = "pro_turbulent_noise",
-            name = "Turbulent Noise",
-            category = EffectCategory.PROCEDURAL,
-            summary = "AE Turbulent Noise with 4 Fractal Types, 4 Noise Types, Overflow, Transform, Sub Settings & Cycle Evolution",
-            params = listOf(
-                dropdown("fractalType", "Fractal Type", listOf("Basic", "Turbulent Smooth", "Dynamic", "Cloudy"), 0),
-                dropdown("noiseType", "Noise Type", listOf("Soft Linear", "Linear", "Block", "Spline"), 0),
-                toggle("invert", "Invert", false),
-                p("contrast", "Contrast", 100.0f, 0f, 400f),
-                p("brightness", "Brightness", 0.0f, -200f, 200f),
-                dropdown("overflow", "Overflow", listOf("Clip", "Soft Clamp", "Allow HDR Results"), 0),
-                p("rotation", "Rotation", 0.0f, -360f, 360f, "°"),
-                p("scale", "Scale", 100.0f, 5f, 1000f, "%"),
-                p("scaleWidth", "Scale Width", 100.0f, 10f, 400f, "%"),
-                p("scaleHeight", "Scale Height", 100.0f, 10f, 400f, "%"),
-                p("offsetX", "Offset X", 0.0f, -1000f, 1000f, "px"),
-                p("offsetY", "Offset Y", 0.0f, -1000f, 1000f, "px"),
-                p("complexity", "Complexity", 6.0f, 1.0f, 12.0f),
-                p("subInfluence", "Sub Influence", 50.0f, 0f, 100f, "%"),
-                p("subScaling", "Sub Scaling", 50.0f, 10f, 100f, "%"),
-                p("subRotation", "Sub Rotation", 0.0f, -360f, 360f, "°"),
-                p("subOffsetX", "Sub Offset X", 0.0f, -200f, 200f, "px"),
-                p("subOffsetY", "Sub Offset Y", 0.0f, -200f, 200f, "px"),
-                p("evolution", "Evolution", 0.0f, -3600f, 3600f, "°"),
-                toggle("cycleEvolution", "Cycle Evolution", false),
-                p("cycleRevolutions", "Cycle Revolutions", 1.0f, 1f, 20f),
-                p("randomSeed", "Random Seed", 0.0f, 0f, 1000f),
-                p("opacity", "Opacity", 100.0f, 0f, 100f, "%"),
-                dropdown("blendingMode", "Blending Mode", listOf("None", "Normal", "Multiply", "Screen", "Overlay", "Add", "Darken", "Lighten"), 0)
-            ),
-            secondaryCategories = setOf(EffectCategory.AFTER_EFFECTS_PRO)
-        ),
-        EffectDefinition("simple_starfield", "Simple Starfield", EffectCategory.PROCEDURAL, "3D parallax starfield particle generator", listOf(
-            p("density", "Star Count", 90f, 15f, 240f),
-            p("speed", "Fly Speed", 1.0f, 0f, 5f),
-            p("size", "Star Size", 3f, 1f, 10f, "px")
-        )),
-        EffectDefinition("fractal_ridges", "Fractal Ridges", EffectCategory.PROCEDURAL, "Ridged multifractal electric plasma", listOf(
-            p("scale", "Scale", 3.5f, 1f, 12f),
-            p("evolution", "Evolution", 0f, 0f, 20f),
-            colorParam("color", "Ridge Color")
-        )),
-        EffectDefinition("clouds", "Clouds", EffectCategory.PROCEDURAL, "Soft fBM volumetric sky clouds", listOf(
-            p("scale", "Scale", 3.0f, 1f, 10f),
-            p("evolution", "Drift", 0f, 0f, 20f),
-            colorParam("color", "Cloud Tint")
-        )),
-        EffectDefinition("perlin_noise", "Perlin / Simplex Noise", EffectCategory.PROCEDURAL, "Smooth organic gradient noise field", listOf(
-            p("scale", "Scale", 4.0f, 1f, 16f),
-            p("contrast", "Contrast", 1.2f, 0.3f, 3f),
-            p("evolution", "Evolution", 0f, 0f, 20f)
-        )),
-        EffectDefinition("block_noise", "Block Noise", EffectCategory.PROCEDURAL, "Glitchy digital square noise matrix", listOf(
-            p("size", "Block Size", 14f, 4f, 48f, "px"),
-            p("speed", "Speed", 6f, 0f, 24f)
-        )),
-        EffectDefinition("stripes", "Stripes", EffectCategory.PROCEDURAL, "Angled procedural motion stripes", listOf(
-            p("count", "Count", 12f, 2f, 40f),
-            p("angle", "Angle", 35f, 0f, 180f, "°"),
-            p("phase", "Phase", 0f, 0f, 10f),
-            colorParam("color", "Stripe Color")
-        )),
-        EffectDefinition("grid", "Grid", EffectCategory.PROCEDURAL, "Precision technical wireframe grid", listOf(
-            p("spacing", "Spacing", 32f, 8f, 96f, "px"),
-            p("width", "Line Width", 2f, 1f, 10f, "px"),
-            colorParam("color", "Grid Color")
-        )),
-        EffectDefinition("checkerboard", "Checkerboard", EffectCategory.PROCEDURAL, "Alternating square checker pattern", listOf(
-            p("size", "Tile Size", 28f, 8f, 96f, "px"),
-            colorParam("color", "Tile Color")
-        )),
-        EffectDefinition("dots", "Dots", EffectCategory.PROCEDURAL, "Polka / LED matrix dot field", listOf(
-            p("spacing", "Spacing", 24f, 8f, 64f, "px"),
-            p("radius", "Dot Radius", 0.38f, 0.1f, 0.5f),
-            colorParam("color", "Dot Color")
-        )),
-        EffectDefinition("four_color_gradient", "4-Color Gradient", EffectCategory.PROCEDURAL, "Bilinear animated 4-corner mesh gradient", listOf(
-            p("hueOffset", "Hue Shift", 0f, 0f, 360f, "°"),
-            p("speed", "Flow Speed", 0.5f, 0f, 4f)
-        )),
+    // Category 3: Color & Light — Part A: Pro / Modded Effects (38 effects — Batch 4)
+    const val ID_CL_3_COLOR_GRADIENT_PLUS = "cl_3_color_gradient_plus"
+    const val ID_CL_4_COLOR_GRADIENT_PLUS = "cl_4_color_gradient_plus"
+    const val ID_CL_8BIT_AE = "cl_8bit_ae"
+    const val ID_CL_ADVANCED_INVERT = "cl_advanced_invert"
+    const val ID_CL_BW_MIXER = "cl_bw_mixer"
+    const val ID_CL_BLEACH_BYPASS = "cl_bleach_bypass"
+    const val ID_CL_BLEND_MODE_PRO = "cl_blend_mode_pro"
+    const val ID_CL_CHROMATIC_ABBERATION = "cl_chromatic_abberation"
+    const val ID_CL_CLARITY = "cl_clarity"
+    const val ID_CL_COLOR_STEAL = "cl_color_steal"
+    const val ID_CL_CROSS_PROCESS = "cl_cross_process"
+    const val ID_CL_CUSTOM_RGB_SHIFT = "cl_custom_rgb_shift"
+    const val ID_CL_DEHAZE = "cl_dehaze"
+    const val ID_CL_DITHERING_PRO = "cl_dithering_pro"
+    const val ID_CL_FAST_ADJUSTING = "cl_fast_adjusting"
+    const val ID_CL_GRADIENT_MAP_PLUS = "cl_gradient_map_plus"
+    const val ID_CL_GRADIENT_OVERLAY_PLUS = "cl_gradient_overlay_plus"
+    const val ID_CL_GRADIENT_SHADOW_PLUS = "cl_gradient_shadow_plus"
+    const val ID_CL_LENS_DISTORTION_PLUS = "cl_lens_distortion_plus"
+    const val ID_CL_LEVELS_AE = "cl_levels_ae"
+    const val ID_CL_LIFT_GAMMA_GAIN = "cl_lift_gamma_gain"
+    const val ID_CL_LONG_SHADOW_PLUS = "cl_long_shadow_plus"
+    const val ID_CL_MANGA_NEGATIVE = "cl_manga_negative"
+    const val ID_CL_MIXER_HSL = "cl_mixer_hsl"
+    const val ID_CL_NEW_COLORIZE = "cl_new_colorize"
+    const val ID_CL_NEW_COLORTEMP = "cl_new_colortemp"
+    const val ID_CL_OLD_COLORBALANCE = "cl_old_colorbalance"
+    const val ID_CL_PENTA_GRADMAP = "cl_penta_gradmap"
+    const val ID_CL_PRESET_FILTERS = "cl_preset_filters"
+    const val ID_CL_QUAD_TONES = "cl_quad_tones"
+    const val ID_CL_RGB_CURVES_PRO = "cl_rgb_curves_pro"
+    const val ID_CL_RGB_GAMMA = "cl_rgb_gamma"
+    const val ID_CL_RGB_SPLIT_PLUS = "cl_rgb_split_plus"
+    const val ID_CL_SOLID_COLOR_PLUS = "cl_solid_color_plus"
+    const val ID_CL_THERMAL_HEAT = "cl_thermal_heat"
+    const val ID_CL_THREE_TONES = "cl_three_tones"
+    const val ID_CL_THRESHOLD_RGB_AE = "cl_threshold_rgb_ae"
+    const val ID_CL_TONE_CURVE = "cl_tone_curve"
 
-        // ===================== 10. REPEAT =====================
-        EffectDefinition("linear_repeat", "Linear Repeat", EffectCategory.REPEAT, "Clone layer linearly with scale, rotation & alpha falloff", listOf(
-            p("count", "Count", 5f, 1f, 16f),
-            p("offsetX", "Offset X", 45f, -200f, 200f, "px"),
-            p("offsetY", "Offset Y", 15f, -200f, 200f, "px"),
-            p("scale", "Scale Step", 0.92f, 0.5f, 1.3f),
-            p("angle", "Rot Step", 8f, -90f, 90f, "°"),
-            p("alphaFalloff", "Alpha Falloff", 0.75f, 0.1f, 1f)
-        )),
-        EffectDefinition("radial_repeat", "Radial Repeat", EffectCategory.REPEAT, "Arrange clones in a circular mandala", listOf(
-            p("count", "Count", 8f, 2f, 20f),
-            p("radius", "Radius", 110f, 0f, 300f, "px"),
-            p("spin", "Offset Angle", 0f, -360f, 360f, "°")
-        )),
-        EffectDefinition("scatter_repeat", "Scatter Repeat", EffectCategory.REPEAT, "Deterministic pseudo-random clone burst", listOf(
-            p("count", "Count", 7f, 2f, 18f),
-            p("radius", "Spread", 140f, 10f, 350f, "px"),
-            p("seed", "Seed", 1f, 0f, 50f)
-        )),
-        EffectDefinition("kaleidoscope", "Kaleidoscope", EffectCategory.REPEAT, "Mirrored radial prism symmetry", listOf(
-            p("segments", "Segments", 6f, 3f, 16f),
-            p("angle", "Rotation", 0f, 0f, 360f, "°")
-        )),
+    // Category 3: Color & Light — Part B: Standard Alight Motion Effects (30 effects — Batch 4)
+    const val ID_CL_BRIGHTNESS_CONTRAST = "cl_brightness_contrast"
+    const val ID_CL_BUMP_MAP = "cl_bump_map"
+    const val ID_CL_COLOR_BALANCE = "cl_color_balance"
+    const val ID_CL_COLOR_TEMPERATURE = "cl_color_temperature"
+    const val ID_CL_COLOR_TUNE = "cl_color_tune"
+    const val ID_CL_COLORIZE = "cl_colorize"
+    const val ID_CL_DARK_GLOW = "cl_dark_glow"
+    const val ID_CL_EXPOSURE_GAMMA = "cl_exposure_gamma"
+    const val ID_CL_FOUR_COLOR_GRADIENT = "cl_four_color_gradient"
+    const val ID_CL_GRADIENT_MAP = "cl_gradient_map"
+    const val ID_CL_GRADIENT_OVERLAY = "cl_gradient_overlay"
+    const val ID_CL_HIGHLIGHTS_SHADOWS = "cl_highlights_shadows"
+    const val ID_CL_HOT_COLOR = "cl_hot_color"
+    const val ID_CL_HUE_SHIFT = "cl_hue_shift"
+    const val ID_CL_INVERT = "cl_invert"
+    const val ID_CL_LIGHT_GLOW = "cl_light_glow"
+    const val ID_CL_LONG_SHADOW = "cl_long_shadow"
+    const val ID_CL_PALETTE_MAP = "cl_palette_map"
+    const val ID_CL_POSTERIZE = "cl_posterize"
+    const val ID_CL_RADIAL_SHADOW = "cl_radial_shadow"
+    const val ID_CL_RAYS = "cl_rays"
+    const val ID_CL_REPLACE_COLOR = "cl_replace_color"
+    const val ID_CL_RGB_MIXER = "cl_rgb_mixer"
+    const val ID_CL_RGB_SPLIT = "cl_rgb_split"
+    const val ID_CL_SATURATION_VIBRANCE = "cl_saturation_vibrance"
+    const val ID_CL_SOFT_GLOW = "cl_soft_glow"
+    const val ID_CL_SOLID_COLOR = "cl_solid_color"
+    const val ID_CL_SPECTRAL_MAP = "cl_spectral_map"
+    const val ID_CL_SPOT_COLOR = "cl_spot_color"
+    const val ID_CL_THRESHOLD = "cl_threshold"
 
-        // ===================== 11. TEXT =====================
-        EffectDefinition("text_transform", "Text Transform", EffectCategory.TEXT, "Per-letter / word / line kinetic animation", listOf(
-            p("progress", "Start / Reveal", 0.5f, 0f, 1f),
-            p("offsetY", "Offset Y", -35f, -150f, 150f, "px"),
-            p("scale", "Scale", 1.25f, 0.2f, 2.5f),
-            p("rotation", "Rotation", 18f, -180f, 180f, "°"),
-            p("overlap", "Overlap", 0.45f, 0.05f, 1f)
-        )),
-        EffectDefinition("text_spacing", "Text Spacing", EffectCategory.TEXT, "Animate character tracking & line height", listOf(
-            p("tracking", "Letter Spacing", 0.18f, -0.1f, 1.2f),
-            p("lineHeight", "Line Height", 1.3f, 0.7f, 2.5f)
-        )),
-        EffectDefinition("count_up_down", "Count Up / Down", EffectCategory.TEXT, "Animated numeric counter / timer / percentage", listOf(
-            p("value", "Current Value", 100f, 0f, 9999f),
-            p("decimals", "Decimals", 0f, 0f, 2f),
-            toggle("percent", "Percent (%)", false)
-        )),
-        EffectDefinition("randomize_text", "Randomize Text", EffectCategory.TEXT, "Cyberpunk character scramble reveal", listOf(
-            p("amount", "Scramble", 0.5f, 0f, 1f),
-            p("seed", "Seed", 1f, 0f, 50f)
-        )),
+    // Category 4: Drawing & Edge — Part A: Pro / Modded Effects (33 effects — Batch 5)
+    const val ID_DE_3_COLOR_GRADIENT_PRO = "de_3_color_gradient_pro"
+    const val ID_DE_ADVANCE_PENCIL_SKETCH_AE = "de_advance_pencil_sketch_ae"
+    const val ID_DE_ADVANCE_SHADOW = "de_advance_shadow"
+    const val ID_DE_ADVANCE_STROKE = "de_advance_stroke"
+    const val ID_DE_ASCII_ART = "de_ascii_art"
+    const val ID_DE_ASCII_MATRIX = "de_ascii_matrix"
+    const val ID_DE_AUTOPAINT = "de_autopaint"
+    const val ID_DE_AUTOPAINT_AE = "de_autopaint_ae"
+    const val ID_DE_BAR_COLOR_PALETTE = "de_bar_color_palette"
+    const val ID_DE_BCC_HALFTONE = "de_bcc_halftone"
+    const val ID_DE_BCC_LED = "de_bcc_led"
+    const val ID_DE_BLACKBAR_MAKER_PLUS = "de_blackbar_maker_plus"
+    const val ID_DE_BROKEN_PORTRAIT = "de_broken_portrait"
+    const val ID_DE_BRUSH_SKETCH = "de_brush_sketch"
+    const val ID_DE_CARTOON_OUTLINES = "de_cartoon_outlines"
+    const val ID_DE_CC_JAWS = "de_cc_jaws"
+    const val ID_DE_CONTOUR_LIGHT = "de_contour_light"
+    const val ID_DE_DROP_SHADOW_PLUS = "de_drop_shadow_plus"
+    const val ID_DE_EDGE_COLORIZE = "de_edge_colorize"
+    const val ID_DE_EDGE_LINE = "de_edge_line"
+    const val ID_DE_EMBOSS = "de_emboss"
+    const val ID_DE_ETCHING_AE = "de_etching_ae"
+    const val ID_DE_FIND_EDGES_CLEAN = "de_find_edges_clean"
+    const val ID_DE_FIRE_BORDER = "de_fire_border"
+    const val ID_DE_GLOW_GAUSSIAN = "de_glow_gaussian"
+    const val ID_DE_HIGHLIGHT_SPARKLE = "de_highlight_sparkle"
+    const val ID_DE_ORBIT_GRADIENT_LIGHTS = "de_orbit_gradient_lights"
+    const val ID_DE_RIMLIGHT_AE = "de_rimlight_ae"
+    const val ID_DE_SCRIBBLE_AE = "de_scribble_ae"
+    const val ID_DE_SMOOTH_BEVEL_GLOSS = "de_smooth_bevel_gloss"
+    const val ID_DE_SMOOTH_BEVEL_PLUS = "de_smooth_bevel_plus"
+    const val ID_DE_STAR_GLINT = "de_star_glint"
+    const val ID_DE_STARSGLINT_V2 = "de_starsglint_v2"
 
-        // ===================== 12. OTHER / UTILITY =====================
-        EffectDefinition("copy_background", "Copy Background", EffectCategory.OTHER_UTILITY, "Samples all rendered layers below for global CC, shakes & blurs", listOf(
-            p("mix", "Mix", 1f, 0f, 1f)
-        )),
-        EffectDefinition("rgb_split", "RGB Split", EffectCategory.OTHER_UTILITY, "Chromatic aberration RGB channel separation", listOf(
-            p("strength", "Strength", 0.35f, 0f, 1f),
-            p("angle", "Angle", 0f, 0f, 360f, "°")
-        )),
-        EffectDefinition("echo_trail", "Echo / Motion Trail", EffectCategory.OTHER_UTILITY, "Ghosting temporal motion echo copies", listOf(
-            p("copies", "Echo Count", 4f, 1f, 8f),
-            p("decay", "Alpha Decay", 0.6f, 0.1f, 0.95f),
-            p("offset", "Trail Offset", 14f, -60f, 60f, "px")
-        )),
-        EffectDefinition("scanlines", "Scanlines", EffectCategory.OTHER_UTILITY, "CRT horizontal broadcast scanline overlay", listOf(
-            p("count", "Density", 70f, 15f, 180f),
-            p("opacity", "Opacity", 0.45f, 0f, 1f)
-        )),
-        EffectDefinition("film_grain", "Film Grain / Noise", EffectCategory.OTHER_UTILITY, "Organic cinema film grain texture", listOf(
-            p("strength", "Strength", 0.25f, 0f, 1f),
-            toggle("monochrome", "Monochrome", true)
-        ))
-    )
+    // Category 4: Drawing & Edge — Part B: Standard Alight Motion Effects (17 effects — Batch 5)
+    const val ID_DE_CMYK_HALFTONE_DOTS = "de_cmyk_halftone_dots"
+    const val ID_DE_CONTOUR_GRADIENT = "de_contour_gradient"
+    const val ID_DE_CONTOUR_LINES = "de_contour_lines"
+    const val ID_DE_DRAWING_PROGRESS = "de_drawing_progress"
+    const val ID_DE_EDGE_GLOW = "de_edge_glow"
+    const val ID_DE_ELECTRIC_EDGES = "de_electric_edges"
+    const val ID_DE_FIND_EDGES = "de_find_edges"
+    const val ID_DE_GLOW = "de_glow"
+    const val ID_DE_GLOW_SCAN = "de_glow_scan"
+    const val ID_DE_HALFTONE_DOTS = "de_halftone_dots"
+    const val ID_DE_HALFTONE_LINES = "de_halftone_lines"
+    const val ID_DE_INNER_GLOW = "de_inner_glow"
+    const val ID_DE_ROUGHEN_EDGES = "de_roughen_edges"
+    const val ID_DE_SMOOTH_BEVEL = "de_smooth_bevel"
+    const val ID_DE_SMOOTH_EDGES = "de_smooth_edges"
+    const val ID_DE_STROKE_COLOR = "de_stroke_color"
+    const val ID_DE_STROKE_TAPER = "de_stroke_taper"
 
-    private val byIdMap: Map<String, EffectDefinition> = allEffects.associateBy { it.id }
+    // Category 5: Blur — Part A: Pro / Modded Effects (24 effects — Batch 6)
+    const val ID_BLUR_AUTO_MOTION_BLUR_RGB = "blur_auto_motion_blur_rgb"
+    const val ID_BLUR_BCC_LENSBLUR = "blur_bcc_lensblur"
+    const val ID_BLUR_CHANNEL_BLUR_AE = "blur_channel_blur_ae"
+    const val ID_BLUR_CHROMATIC_GLOW = "blur_chromatic_glow"
+    const val ID_BLUR_CHROMATIC_VORTEXBLUR = "blur_chromatic_vortexblur"
+    const val ID_BLUR_DEEP_GLOW_AE = "blur_deep_glow_ae"
+    const val ID_BLUR_DEEPGLOW_SOFTBLOOM = "blur_deepglow_softbloom"
+    const val ID_BLUR_FORCE_MOTION_BLUR_AE = "blur_force_motion_blur_ae"
+    const val ID_BLUR_FROSTED_BLUR = "blur_frosted_blur"
+    const val ID_BLUR_FROSTED_GLASS_AE = "blur_frosted_glass_ae"
+    const val ID_BLUR_GLOW_PRO = "blur_glow_pro"
+    const val ID_BLUR_HEXAGON_BLUR = "blur_hexagon_blur"
+    const val ID_BLUR_LENS_BLUR_AE = "blur_lens_blur_ae"
+    const val ID_BLUR_MORPHISM_GLASS = "blur_morphism_glass"
+    const val ID_BLUR_MOTION_BLUR_PRO = "blur_motion_blur_pro"
+    const val ID_BLUR_MOTION_BLUR_PLUS = "blur_motion_blur_plus"
+    const val ID_BLUR_OLD_SHARPEN_V1 = "blur_old_sharpen_v1"
+    const val ID_BLUR_OLD_SHARPEN_V2 = "blur_old_sharpen_v2"
+    const val ID_BLUR_OPTIC_COMPENSATION = "blur_optic_compensation"
+    const val ID_BLUR_SHARPEN_AE = "blur_sharpen_ae"
+    const val ID_BLUR_SMART_MOTION_BLUR_AE = "blur_smart_motion_blur_ae"
+    const val ID_BLUR_SMOOTH_CHROMATIC = "blur_smooth_chromatic"
+    const val ID_BLUR_TILT_SHIFT_BLUR = "blur_tilt_shift_blur"
+    const val ID_BLUR_VORTEX_BLUR = "blur_vortex_blur"
 
-    fun findById(id: String): EffectDefinition? = byIdMap[id]
+    // Category 5: Blur — Part B: Standard Alight Motion Effects (18 effects — Batch 6)
+    const val ID_BLUR_BOX_BLUR = "blur_box_blur"
+    const val ID_BLUR_CHROMATIC_ZOOM_BLUR = "blur_chromatic_zoom_blur"
+    const val ID_BLUR_DIRECTIONAL_BLUR = "blur_directional_blur"
+    const val ID_BLUR_GAUSSIAN_BLUR = "blur_gaussian_blur"
+    const val ID_BLUR_INNER_BLUR = "blur_inner_blur"
+    const val ID_BLUR_LENS_BLUR = "blur_lens_blur"
+    const val ID_BLUR_LINEAR_STREAKS = "blur_linear_streaks"
+    const val ID_BLUR_MASK_BLUR = "blur_mask_blur"
+    const val ID_BLUR_MOSAIC = "blur_mosaic"
+    const val ID_BLUR_MOTION_BLUR = "blur_motion_blur"
+    const val ID_BLUR_SHARPEN = "blur_sharpen"
+    const val ID_BLUR_SPIN_BLUR = "blur_spin_blur"
+    const val ID_BLUR_SPIN_STREAKS = "blur_spin_streaks"
+    const val ID_BLUR_STREAK_STRIPS = "blur_streak_strips"
+    const val ID_BLUR_UNSHARP_MASK = "blur_unsharp_mask"
+    const val ID_BLUR_WARP_BLUR = "blur_warp_blur"
+    const val ID_BLUR_ZOOM_BLUR = "blur_zoom_blur"
+    const val ID_BLUR_ZOOM_STREAKS = "blur_zoom_streaks"
+
+    // Category 6: Distortion/Warp — Part 1: Pro / Modded Effects (24 effects — Batch 7)
+    const val ID_DW_BCC_RIPPLE = "dw_bcc_ripple"
+    const val ID_DW_BLACKHOLE_WARP = "dw_blackhole_warp"
+    const val ID_DW_BREAK_TRANSITION = "dw_break_transition"
+    const val ID_DW_CROSS_GLITCH_2 = "dw_cross_glitch_2"
+    const val ID_DW_CROSS_GLITCH_AE = "dw_cross_glitch_ae"
+    const val ID_DW_CRT_MONITOR = "dw_crt_monitor"
+    const val ID_DW_DATA_GLITCH_AE = "dw_data_glitch_ae"
+    const val ID_DW_DATAMOSH_AE = "dw_datamosh_ae"
+    const val ID_DW_DIRECTIONAL_SKEW = "dw_directional_skew"
+    const val ID_DW_DISPLACER_PRO_AE = "dw_displacer_pro_ae"
+    const val ID_DW_FLUTTER = "dw_flutter"
+    const val ID_DW_FRACTAL_ZOOM_TRAILS = "dw_fractal_zoom_trails"
+    const val ID_DW_GLITCH_BLOCKS = "dw_glitch_blocks"
+    const val ID_DW_GLITCH_DEADGPU = "dw_glitch_deadgpu"
+    const val ID_DW_GLITCH_MASK_LINES_2 = "dw_glitch_mask_lines_2"
+    const val ID_DW_GLITCH_NOISE = "dw_glitch_noise"
+    const val ID_DW_GLITCH_OFFSET = "dw_glitch_offset"
+    const val ID_DW_GLITCH_PIXEL = "dw_glitch_pixel"
+    const val ID_DW_GLITCH_RGB_2 = "dw_glitch_rgb_2"
+    const val ID_DW_GLITCH_SCATTER = "dw_glitch_scatter"
+    const val ID_DW_GLITCH_VHS = "dw_glitch_vhs"
+    const val ID_DW_GLITCHIFY_AE = "dw_glitchify_ae"
+    const val ID_DW_HOLOMATRIX_AE = "dw_holomatrix_ae"
+    const val ID_DW_MELTINGS_SCREEN = "dw_meltings_screen"
+
+    // Category 6: Distortion/Warp — Part 2A: Remaining Pro / Modded Effects (30 effects — Batch 8)
+    const val ID_DW_NTSC_COMPOSITE = "dw_ntsc_composite"
+    const val ID_DW_PERFECT_SLICE = "dw_perfect_slice"
+    const val ID_DW_PIXEL_SORTER_2_AE = "dw_pixel_sorter_2_ae"
+    const val ID_DW_POLAR_WARP_2 = "dw_polar_warp_2"
+    const val ID_DW_POLYTRACE_PRO = "dw_polytrace_pro"
+    const val ID_DW_PUDDLE = "dw_puddle"
+    const val ID_DW_RAINDROP_STREAM = "dw_raindrop_stream"
+    const val ID_DW_RAINY_SCREEN = "dw_rainy_screen"
+    const val ID_DW_REFRACTION_WARP = "dw_refraction_warp"
+    const val ID_DW_RGB_TEXTURE_DISTORTION = "dw_rgb_texture_distortion"
+    const val ID_DW_RIPPLE_AE = "dw_ripple_ae"
+    const val ID_DW_SCATTERIZE_AE = "dw_scatterize_ae"
+    const val ID_DW_SHATTER_BREAK = "dw_shatter_break"
+    const val ID_DW_SHOCKWAVE = "dw_shockwave"
+    const val ID_DW_SIGNAL_AE = "dw_signal_ae"
+    const val ID_DW_SIMPLE_DISTORT = "dw_simple_distort"
+    const val ID_DW_SURFACE_WATERWAVE = "dw_surface_waterwave"
+    const val ID_DW_SWIRL_PLUS = "dw_swirl_plus"
+    const val ID_DW_TEAR_BLOCK_GLITCH = "dw_tear_block_glitch"
+    const val ID_DW_TURBULENT_DISPLACE_AE = "dw_turbulent_displace_ae"
+    const val ID_DW_TURBULENT_PRO = "dw_turbulent_pro"
+    const val ID_DW_TV_DAMAGE_AE = "dw_tv_damage_ae"
+    const val ID_DW_TWIRL_AE = "dw_twirl_ae"
+    const val ID_DW_TWISTER_AE = "dw_twister_ae"
+    const val ID_DW_TWITCH_AE = "dw_twitch_ae"
+    const val ID_DW_VHS_DISTORTION = "dw_vhs_distortion"
+    const val ID_DW_VORONOI_POLY = "dw_voronoi_poly"
+    const val ID_DW_WARP_STYLES = "dw_warp_styles"
+    const val ID_DW_WATER_REFLECTION = "dw_water_reflection"
+    const val ID_DW_WAVE_TAILS = "dw_wave_tails"
+
+    // Category 6: Distortion/Warp — Part 2B: Standard Alight Motion Effects (27 effects — Batch 8)
+    const val ID_DW_360_REORIENT_SPHERE = "dw_360_reorient_sphere"
+    const val ID_DW_360_VIEWER = "dw_360_viewer"
+    const val ID_DW_BEND = "dw_bend"
+    const val ID_DW_CIRCULAR_RIPPLE = "dw_circular_ripple"
+    const val ID_DW_CURL = "dw_curl"
+    const val ID_DW_DISPLACEMENT_MAP = "dw_displacement_map"
+    const val ID_DW_FRACTAL_WARP = "dw_fractal_warp"
+    const val ID_DW_GLASS = "dw_glass"
+    const val ID_DW_HEXAGON_TILE_ROTATE = "dw_hexagon_tile_rotate"
+    const val ID_DW_HEXAGON_TILE_SHIFT = "dw_hexagon_tile_shift"
+    const val ID_DW_HEXAGON_TILING = "dw_hexagon_tiling"
+    const val ID_DW_INNER_PINCH_BULGE = "dw_inner_pinch_bulge"
+    const val ID_DW_KALEIDOSCOPE = "dw_kaleidoscope"
+    const val ID_DW_MIRROR = "dw_mirror"
+    const val ID_DW_OMINO_GLASS = "dw_omino_glass"
+    const val ID_DW_PINCH_BULGE = "dw_pinch_bulge"
+    const val ID_DW_PIXELATE = "dw_pixelate"
+    const val ID_DW_POLAR_COORDINATES = "dw_polar_coordinates"
+    const val ID_DW_POLAR_DISPLACEMENT_MAP = "dw_polar_displacement_map"
+    const val ID_DW_SQUEEZE = "dw_squeeze"
+    const val ID_DW_STRETCH_SEGMENT = "dw_stretch_segment"
+    const val ID_DW_SWIRL = "dw_swirl"
+    const val ID_DW_TILE_ROTATE = "dw_tile_rotate"
+    const val ID_DW_TILE_SHIFT = "dw_tile_shift"
+    const val ID_DW_TILES = "dw_tiles"
+    const val ID_DW_TURBULENT_DISPLACE = "dw_turbulent_displace"
+    const val ID_DW_WAVE_WARP = "dw_wave_warp"
+
+    // Category 7: Procedural — Part 1: Pro / Modded Effects (31 effects — Batch 9)
+    const val ID_PROC_2D_GRASS = "proc_2d_grass"
+    const val ID_PROC_AURORA = "proc_aurora"
+    const val ID_PROC_BAD_SIGNAL = "proc_bad_signal"
+    const val ID_PROC_BLACK_HOLE = "proc_black_hole"
+    const val ID_PROC_BOKEH_OVERLAY = "proc_bokeh_overlay"
+    const val ID_PROC_BONFIRE = "proc_bonfire"
+    const val ID_PROC_BONFIRE_SPARKS = "proc_bonfire_sparks"
+    const val ID_PROC_BUBBLE = "proc_bubble"
+    const val ID_PROC_CHEAP_STARS = "proc_cheap_stars"
+    const val ID_PROC_CHROMATIC_LENSFLARE = "proc_chromatic_lensflare"
+    const val ID_PROC_CIRCULAR_TAIL = "proc_circular_tail"
+    const val ID_PROC_CLEAN_CRT = "proc_clean_crt"
+    const val ID_PROC_CLOUDS_2D = "proc_clouds_2d"
+    const val ID_PROC_COLOR_BLUBS = "proc_color_blubs"
+    const val ID_PROC_COLORFUL_LINES_TUNNEL = "proc_colorful_lines_tunnel"
+    const val ID_PROC_COMET = "proc_comet"
+    const val ID_PROC_CONSTELLATION = "proc_constellation"
+    const val ID_PROC_COSMIC_STARFIELD = "proc_cosmic_starfield"
+    const val ID_PROC_CROSSHATCH = "proc_crosshatch"
+    const val ID_PROC_CRYSTALIZE_CELLS = "proc_crystalize_cells"
+    const val ID_PROC_DNA_HELIX_SHAPES = "proc_dna_helix_shapes"
+    const val ID_PROC_DOTS_FIELD = "proc_dots_field"
+    const val ID_PROC_ECLIPSE = "proc_eclipse"
+    const val ID_PROC_FEATHER_FALLS = "proc_feather_falls"
+    const val ID_PROC_FENCING_WIRE_PLUS = "proc_fencing_wire_plus"
+    const val ID_PROC_FILM_SCRATCH = "proc_film_scratch"
+    const val ID_PROC_FLOATING_RINGS = "proc_floating_rings"
+    const val ID_PROC_FLUX_TEXTURE = "proc_flux_texture"
+    const val ID_PROC_FRACTAL_BLOCKNOISE = "proc_fractal_blocknoise"
+    const val ID_PROC_FRACTAL_ISOLINE = "proc_fractal_isoline"
+    const val ID_PROC_FRACTAL_NOISE_AE = "proc_fractal_noise_ae"
+
+    // Category 7: Procedural — Part 2: Pro / Modded Effects (26 effects — Batch 10)
+    const val ID_PROC_FRACTAL_TEXTURE = "proc_fractal_texture"
+    const val ID_PROC_GHOST_ECHO = "proc_ghost_echo"
+    const val ID_PROC_GLOW_FIBERS = "proc_glow_fibers"
+    const val ID_PROC_GLOW_RIBBON_PLUS = "proc_glow_ribbon_plus"
+    const val ID_PROC_GLOW_TUNNELS = "proc_glow_tunnels"
+    const val ID_PROC_GRADIENT_FLOW = "proc_gradient_flow"
+    const val ID_PROC_HALFDOT_SHAPE = "proc_halfdot_shape"
+    const val ID_PROC_HAZE_FLARE = "proc_haze_flare"
+    const val ID_PROC_HEAT_FLAMES = "proc_heat_flames"
+    const val ID_PROC_HEXAGON_LENS = "proc_hexagon_lens"
+    const val ID_PROC_LIGHT_LEAK_DISPERSION = "proc_light_leak_dispersion"
+    const val ID_PROC_LIGHT_SWEEP = "proc_light_sweep"
+    const val ID_PROC_LIGHTNING_FLASH = "proc_lightning_flash"
+    const val ID_PROC_LIGHTNING_STORM = "proc_lightning_storm"
+    const val ID_PROC_MATRIX_CODE = "proc_matrix_code"
+    const val ID_PROC_METAL_TEXTURE = "proc_metal_texture"
+    const val ID_PROC_NEURAL_NETWORK = "proc_neural_network"
+    const val ID_PROC_NEW_LENSFLARE = "proc_new_lensflare"
+    const val ID_PROC_ORBIT_PARTICLES = "proc_orbit_particles"
+    const val ID_PROC_PARTICLE_TUNNEL = "proc_particle_tunnel"
+    const val ID_PROC_PARTICLES_AE = "proc_particles_ae"
+    const val ID_PROC_PSYKO_BLOBS = "proc_psyko_blobs"
+    const val ID_PROC_RAINBOW_FLARES = "proc_rainbow_flares"
+    const val ID_PROC_RAINDROPS = "proc_raindrops"
+    const val ID_PROC_RAINDROPS_FLOOR = "proc_raindrops_floor"
+    const val ID_PROC_RAINY_DEW_PLUS = "proc_rainy_dew_plus"
+
+    // Category 7: Procedural — Part 3A: Remaining Pro / Modded Effects (36 effects — Batch 11)
+    const val ID_PROC_RANDOM_HASHMAPS = "proc_random_hashmaps"
+    const val ID_PROC_RANDOM_STARS = "proc_random_stars"
+    const val ID_PROC_RETRO_GRID_V2 = "proc_retro_grid_v2"
+    const val ID_PROC_RGB_STRIPS = "proc_rgb_strips"
+    const val ID_PROC_RINGS_WATER = "proc_rings_water"
+    const val ID_PROC_SHAPE_VORONOI = "proc_shape_voronoi"
+    const val ID_PROC_SIMPLE_GLITTER = "proc_simple_glitter"
+    const val ID_PROC_SKY_CLOUDS = "proc_sky_clouds"
+    const val ID_PROC_SMOKE_NOISE = "proc_smoke_noise"
+    const val ID_PROC_SMOKE_PARTICLE = "proc_smoke_particle"
+    const val ID_PROC_SNOW_FALLING = "proc_snow_falling"
+    const val ID_PROC_SNOWFLAKE = "proc_snowflake"
+    const val ID_PROC_SNOWFLAKES = "proc_snowflakes"
+    const val ID_PROC_SPACE_RING = "proc_space_ring"
+    const val ID_PROC_SPARKLE_STARS = "proc_sparkle_stars"
+    const val ID_PROC_SPARKS = "proc_sparks"
+    const val ID_PROC_SPECTRUM_BAR = "proc_spectrum_bar"
+    const val ID_PROC_SPIKES_LINES = "proc_spikes_lines"
+    const val ID_PROC_STARBURST = "proc_starburst"
+    const val ID_PROC_STARGLOW_PARTICLE_V2 = "proc_starglow_particle_v2"
+    const val ID_PROC_STARGLOW_PARTICLES = "proc_starglow_particles"
+    const val ID_PROC_STARS_GAMMA = "proc_stars_gamma"
+    const val ID_PROC_STARS_RAIN = "proc_stars_rain"
+    const val ID_PROC_STARS_TUNNEL = "proc_stars_tunnel"
+    const val ID_PROC_STORM_CLOUDS = "proc_storm_clouds"
+    const val ID_PROC_TRUCHET_CHECKERBOARD = "proc_truchet_checkerboard"
+    const val ID_PROC_TURBULENT_FIRE = "proc_turbulent_fire"
+    const val ID_PROC_TV_ANALOGUE = "proc_tv_analogue"
+    const val ID_PROC_TV_DAMAGE_SCANLINES = "proc_tv_damage_scanlines"
+    const val ID_PROC_VHS_COMET_NOISE = "proc_vhs_comet_noise"
+    const val ID_PROC_VHS_SIGNAL = "proc_vhs_signal"
+    const val ID_PROC_VHS_TAPE = "proc_vhs_tape"
+    const val ID_PROC_WARP_TEXTURE_PLUS = "proc_warp_texture_plus"
+    const val ID_PROC_WAVE_LINES = "proc_wave_lines"
+    const val ID_PROC_WINGS_LINE = "proc_wings_line"
+    const val ID_PROC_WIREFRAME_STELLATIONS = "proc_wireframe_stellations"
+
+    // Category 7: Procedural — Part 3B: Standard Alight Motion Effects (23 effects — Batch 11)
+    const val ID_PROC_STD_BLOCK_NOISE = "proc_std_block_noise"
+    const val ID_PROC_STD_CHECKER = "proc_std_checker"
+    const val ID_PROC_STD_CLOUDS = "proc_std_clouds"
+    const val ID_PROC_STD_CONTOUR_STRIPS = "proc_std_contour_strips"
+    const val ID_PROC_STD_DOTS = "proc_std_dots"
+    const val ID_PROC_STD_ENERGY_BEAM = "proc_std_energy_beam"
+    const val ID_PROC_STD_FRACTAL_RIDGES = "proc_std_fractal_ridges"
+    const val ID_PROC_STD_GRID = "proc_std_grid"
+    const val ID_PROC_STD_GRUNGE = "proc_std_grunge"
+    const val ID_PROC_STD_HEXAGON_ARRAY = "proc_std_hexagon_array"
+    const val ID_PROC_STD_IRIDESCENCE = "proc_std_iridescence"
+    const val ID_PROC_STD_LENS_FLARE = "proc_std_lens_flare"
+    const val ID_PROC_STD_LIGHTNING = "proc_std_lightning"
+    const val ID_PROC_STD_NOISE = "proc_std_noise"
+    const val ID_PROC_STD_OMINO_DIFFUSION_PLUS = "proc_std_omino_diffusion_plus"
+    const val ID_PROC_STD_RADIAL_RAYS = "proc_std_radial_rays"
+    const val ID_PROC_STD_RIBBON = "proc_std_ribbon"
+    const val ID_PROC_STD_SIMPLE_STARFIELD = "proc_std_simple_starfield"
+    const val ID_PROC_STD_STAR = "proc_std_star"
+    const val ID_PROC_STD_STARFIELD = "proc_std_starfield"
+    const val ID_PROC_STD_STRIPES = "proc_std_stripes"
+    const val ID_PROC_STD_TURBULENCE = "proc_std_turbulence"
+    const val ID_PROC_STD_VORONOI_CELLS = "proc_std_voronoi_cells"
+
+    // Category 9: Move/Transform — 5 Pro + 12 Standard = 17 effects (Batch 12)
+    const val ID_MT_CORNER_PIN_FIXED = "mt_corner_pin_fixed"
+    const val ID_MT_SHAKE_AE = "mt_shake_ae"
+    const val ID_MT_SHAKE_LIGHTER = "mt_shake_lighter"
+    const val ID_MT_TRANSFORM = "mt_transform"
+    const val ID_MT_TWITCH_2 = "mt_twitch_2"
+    const val ID_MT_STD_AUTO_SHAKE = "mt_std_auto_shake"
+    const val ID_MT_STD_MOVE_ALONG_PATH = "mt_std_move_along_path"
+    const val ID_MT_STD_OFFSET = "mt_std_offset"
+    const val ID_MT_STD_OSCILLATE = "mt_std_oscillate"
+    const val ID_MT_STD_PULSE_SIZE = "mt_std_pulse_size"
+    const val ID_MT_STD_RANDOM_DISPLACEMENT = "mt_std_random_displacement"
+    const val ID_MT_STD_RANDOM_JITTER = "mt_std_random_jitter"
+    const val ID_MT_STD_RASTER_TRANSFORM = "mt_std_raster_transform"
+    const val ID_MT_STD_SCALE_ASSIST = "mt_std_scale_assist"
+    const val ID_MT_STD_SPIN = "mt_std_spin"
+    const val ID_MT_STD_STRETCH_AXIS = "mt_std_stretch_axis"
+    const val ID_MT_STD_SWING = "mt_std_swing"
+
+    // Category 10: Repeat — 2 Pro + 6 Standard = 8 effects (Batch 12)
+    const val ID_REP_MOTION_TILE_AE = "rep_motion_tile_ae"
+    const val ID_REP_SCATTER_FIELD = "rep_scatter_field"
+    const val ID_REP_STD_GRID_REPEAT = "rep_std_grid_repeat"
+    const val ID_REP_STD_LINEAR_REPEAT = "rep_std_linear_repeat"
+    const val ID_REP_STD_RADIAL_REPEAT = "rep_std_radial_repeat"
+    const val ID_REP_STD_REPEAT = "rep_std_repeat"
+    const val ID_REP_STD_REPEAT_ALONG_PATH = "rep_std_repeat_along_path"
+    const val ID_REP_STD_SCATTER_REPEAT = "rep_std_scatter_repeat"
+
+    // Category 11: Matte/Mask/Key — 21 Pro + 11 Standard = 32 effects (Batch 13)
+    const val ID_MMK_BURN_FILM_AE = "mmk_burn_film_ae"
+    const val ID_MMK_BURNING_WIPE_AE = "mmk_burning_wipe_ae"
+    const val ID_MMK_BURNING_WIPE_PLUS = "mmk_burning_wipe_plus"
+    const val ID_MMK_DEPTH_3D_PHOTO = "mmk_depth_3d_photo"
+    const val ID_MMK_DEPTH_BLUR = "mmk_depth_blur"
+    const val ID_MMK_DEPTH_FOG = "mmk_depth_fog"
+    const val ID_MMK_DEPTH_MATTE = "mmk_depth_matte"
+    const val ID_MMK_DEPTH_RELIGHT = "mmk_depth_relight"
+    const val ID_MMK_DIAMOND_CHECKER_WIPE = "mmk_diamond_checker_wipe"
+    const val ID_MMK_DIGITAL_BLOCK_WIPE_AE = "mmk_digital_block_wipe_ae"
+    const val ID_MMK_DUST_WIPE = "mmk_dust_wipe"
+    const val ID_MMK_FADE_NOISE = "mmk_fade_noise"
+    const val ID_MMK_GRADIENT_WIPE_AE = "mmk_gradient_wipe_ae"
+    const val ID_MMK_LUMA_STAMPER_PLUS = "mmk_luma_stamper_plus"
+    const val ID_MMK_NOISE_CROSSFADE_WIPE = "mmk_noise_crossfade_wipe"
+    const val ID_MMK_PIXEL_WIPE_AE = "mmk_pixel_wipe_ae"
+    const val ID_MMK_SCALE_WIPE_AE = "mmk_scale_wipe_ae"
+    const val ID_MMK_SLICE_TRANSITION = "mmk_slice_transition"
+    const val ID_MMK_VENETIAN_BLINDS_AE = "mmk_venetian_blinds_ae"
+    const val ID_MMK_WIPE_CIRCLE = "mmk_wipe_circle"
+    const val ID_MMK_WIPE_PLUS = "mmk_wipe_plus"
+    const val ID_MMK_STD_ADVANCED_CHROMA_KEY = "mmk_std_advanced_chroma_key"
+    const val ID_MMK_STD_CHROMA_KEY = "mmk_std_chroma_key"
+    const val ID_MMK_STD_KEY_SPILL_CLEANER = "mmk_std_key_spill_cleaner"
+    const val ID_MMK_STD_LUMA_KEY = "mmk_std_luma_key"
+    const val ID_MMK_STD_LUMA_STAMPER = "mmk_std_luma_stamper"
+    const val ID_MMK_STD_MATTE_CHOKER = "mmk_std_matte_choker"
+    const val ID_MMK_STD_MATTE_FRINGE = "mmk_std_matte_fringe"
+    const val ID_MMK_STD_RADIAL_WIPE = "mmk_std_radial_wipe"
+    const val ID_MMK_STD_SOLID_MATTE = "mmk_std_solid_matte"
+    const val ID_MMK_STD_VIGNETTE = "mmk_std_vignette"
+    const val ID_MMK_STD_WIPE = "mmk_std_wipe"
+
+    // Category 12: Opacity/Visibility — 2 Pro + 7 Standard = 9 effects (Batch 12)
+    const val ID_OV_FLICKER_PRO = "ov_flicker_pro"
+    const val ID_OV_FLICKER_REDUCTION_AE = "ov_flicker_reduction_ae"
+    const val ID_OV_STD_BLINK = "ov_std_blink"
+    const val ID_OV_STD_BLOCK_DISSOLVE = "ov_std_block_dissolve"
+    const val ID_OV_STD_DISSOLVE = "ov_std_dissolve"
+    const val ID_OV_STD_FADE_IN_OUT = "ov_std_fade_in_out"
+    const val ID_OV_STD_FEATHER = "ov_std_feather"
+    const val ID_OV_STD_FLICKER = "ov_std_flicker"
+    const val ID_OV_STD_PULSE_OPACITY = "ov_std_pulse_opacity"
+
+    // Category 13: Text — 9 Pro + 6 Standard = 15 effects (Batch 13)
+    const val ID_TXT_ANIMATOR = "txt_animator"
+    const val ID_TXT_ANIMATOR_2 = "txt_animator_2"
+    const val ID_TXT_CASE_WAVE = "txt_case_wave"
+    const val ID_TXT_EVOLUTION = "txt_evolution"
+    const val ID_TXT_GLITCH = "txt_glitch"
+    const val ID_TXT_HIGHLIGHT = "txt_highlight"
+    const val ID_TXT_MARQUEE = "txt_marquee"
+    const val ID_TXT_SCATTER = "txt_scatter"
+    const val ID_TXT_WIGGLE = "txt_wiggle"
+    const val ID_TXT_STD_COUNT_UP_DOWN = "txt_std_count_up_down"
+    const val ID_TXT_STD_TEXT_PROGRESS = "txt_std_text_progress"
+    const val ID_TXT_STD_TEXT_RANDOMIZER = "txt_std_text_randomizer"
+    const val ID_TXT_STD_TEXT_SPACING = "txt_std_text_spacing"
+    const val ID_TXT_STD_TEXT_TRANSFORM = "txt_std_text_transform"
+    const val ID_TXT_STD_TIMECODE = "txt_std_timecode"
+
+    // Category 14: Other — Part 1: Pro / Modded Effects (35 effects — Batch 14)
+    const val ID_OTHER_2D_TUNNEL = "other_2d_tunnel"
+    const val ID_OTHER_2D_TUNNEL_V2 = "other_2d_tunnel_v2"
+    const val ID_OTHER_3D_EXTRUDE_FLAT = "other_3d_extrude_flat"
+    const val ID_OTHER_3D_EXTRUDE_POINTLIGHT = "other_3d_extrude_pointlight"
+    const val ID_OTHER_3D_SEASCAPE = "other_3d_seascape"
+    const val ID_OTHER_CARD_WIPE_AE = "other_card_wipe_ae"
+    const val ID_OTHER_CC_BALL_ACTION = "other_cc_ball_action"
+    const val ID_OTHER_CC_CARD_DANCE = "other_cc_card_dance"
+    const val ID_OTHER_COLOR_GRID = "other_color_grid"
+    const val ID_OTHER_COLOR_GRID_V2 = "other_color_grid_v2"
+    const val ID_OTHER_DNA = "other_dna"
+    const val ID_OTHER_DOTS_SPINNER = "other_dots_spinner"
+    const val ID_OTHER_ECHOSPACE_AE = "other_echospace_ae"
+    const val ID_OTHER_FAKE_3D = "other_fake_3d"
+    const val ID_OTHER_FINGERPRINT = "other_fingerprint"
+    const val ID_OTHER_FIREWORK_PARTICLE = "other_firework_particle"
+    const val ID_OTHER_FLAME = "other_flame"
+    const val ID_OTHER_FREEZE_FRAME_AE = "other_freeze_frame_ae"
+    const val ID_OTHER_GALAXY = "other_galaxy"
+    const val ID_OTHER_GRADIENT_DISPLACE = "other_gradient_displace"
+    const val ID_OTHER_HALF_FOLD_3D = "other_half_fold_3d"
+    const val ID_OTHER_HDR_QUALITY_CC = "other_hdr_quality_cc"
+    const val ID_OTHER_HIGHTECH_TUNNEL = "other_hightech_tunnel"
+    const val ID_OTHER_ISOLINE = "other_isoline"
+    const val ID_OTHER_JELLY_CUBES = "other_jelly_cubes"
+    const val ID_OTHER_LIGHT_PARTICLE = "other_light_particle"
+    const val ID_OTHER_LIGHT_SPEED = "other_light_speed"
+    const val ID_OTHER_LIGHTNING_SKY = "other_lightning_sky"
+    const val ID_OTHER_LINESCAPE = "other_linescape"
+    const val ID_OTHER_MAGIC_COLORTINT = "other_magic_colortint"
+    const val ID_OTHER_MANUAL_SHAKE = "other_manual_shake"
+    const val ID_OTHER_MANUAL_SHAKE_2 = "other_manual_shake_2"
+    const val ID_OTHER_METEOR = "other_meteor"
+    const val ID_OTHER_MONEY_FILTER = "other_money_filter"
+    const val ID_OTHER_NEW_FIREWORKS = "other_new_fireworks"
+
+    // Category 14: Other — Part 2A: Remaining Pro / Modded Effects (32 effects — Batch 15)
+    const val ID_OTHER_NEW_STARTRAILS = "other_new_startrails"
+    const val ID_OTHER_NEON_GRID = "other_neon_grid"
+    const val ID_OTHER_NIGHT_VISION = "other_night_vision"
+    const val ID_OTHER_OLD_FILM = "other_old_film"
+    const val ID_OTHER_OPTICAL_FLOW_BLUR = "other_optical_flow_blur"
+    const val ID_OTHER_PERSPECTIVE_GRID = "other_perspective_grid"
+    const val ID_OTHER_PLASMA_WAVE = "other_plasma_wave"
+    const val ID_OTHER_POSTERIZE_TIME_AE = "other_posterize_time_ae"
+    const val ID_OTHER_PRISM_SHIFT = "other_prism_shift"
+    const val ID_OTHER_RADIAL_SPEEDLINES = "other_radial_speedlines"
+    const val ID_OTHER_RETRO_SUN = "other_retro_sun"
+    const val ID_OTHER_RGB_TRAIL = "other_rgb_trail"
+    const val ID_OTHER_SCANNER_LINE = "other_scanner_line"
+    const val ID_OTHER_SCREEN_TEAR = "other_screen_tear"
+    const val ID_OTHER_SIMPLE_GRID = "other_simple_grid"
+    const val ID_OTHER_SPEEDLINES_PLUS = "other_speedlines_plus"
+    const val ID_OTHER_STAR_TRAILS = "other_star_trails"
+    const val ID_OTHER_SUNSET = "other_sunset"
+    const val ID_OTHER_SYNTHWAVE = "other_synthwave"
+    const val ID_OTHER_TIME_DIFFERENCE_AE = "other_time_difference_ae"
+    const val ID_OTHER_TIME_DISPLACEMENT_AE = "other_time_displacement_ae"
+    const val ID_OTHER_TIME_ECHO_AE = "other_time_echo_ae"
+    const val ID_OTHER_TIME_SLICE = "other_time_slice"
+    const val ID_OTHER_TIME_WARP_AE = "other_time_warp_ae"
+    const val ID_OTHER_TIME_WARP_RGB = "other_time_warp_rgb"
+    const val ID_OTHER_TRAILS_AE = "other_trails_ae"
+    const val ID_OTHER_TWIXTOR_AE = "other_twixtor_ae"
+    const val ID_OTHER_VCR_DISTORTION_PLUS = "other_vcr_distortion_plus"
+    const val ID_OTHER_VHS_NOISE = "other_vhs_noise"
+    const val ID_OTHER_VORTEX_DUST = "other_vortex_dust"
+    const val ID_OTHER_VOXEL_TUNNEL = "other_voxel_tunnel"
+    const val ID_OTHER_WIDE_TIME_AE = "other_wide_time_ae"
+
+    // Category 14: Other — Part 2B: Standard Alight Motion Other Effects (9 effects — Batch 15)
+    const val ID_OTHER_STD_CHANNEL_REMAP_HSV = "other_std_channel_remap_hsv"
+    const val ID_OTHER_STD_CHANNEL_REMAP_RGB = "other_std_channel_remap_rgb"
+    const val ID_OTHER_STD_COPY_BACKGROUND = "other_std_copy_background"
+    const val ID_OTHER_STD_ECHO_KEYFRAMES = "other_std_echo_keyframes"
+    const val ID_OTHER_STD_FILL_BEHIND = "other_std_fill_behind"
+    const val ID_OTHER_STD_MAGNIFY_BACKGROUND = "other_std_magnify_background"
+    const val ID_OTHER_STD_PARENTING_HELPER = "other_std_parenting_helper"
+    const val ID_OTHER_STD_TIME_QUANTIZATION = "other_std_time_quantization"
+    const val ID_OTHER_STD_VR_COMBINED = "other_std_vr_combined"
+
+    val allEffects: List<EffectDefinition>
+        get() = EffectRegistry.allEffects
+
+    val SUPPORTED_EFFECT_IDS: Set<String>
+        get() = EffectRegistry.supportedIds
+
+    fun findById(id: String): EffectDefinition? = EffectRegistry.findById(id)
+
+    fun isSupported(id: String): Boolean = EffectRegistry.isSupported(id)
+
+    fun isTimeDependent(id: String): Boolean = EffectRegistry.findById(id)?.isTimeDependent == true
 
     fun byCategory(category: EffectCategory): List<EffectDefinition> =
-        allEffects.filter { it.category == category || category in it.secondaryCategories }
+        EffectRegistry.byCategory(category)
+
+    fun byNodeMotionSubCategory(sub: NodeMotionSubCategory): List<EffectDefinition> =
+        EffectRegistry.byNodeMotionSubCategory(sub)
 }

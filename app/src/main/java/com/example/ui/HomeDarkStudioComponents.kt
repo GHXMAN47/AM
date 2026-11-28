@@ -499,24 +499,24 @@ private fun HomeExpandedSectionContent(
         }
 
         "palette_color" -> {
-            val crispWarm = remember { StudioPresetLibrary.findById(StudioPresetLibrary.PRESET_CRISP_WARM_HDR_ID) }
+            val cleanExplosion = remember { StudioPresetLibrary.findById("text_fx_clean_explosion") }
             Text(
-                text = "Launch 1-tap Color Correction stacks including the 13-layer Crisp Warm HDR pipeline.",
+                text = "Launch 1-tap kinetic Text Animator & Text Explosion presets directly in a new composition.",
                 style = MaterialTheme.typography.bodySmall,
                 color = StudioTextSecondary
             )
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                if (crispWarm != null) {
+                if (cleanExplosion != null) {
                     HomeQuickActionPill(
-                        label = "Try Crisp Warm HDR",
+                        label = "Try Text Explosion",
                         icon = Icons.Filled.AutoAwesome,
                         highlighted = true,
-                        onClick = { onApplyPresetNewProject(crispWarm) },
+                        onClick = { onApplyPresetNewProject(cleanExplosion) },
                         modifier = Modifier.weight(1.2f)
                     )
                 }
                 HomeQuickActionPill(
-                    label = "All CC Presets",
+                    label = "All Text Presets",
                     icon = Icons.Outlined.ColorLens,
                     onClick = { onNavigateTab(DashboardTab.PRESETS) },
                     modifier = Modifier.weight(1f)
@@ -611,12 +611,12 @@ private fun HomeExpandedSectionContent(
 
         "effect_browser" -> {
             Text(
-                text = "Includes Deep Glow (silhouette-tracking bloom), MBL Looks, Sapphire S_Sharpen & S_Glow, BCC Unsharp Mask 3, and 12 visual categories.",
+                text = "Streamlined GPU-accelerated Effects Suite: Text Explosion, Deep Glow, and Bevel Alpha.",
                 style = MaterialTheme.typography.bodySmall,
                 color = StudioTextSecondary
             )
             HomeQuickActionPill(
-                label = "Browse Presets (Text / CC / Shake)",
+                label = "Browse Text Presets",
                 icon = Icons.Filled.AutoAwesome,
                 highlighted = true,
                 onClick = { onNavigateTab(DashboardTab.PRESETS) },
@@ -1292,7 +1292,7 @@ fun StudioProfileDialog(
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Projects Saved: ${state.projects.size}", color = StudioTextPrimary, style = MaterialTheme.typography.bodyMedium)
                 Text("Reusable Elements: ${state.elements.size}", color = StudioTextPrimary, style = MaterialTheme.typography.bodyMedium)
-                Text("Built-in Presets: ${StudioPresetLibrary.allPresets().size} (Text, CC, Shake)", color = StudioTextSecondary, style = MaterialTheme.typography.bodySmall)
+                Text("Built-in Presets: ${StudioPresetLibrary.allPresets().size} (Text & Explosion)", color = StudioTextSecondary, style = MaterialTheme.typography.bodySmall)
                 Text("Default Output: ${state.defaultNewProjectRes.label} · ${state.defaultNewProjectFps}fps", color = StudioTextSecondary, style = MaterialTheme.typography.bodySmall)
             }
         },

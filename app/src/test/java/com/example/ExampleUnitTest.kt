@@ -224,102 +224,22 @@ class ExampleUnitTest {
   }
 
   @Test
-  fun proceduralTextures_all5ExistWithExactDefaultsAndRenderCleanly() {
-    // Confirm Grain Static and Scan Lines were NOT added
-    assertNull(EffectCatalog.allEffects.firstOrNull { it.name.equals("Grain Static", ignoreCase = true) })
-    assertNull(EffectCatalog.allEffects.firstOrNull { it.name.equals("Scan Lines", ignoreCase = true) })
-
-    val cells = EffectCatalog.allEffects.first { it.id == "pro_texture_cells" }.createInstance()
-    assertEquals(16.00f, cells.eval("frequency", 0L, -1f), 0.001f)
-    assertEquals(1.00f, cells.eval("freqRelX", 0L, -1f), 0.001f)
-    assertEquals(0.23f, cells.eval("seed", 0L, -1f), 0.001f)
-    assertEquals(0f, cells.eval("rotateCenters", 0L, -1f), 0.001f)
-    assertEquals(-90f, cells.eval("rotateSpeed", 0L, -1f), 0.001f)
-    assertEquals(1.000f, cells.eval("brightness1", 0L, -1f), 0.001f)
-    assertEquals(0.00f, cells.eval("offset0", 0L, -1f), 0.001f)
-    assertFalse(cells.evalBool("invert", 0L, true))
-
-    val flux = EffectCatalog.allEffects.first { it.id == "pro_texture_flux" }.createInstance()
-    assertEquals(4.00f, flux.eval("frequency", 0L, -1f), 0.001f)
-    assertEquals(2, flux.evalInt("octaves", 0L, -1))
-    assertEquals(0.23f, flux.eval("seed", 0L, -1f), 0.001f)
-    assertEquals(1.00f, flux.eval("bubbleAmount", 0L, -1f), 0.001f)
-    assertEquals(60.0f, flux.eval("bubbleSmooth", 0L, -1f), 0.01f)
-    assertEquals(0.300f, flux.eval("morphSpeed", 0L, -1f), 0.001f)
-    assertEquals(0.000f, flux.eval("morphX", 0L, -1f), 0.001f)
-    assertEquals(1.000f, flux.eval("morphY", 0L, -1f), 0.001f)
-
-    val loopsDef = EffectCatalog.allEffects.first { it.id == "pro_texture_loops" }
-    val loops = loopsDef.createInstance()
-    assertEquals(3.00f, loops.eval("frequency", 0L, -1f), 0.001f)
-    assertEquals(4.00f, loops.eval("loopFreq", 0L, -1f), 0.001f)
-    assertEquals(0.100f, loops.eval("phaseSpeed", 0L, -1f), 0.001f)
-    assertEquals(1.00f, loops.eval("seed", 0L, -1f), 0.001f)
-    assertEquals(0.100f, loops.eval("thickness", 0L, -1f), 0.001f)
-    assertEquals(0.200f, loops.eval("softness", 0L, -1f), 0.001f)
-    assertEquals(listOf("Diff", "Add", "Max"), loopsDef.params.first { it.key == "combineLoops" }.options)
-
-    val plasma = EffectCatalog.allEffects.first { it.id == "pro_texture_plasma" }.createInstance()
-    assertEquals(1.20f, plasma.eval("noiseFreq", 0L, -1f), 0.001f)
-    assertEquals(4, plasma.evalInt("noiseOctaves", 0L, -1))
-    assertEquals(0.12f, plasma.eval("noiseSeed", 0L, -1f), 0.001f)
-    assertEquals(4.50f, plasma.eval("layers", 0L, -1f), 0.001f)
-    assertEquals(0.500f, plasma.eval("threshold", 0L, -1f), 0.001f)
-    assertEquals(3.00f, plasma.eval("glowBrightness", 0L, -1f), 0.001f)
-    assertEquals(240f, plasma.eval("glowWidth", 0L, -1f), 0.01f)
-    assertEquals(0.60f, plasma.eval("glowWidthRed", 0L, -1f), 0.001f)
-    assertEquals(1.20f, plasma.eval("glowWidthGrn", 0L, -1f), 0.001f)
-    assertEquals(1.80f, plasma.eval("glowWidthBlue", 0L, -1f), 0.001f)
-
-    val turbDef = EffectCatalog.allEffects.first { it.id == "pro_turbulent_noise" }
-    val turb = turbDef.createInstance()
-    assertEquals(listOf("Basic", "Turbulent Smooth", "Dynamic", "Cloudy"), turbDef.params.first { it.key == "fractalType" }.options)
-    assertEquals(listOf("Soft Linear", "Linear", "Block", "Spline"), turbDef.params.first { it.key == "noiseType" }.options)
-    assertEquals(listOf("Clip", "Soft Clamp", "Allow HDR Results"), turbDef.params.first { it.key == "overflow" }.options)
-    assertEquals(100.0f, turb.eval("contrast", 0L, -1f), 0.01f)
-    assertEquals(0.0f, turb.eval("brightness", 0L, -1f), 0.01f)
-    assertEquals(6.0f, turb.eval("complexity", 0L, -1f), 0.01f)
-    assertEquals(100.0f, turb.eval("opacity", 0L, -1f), 0.01f)
-
-    // Render all 5 on a 64x64 opaque square and verify non-trivial structured procedural variation + alpha preservation
-    val w = 64
-    val h = 64
-    val srcPx = IntArray(w * h) { 0xFF404040.toInt() }
-    val renderer = com.example.engine.ProceduralTexturesRenderer
-
-    val pCells = renderer.processTextureCellsPixels(srcPx, w, h, cells, 500L)
-    val pFlux = renderer.processTextureFluxPixels(srcPx, w, h, flux, 500L)
-    val pLoops = renderer.processTextureLoopsPixels(srcPx, w, h, loops, 500L)
-    val pPlasma = renderer.processTexturePlasmaPixels(srcPx, w, h, plasma, 500L, 1f)
-    val pTurb = renderer.processTurbulentNoisePixels(srcPx, w, h, turb, 500L, 1f)
-
-    listOf(
-      "Texture Cells" to pCells,
-      "Texture Flux" to pFlux,
-      "Texture Loops" to pLoops,
-      "Texture Plasma" to pPlasma,
-      "Turbulent Noise" to pTurb
-    ).forEach { (label, out) ->
-      assertEquals("$label size mismatch", w * h, out.size)
-      assertTrue("$label should produce rich tonal variation", out.toSet().size > 16)
-      assertTrue("$label must preserve opaque alpha", out.all { (it ushr 24) == 0xFF })
-    }
-
-    // Verify Turbulent Noise Cycle Evolution wraps 0° and 360° identically
-    val turbCycle0 = turb.copy(
-      params = turb.params +
-        ("cycleEvolution" to com.example.model.AnimatedProperty(1f)) +
-        ("cycleRevolutions" to com.example.model.AnimatedProperty(1f)) +
-        ("evolution" to com.example.model.AnimatedProperty(0f))
+  fun effectCatalog_customCategoryStrictlyContainsThreeEffectsAndRemovesLegacyEffects() {
+    val customIds = com.example.model.effects.EffectRegistry
+      .byCategory(com.example.model.EffectCategory.CUSTOM)
+      .map { it.id }
+    assertEquals(
+      listOf("ae_text_explosion", "ae_deep_glow", "ae_bevel_alpha"),
+      customIds
     )
-    val turbCycle360 = turbCycle0.copy(
-      params = turbCycle0.params + ("evolution" to com.example.model.AnimatedProperty(360f))
-    )
-    assertArrayEquals(
-      "Turbulent Noise Cycle Evolution should match seamlessly at 0° and 360°",
-      renderer.processTurbulentNoisePixels(srcPx, w, h, turbCycle0, 0L, 1f),
-      renderer.processTurbulentNoisePixels(srcPx, w, h, turbCycle360, 0L, 1f)
-    )
+    assertTrue(EffectCatalog.isSupported("ae_text_explosion"))
+    assertTrue(EffectCatalog.isSupported("ae_deep_glow"))
+    assertTrue(EffectCatalog.isSupported("ae_bevel_alpha"))
+    assertNull(EffectCatalog.findById("ae_saber"))
+    assertNull(EffectCatalog.findById("exposure_gamma"))
+    assertNull(EffectCatalog.findById("pro_texture_cells"))
+    assertFalse(EffectCatalog.isSupported("ae_saber"))
+    assertFalse(EffectCatalog.isSupported("ae_magic_bullet_looks"))
   }
 
   @Test
@@ -811,63 +731,14 @@ class ExampleUnitTest {
   }
 
   @Test
-  fun crispWarmHdrPreset_updatedInPlaceWithSmoothCreamyMatteAndEditableWithoutDuplicates() {
+  fun studioPresetLibrary_keepsTextAnimatorAndExplosionPresetsOnly() {
     val lib = com.example.model.StudioPresetLibrary
-    val id = lib.PRESET_CRISP_WARM_HDR_ID
-    lib.resetCcPresetToDefault(id)
-
-    val ccListBefore = lib.byCategory(com.example.model.StudioPresetCategory.CC)
-    assertTrue("CC tab must have presets", ccListBefore.isNotEmpty())
-    // Verify ZERO duplicates for the existing Crisp Warm HDR preset
-    assertEquals(1, ccListBefore.count { it.id == id })
-    val preset = ccListBefore.first { it.id == id }
-    assertEquals("Crisp Warm HDR", preset.name)
-
-    // Verify smooth warm creamy cinematic matte default grading parameters (no blown whites, lifted matte blacks, soft bloom, soft cinema vignette)
-    val defParams = lib.getCcParams(id)
-    assertTrue("Highlights must pull back softly to prevent bright clipping", defParams.highlights < 0f)
-    assertTrue("Blacks/Lift must create lifted creamy matte blacks", defParams.blacksLift > 0.02f)
-    assertTrue("Temperature must give warm golden-amber midtones", defParams.temperature > 0.1f)
-    assertTrue("Sharpen must stay gentle with zero harsh halos", defParams.sharpen in 0.05f..0.40f)
-    assertTrue("Glow/Bloom must be subtle", defParams.glowBloom in 0.10f..0.45f)
-    assertTrue("Top/Bottom cinematic vignette must be active", defParams.vignette > 0.15f)
-
-    val stack = preset.buildEffects!!.invoke(0L, 5000L)
-    assertEquals("Crisp Warm HDR must build the clean 5-pass creamy matte stack", 5, stack.size)
-    assertEquals(
-      listOf("ae_magic_bullet_looks", "ae_looks_colorista", "ae_s_sharpen", "ae_s_glow", "vignette"),
-      stack.map { it.definitionId }
-    )
-    assertEquals(defParams.highlights, stack[1].eval("highlights", 0L, 0f), 0.01f)
-    assertEquals(defParams.blacksLift, stack[1].eval("blacksLift", 0L, 0f), 0.001f)
-    assertEquals(0, stack[3].evalInt("combineMode", 0L, -1)) // Screen blend
-    assertTrue("Vignette must activate soft top/bottom cinematic bars", stack[4].eval("cinematicBars", 0L, 0f) > 0.15f)
-
-    // Verify in-place Edit & Save / Update Preset overwrites the exact same preset with ZERO duplicates
-    val edited = defParams.copy(exposure = 0.18f, temperature = 0.42f, vignette = 0.55f)
-    lib.updateCcPresetInPlace(id, edited)
-    val ccListAfter = lib.byCategory(com.example.model.StudioPresetCategory.CC)
-    assertEquals("Editing CC preset must NEVER create duplicate entries", ccListBefore.size, ccListAfter.size)
-    assertEquals(1, ccListAfter.count { it.id == id })
-    assertEquals(0.18f, lib.getCcParams(id).exposure, 0.001f)
-    assertEquals(0.42f, lib.getCcParams(id).temperature, 0.001f)
-    assertEquals(0.55f, lib.getCcParams(id).vignette, 0.001f)
-
-    // Restore default so no state leaks across tests
-    lib.resetCcPresetToDefault(id)
-    assertEquals(defParams.exposure, lib.getCcParams(id).exposure, 0.001f)
-
-    // Verify all 3 Preset categories and ResolutionPreset constants remain intact
-    assertTrue(lib.byCategory(com.example.model.StudioPresetCategory.TEXT_ANIMATOR).isNotEmpty())
-    assertTrue(lib.byCategory(com.example.model.StudioPresetCategory.SHAKE).isNotEmpty())
-    assertEquals(
-      listOf(
-        com.example.model.ResolutionPreset.RES_720P,
-        com.example.model.ResolutionPreset.RES_1080P,
-        com.example.model.ResolutionPreset.RES_4K
-      ).size,
-      3
-    )
+    assertEquals(listOf(com.example.model.StudioPresetCategory.TEXT_ANIMATOR), com.example.model.StudioPresetCategory.entries)
+    val presets = lib.byCategory(com.example.model.StudioPresetCategory.TEXT_ANIMATOR)
+    assertTrue("Text Animator & Explosion presets must be available", presets.isNotEmpty())
+    assertTrue(presets.any { it.id == "text_fx_clean_explosion" })
+    assertTrue(presets.any { it.id == "text_fx_flicker_explosion" })
+    assertEquals(3, com.example.model.ResolutionPreset.entries.size)
   }
 
   @Test
@@ -1681,89 +1552,27 @@ class ExampleUnitTest {
   }
 
   @Test
-  fun electricEdgeSaber_catalogPresetsContourTracingAndCompositing_workAccurately() {
-    // 1. Registered under Drawing & Edge with exact display name and 9 presets
-    val def = EffectCatalog.allEffects.firstOrNull { it.id == com.example.engine.ProElectricEdgeSaberRenderer.EFFECT_ID }
-    assertNotNull("Electric Edge (Saber) definition missing", def)
-    assertEquals("Electric Edge (Saber)", def!!.name)
-    assertEquals(com.example.model.EffectCategory.DRAWING_EDGE, def.category)
-    assertEquals(9, com.example.engine.ElectricEdgeSaberPreset.entries.size)
+  fun tightAlphaBounds_cropsActiveRegionWithMarginAndDetectsEmptyBuffers() {
+    val w = 200
+    val h = 120
+    val emptyPx = IntArray(w * h)
+    val emptyBounds = com.example.engine.TightAlphaBounds.computeFromPixels(emptyPx, w, h, marginPx = 8)
+    assertTrue(emptyBounds.isEmpty)
 
-    // 2. Applying each of the 9 presets updates all underlying parameters cleanly
-    var inst = def.createInstance()
-    for (preset in com.example.engine.ElectricEdgeSaberPreset.entries) {
-      inst = com.example.engine.ProElectricEdgeSaberRenderer.applyPreset(inst, preset, 0L)
-      assertEquals(preset.index, inst.evalInt("preset", 0L))
-      assertEquals(preset.glowColor, inst.evalColor("glowColor"))
-      assertEquals(preset.coreSize, inst.eval("coreSize", 0L), 0.01f)
-      assertEquals(preset.glowIntensity, inst.eval("glowIntensity", 0L), 0.01f)
-      assertEquals(preset.glowSpread, inst.eval("glowSpread", 0L), 0.01f)
-      assertEquals(preset.glowBias, inst.eval("glowBias", 0L), 0.01f)
-      assertEquals(preset.coreDistortion, inst.eval("coreDistortion", 0L), 0.01f)
-      assertEquals(preset.distortionType, inst.evalInt("distortionType", 0L))
-      assertEquals(preset.glowDistortion, inst.eval("glowDistortion", 0L), 0.01f)
-      assertEquals(preset.windSpeed, inst.eval("windSpeed", 0L), 0.01f)
-      assertEquals(preset.windDirection, inst.eval("windDirection", 0L), 0.01f)
-      assertEquals(preset.flickerIntensity, inst.eval("flickerIntensity", 0L), 0.01f)
-      assertEquals(preset.flickerSpeed, inst.eval("flickerSpeed", 0L), 0.01f)
-    }
-
-    // 3. Moore-Neighbor contour loop tracing detects both outer and inner ring boundaries (like letter 'O')
-    val w = 64
-    val h = 64
-    val ringAlpha = FloatArray(w * h)
-    for (y in 0 until h) {
-      for (x in 0 until w) {
-        val d = kotlin.math.hypot((x - 32).toDouble(), (y - 32).toDouble()).toFloat()
-        if (d in 10f..22f) ringAlpha[y * w + x] = 1f
+    val px = IntArray(w * h)
+    for (y in 40..60) {
+      for (x in 80..110) {
+        px[y * w + x] = 0xFFFFFFFF.toInt()
       }
     }
-    val loops = com.example.engine.ProElectricEdgeSaberRenderer.extractContourLoops(ringAlpha, w, h)
-    assertTrue("Should detect closed contour loops on alpha ring", loops.isNotEmpty())
-    assertTrue("Outer contour loop should have ordered arc-length u from 0 to ~1", loops.first().last().u > 0.85f)
-
-    // 4. Trim & Taper + Mask Evolution
-    val (visMid, segMid) = com.example.engine.ProElectricEdgeSaberRenderer.evaluateTrimAndTaper(
-      u = 0.50f, startOffsetNorm = 0.25f, endOffsetNorm = 0.75f, evolutionNorm = 0f
-    )
-    assertTrue("Midpoint inside [25%, 75%] should be visible", visMid > 0.95f)
-    assertEquals(0.50f, segMid, 0.02f)
-    val (visOut, _) = com.example.engine.ProElectricEdgeSaberRenderer.evaluateTrimAndTaper(
-      u = 0.10f, startOffsetNorm = 0.25f, endOffsetNorm = 0.75f, evolutionNorm = 0f
-    )
-    assertTrue("Point outside [25%, 75%] should be trimmed out", visOut < 0.05f)
-
-    // 5. Dual distortion types (Energy, Fluid, Smoke) & high-voltage flicker
-    for (distType in 0..2) {
-      val (dx, dy) = com.example.engine.ProElectricEdgeSaberRenderer.evaluateCoreDisplacement(
-        x = 120f, y = 85f, nx = 1f, ny = 0f, u = 0.4f,
-        distortionType = distType, amountNorm = 0.65f, noiseScale = 2.0f, noiseSpeed = 3.0f,
-        sec = 1.25f, windDx = 0f, windDy = -1f, scalePx = 1f
-      )
-      assertTrue("Distortion type $distType must produce finite displacement", dx.isFinite() && dy.isFinite())
-    }
-    val flk1 = com.example.engine.ProElectricEdgeSaberRenderer.evaluateHighVoltageFlicker(1.37f, 45f, 16f)
-    val flk2 = com.example.engine.ProElectricEdgeSaberRenderer.evaluateHighVoltageFlicker(1.37f, 45f, 16f)
-    assertEquals("Flicker must be deterministic for export consistency", flk1, flk2, 0.0001f)
-    assertTrue("Flicker stays in safe range", flk1 in 0.15f..1.45f)
-
-    // 6. Zero black background artifacts across Transparent, Add, and Screen composite modes
-    for (mode in 0..2) {
-      val emptyPx = com.example.engine.ProElectricEdgeSaberRenderer.compositeSaberPixel(
-        srcArgb = 0x00000000, energyR = 0f, energyG = 0f, energyB = 0f, compositeMode = mode
-      )
-      assertEquals("Mode $mode must produce fully transparent pixel when source and energy are empty", 0, emptyPx)
-    }
-    val addOverDark = com.example.engine.ProElectricEdgeSaberRenderer.compositeSaberPixel(
-      srcArgb = 0xFF202020.toInt(), energyR = 0.0f, energyG = 0.8f, energyB = 1.0f, compositeMode = 1
-    )
-    assertEquals(255, (addOverDark ushr 24) and 0xFF)
-    assertTrue("Add mode must brighten blue channel over source", (addOverDark and 0xFF) > 220)
-    val screenOverDark = com.example.engine.ProElectricEdgeSaberRenderer.compositeSaberPixel(
-      srcArgb = 0xFF404040.toInt(), energyR = 0.0f, energyG = 0.5f, energyB = 0.9f, compositeMode = 2
-    )
-    assertEquals(255, (screenOverDark ushr 24) and 0xFF)
-    assertTrue("Screen mode must brighten blue channel smoothly", (screenOverDark and 0xFF) > 220)
+    val cropped = com.example.engine.TightAlphaBounds.computeFromPixels(px, w, h, marginPx = 10)
+    assertFalse(cropped.isEmpty)
+    assertEquals(70, cropped.left)
+    assertEquals(30, cropped.top)
+    assertEquals(121, cropped.right)
+    assertEquals(71, cropped.bottom)
+    assertEquals(51, cropped.width)
+    assertEquals(41, cropped.height)
   }
 
   @Test
@@ -1824,21 +1633,76 @@ class ExampleUnitTest {
   }
 
   @Test
-  fun filmicToneMath_softKneePreventsHighlightClippingAndClampsSharpenHalos() {
-    val fm = com.example.engine.FilmicToneMath
-    // Soft-knee highlight shoulder compresses intense skies smoothly below ceiling (never flat 1.0 clip)
-    val soft1 = fm.filmicSoftShoulder(1.0f, knee = 0.72f, ceiling = 0.975f)
-    val soft2 = fm.filmicSoftShoulder(1.8f, knee = 0.72f, ceiling = 0.975f)
-    assertTrue("Filmic shoulder must stay strictly below hard white clip", soft1 < 0.975f && soft2 <= 0.975f)
-    assertTrue("Filmic shoulder must remain monotonic", soft2 > soft1)
+  fun exportOptimization_linearEglTimestampsPtsNormalizationAndVerificationDiagnostics() {
+    // 1. Exact monotonic nanosecond timestamps at 30fps and 60fps
+    val pts30 = (0 until 60).map { com.example.engine.HardwareSurfaceEncoderHelper.computeLinearPresentationTimeNs(it, 30) }
+    assertEquals(0L, pts30[0])
+    assertEquals(1_000_000_000L, pts30[30])
+    assertTrue("30fps nanosecond timestamps must be strictly increasing", pts30.zipWithNext().all { (a, b) -> b > a })
 
-    // Matte black lift lifts pure black (0f) to soft matte floor
-    val lifted = fm.applyMatteBlackLift(0f, 0.065f)
-    assertEquals(0.065f, lifted, 0.002f)
+    val pts60 = (0 until 120).map { com.example.engine.HardwareSurfaceEncoderHelper.computeLinearPresentationTimeNs(it, 60) }
+    assertEquals(0L, pts60[0])
+    assertEquals(1_000_000_000L, pts60[60])
+    assertTrue("60fps nanosecond timestamps must be strictly increasing", pts60.zipWithNext().all { (a, b) -> b > a })
 
-    // Anti-halo sharpen clamp stops extreme positive detail deltas on bright sky boundaries from blowing to 255 white ring
-    val brightEdge = fm.clampSharpenOvershoot(srcChannel255 = 230, rawDetailDelta = 120f, maxBoost255 = 24f)
-    assertTrue("Anti-halo clamp must prevent harsh white ringing (got $brightEdge)", brightEdge < 252)
+    // 2. SequentialVideoDecoder unconditional PTS origin normalization (> 1s container offset)
+    val (norm0, origin0) = com.example.engine.SequentialVideoDecoder.normalizePtsUs(5_000_000L, -1L, -1L)
+    val (norm1, origin1) = com.example.engine.SequentialVideoDecoder.normalizePtsUs(5_033_333L, origin0, norm0)
+    val (normDup, _) = com.example.engine.SequentialVideoDecoder.normalizePtsUs(5_033_333L, origin1, norm1)
+    assertEquals(5_000_000L, origin0)
+    assertEquals(0L, norm0)
+    assertEquals(33_333L, norm1)
+    assertTrue("Duplicate raw PTS must still advance monotonically", normDup > norm1)
+
+    // 3. ExportStateHash detects identical static hold frames vs moving animated frames
+    val animText = com.example.model.LayerNode(
+      id = "t1",
+      name = "Title",
+      type = com.example.model.LayerType.TEXT,
+      startTimeMs = 0L,
+      endTimeMs = 4000L,
+      textData = com.example.model.TextLayerData(text = "HOLD THEN MOVE"),
+      transform = com.example.model.TransformData(
+        posX = com.example.model.AnimatedProperty(
+          baseValue = 0f,
+          keyframes = listOf(
+            com.example.model.Keyframe(timeMs = 1000L, value = 0f),
+            com.example.model.Keyframe(timeMs = 2000L, value = 240f)
+          )
+        )
+      )
+    )
+    val testProj = com.example.model.Project(name = "StaticCacheTest", durationMs = 4000L, layers = listOf(animText))
+    val hHoldA = com.example.engine.ExportStateHash.hashFullFrame(testProj, 100L, 100_000L, 1080, 1920, true)
+    val hHoldB = com.example.engine.ExportStateHash.hashFullFrame(testProj, 500L, 500_000L, 1080, 1920, true)
+    val hMoving = com.example.engine.ExportStateHash.hashFullFrame(testProj, 1500L, 1_500_000L, 1080, 1920, true)
+    assertEquals("Static hold frames must yield identical frame state hash", hHoldA, hHoldB)
+    assertNotEquals("Animated frame must produce a distinct frame state hash", hHoldA, hMoving)
+
+    // 3. ExportResult frame verification diagnostic strings
+    val videoRes = com.example.engine.ExportResult(
+      format = com.example.engine.ExportFormat.MP4_VIDEO,
+      fileName = "reel.mp4",
+      displayPath = "Movies/reel.mp4",
+      uri = null,
+      localPreviewPath = null,
+      previewPosterPath = null,
+      mimeType = "video/mp4",
+      width = 1080,
+      height = 1920,
+      fps = 30,
+      durationMs = 6000L,
+      frameCount = 180,
+      fileSizeBytes = 1024L,
+      savedToGallery = false,
+      totalFramesWritten = 180,
+      uniqueDecodedSourceFrames = 178,
+      hasVideoSourceLayers = true
+    )
+    assertEquals("180 frames @ 30fps • 178 unique source frames", videoRes.formatVerificationDiagnostic())
+
+    val gfxRes = videoRes.copy(fps = 60, frameCount = 240, totalFramesWritten = 240, hasVideoSourceLayers = false)
+    assertEquals("240 frames @ 60fps", gfxRes.formatVerificationDiagnostic())
   }
 
   @Test
@@ -2700,9 +2564,6 @@ class ExampleUnitTest {
   @Test
   fun velocityMotionBlur_stationaryBypass_bezierZoomVelocity_axisToggles_andWeights255() {
     val engine = com.example.engine.VelocityMotionBlurEngine
-    val mbDef = EffectCatalog.findById(engine.EFFECT_ID)
-    assertNotNull("Motion Blur effect must exist in BLUR category", mbDef)
-    assertEquals(com.example.model.EffectCategory.BLUR, mbDef!!.category)
 
     // 1. Sample weights must sum to exact 255 for all sample counts 2..16 (zero darkening in PorterDuff.ADD)
     for (n in 2..16) {
@@ -2713,7 +2574,7 @@ class ExampleUnitTest {
     }
 
     // 2. Stationary layer drops automatically to zero blur (0 samples)
-    val mbInst = mbDef.createInstance()
+    val mbInst = engine.createDefaultInstance()
     val staticLayer = com.example.model.LayerNode(
       id = "static_1",
       name = "Static Clip",
@@ -2821,7 +2682,7 @@ class ExampleUnitTest {
   @Test
   fun velocityMotionBlur_nullParentOrbit_and3DCameraPropagationRespects2DVs3D() {
     val engine = com.example.engine.VelocityMotionBlurEngine
-    val mbInst = EffectCatalog.findById(engine.EFFECT_ID)!!.createInstance()
+    val mbInst = engine.createDefaultInstance()
 
     // 1. 3D Null Object spinning fast carries child 3D layer -> triggers both position & angle blur
     val nullRig = com.example.model.LayerNode(
@@ -2931,6 +2792,422 @@ class ExampleUnitTest {
     )
     assertFalse("Moving 3D Camera must induce directional motion blur on stationary 3D layer", camBlurMetrics.isStationary)
     assertTrue("Camera pan must register significant screen-space velocity on 3D layer", camBlurMetrics.deltaPosPx > 15f)
+  }
+
+  @Test
+  fun effectRegistry_14Categories_12NodeMotionSubTabs_andZeroStubIntegrity() {
+    val registry = com.example.model.effects.EffectRegistry
+    val expectedCategories = listOf(
+      "Custom",
+      "Node Motion",
+      "Color & Light",
+      "Drawing & Edge",
+      "Blur",
+      "Distortion/Warp",
+      "Procedural",
+      "3D",
+      "Move/Transform",
+      "Repeat",
+      "Matte/Mask/Key",
+      "Opacity/Visibility",
+      "Text",
+      "Other"
+    )
+    assertEquals(14, com.example.model.EffectCategory.entries.size)
+    assertEquals(expectedCategories, com.example.model.EffectCategory.entries.map { it.label })
+    assertEquals(14, registry.modules.size)
+
+    val expectedSubTabs = listOf(
+      "Blur", "Color", "Light", "Distort", "Stylize", "Generate",
+      "Texture", "Channel", "Transition", "Time", "Shake", "Controls"
+    )
+    assertEquals(12, com.example.model.NodeMotionSubCategory.entries.size)
+    assertEquals(expectedSubTabs, com.example.model.NodeMotionSubCategory.entries.map { it.label })
+
+    assertEquals(3, registry.byCategory(com.example.model.EffectCategory.CUSTOM).size)
+    assertEquals(15, registry.byNodeMotionSubCategory(com.example.model.NodeMotionSubCategory.BLUR).size)
+    assertEquals(12, registry.byNodeMotionSubCategory(com.example.model.NodeMotionSubCategory.COLOR).size)
+    assertEquals(8, registry.byNodeMotionSubCategory(com.example.model.NodeMotionSubCategory.LIGHT).size)
+    assertEquals(22, registry.byNodeMotionSubCategory(com.example.model.NodeMotionSubCategory.DISTORT).size)
+    assertEquals(21, registry.byNodeMotionSubCategory(com.example.model.NodeMotionSubCategory.STYLIZE).size)
+    assertEquals(16, registry.byNodeMotionSubCategory(com.example.model.NodeMotionSubCategory.GENERATE).size)
+    assertEquals(10, registry.byNodeMotionSubCategory(com.example.model.NodeMotionSubCategory.TEXTURE).size)
+    assertEquals(15, registry.byNodeMotionSubCategory(com.example.model.NodeMotionSubCategory.CHANNEL).size)
+    assertEquals(15, registry.byNodeMotionSubCategory(com.example.model.NodeMotionSubCategory.TRANSITION).size)
+    assertEquals(7, registry.byNodeMotionSubCategory(com.example.model.NodeMotionSubCategory.TIME).size)
+    assertEquals(2, registry.byNodeMotionSubCategory(com.example.model.NodeMotionSubCategory.SHAKE).size)
+    assertEquals(6, registry.byNodeMotionSubCategory(com.example.model.NodeMotionSubCategory.CONTROLS).size)
+    assertEquals(68, registry.byCategory(com.example.model.EffectCategory.COLOR_LIGHT).size)
+    assertEquals(50, registry.byCategory(com.example.model.EffectCategory.DRAWING_EDGE).size)
+    assertEquals(42, registry.byCategory(com.example.model.EffectCategory.BLUR).size)
+    assertEquals(81, registry.byCategory(com.example.model.EffectCategory.DISTORTION_WARP).size)
+    assertEquals(116, registry.byCategory(com.example.model.EffectCategory.PROCEDURAL).size)
+    assertEquals(17, registry.byCategory(com.example.model.EffectCategory.MOVE_TRANSFORM).size)
+    assertEquals(8, registry.byCategory(com.example.model.EffectCategory.REPEAT).size)
+    assertEquals(32, registry.byCategory(com.example.model.EffectCategory.MATTE_MASK_KEY).size)
+    assertEquals(9, registry.byCategory(com.example.model.EffectCategory.OPACITY_VISIBILITY).size)
+    assertEquals(15, registry.byCategory(com.example.model.EffectCategory.TEXT).size)
+    assertEquals(590, registry.allEffects.size)
+
+    // Integrity check: every registered effect MUST have an active renderer and valid defaults (zero stubs)
+    val report = com.example.engine.effects.EffectPipelineDispatcher.verifyRegistryIntegrity()
+    assertTrue("Registry integrity failed: ${report.errors}", report.isValid)
+    assertEquals(14, report.totalModules)
+    assertEquals(590, report.totalEffects)
+  }
+
+  @Test
+  fun nodeMotionBatch1AndBatch2_verifiedDefaults_ccTools38_andGlobalSearch() {
+    val registry = com.example.model.effects.EffectRegistry
+
+    // Batch 1: Shake exact defaults (Y Rand Amp = 96.0, Motion Tile Edge Mirror ON)
+    val shake = registry.findById("nm_shake")!!
+    val shakeInst = shake.createInstance()
+    assertEquals(96.0f, shakeInst.eval("yRandAmp", 0L), 1e-4f)
+    assertEquals(0.0f, shakeInst.eval("xRandAmp", 0L), 1e-4f)
+    assertEquals(1.0f, shakeInst.eval("motionTileEdgeMirror", 0L), 1e-4f)
+    assertTrue(shake.groups.any { it.id == "x_shake" } && shake.groups.any { it.id == "y_shake" } && shake.groups.any { it.id == "z_shake" })
+
+    // Batch 1: Twitch exact 6 toggleable collapsible sub-groups
+    val twitch = registry.findById("nm_twitch")!!
+    assertEquals(6, twitch.groups.size)
+    assertTrue(twitch.groups.all { it.toggleKey != null })
+    assertEquals(listOf("Blur", "Color", "Light", "Scale", "Slide", "Time"), twitch.groups.map { it.title })
+
+    // Batch 1: Angle Control 0x+0.0° formatting & Posterize Time frame rate quantization
+    assertEquals("0x+0.0°", com.example.ui.formatAngleRevolutions(0f))
+    assertEquals("1x+45.0°", com.example.ui.formatAngleRevolutions(405f))
+    assertEquals("-1x-30.0°", com.example.ui.formatAngleRevolutions(-390f))
+    val basePost = registry.findById("nm_posterize_time")!!.createInstance()
+    val posterizeInst = basePost.copy(params = basePost.params + ("frameRate" to com.example.model.AnimatedProperty(10f)))
+    val posterizeLayer = com.example.model.LayerNode(id = "p1", name = "P", type = com.example.model.LayerType.SHAPE, startTimeMs = 0L, endTimeMs = 5000L, effects = listOf(posterizeInst))
+    assertEquals(200L, com.example.engine.effects.NodeMotionTimeRenderer.resolvePosterizedTimeMs(posterizeLayer, 240L))
+    assertEquals(200L, com.example.engine.effects.NodeMotionTimeRenderer.resolvePosterizedTimeMs(posterizeLayer, 299L))
+    assertEquals(300L, com.example.engine.effects.NodeMotionTimeRenderer.resolvePosterizedTimeMs(posterizeLayer, 300L))
+
+    // Batch 2: CC Tools 4 tabs & exact 38 stackable tools (12 + 7 + 10 + 9)
+    assertEquals(12, com.example.model.effects.NodeMotionColorEffects.ccToolsForTab(com.example.model.effects.CcToolTab.COLOR_CORRECTION).size)
+    assertEquals(7, com.example.model.effects.NodeMotionColorEffects.ccToolsForTab(com.example.model.effects.CcToolTab.FILM).size)
+    assertEquals(10, com.example.model.effects.NodeMotionColorEffects.ccToolsForTab(com.example.model.effects.CcToolTab.CAMERA).size)
+    assertEquals(9, com.example.model.effects.NodeMotionColorEffects.ccToolsForTab(com.example.model.effects.CcToolTab.SELECTIVE).size)
+    assertEquals(38, com.example.model.effects.NodeMotionColorEffects.ccTools.size)
+
+    // CC Tools stack add + preset round-trip
+    val ccBase = registry.findById(EffectCatalog.ID_NM_CC_TOOLS)!!.createInstance()
+    assertEquals(100.0f, ccBase.eval("masterStrength", 0L), 1e-4f)
+    val ccWithPreset = com.example.model.effects.NodeMotionColorEffects.applyCcToolsPreset(ccBase, 1, 0L)
+    val decodedStack = com.example.model.effects.NodeMotionColorEffects.decodeCcStack(ccWithPreset)
+    assertEquals(listOf("cc_mojo_ii", "cc_s_curve", "cc_lens_vignette"), decodedStack.map { it.toolId })
+
+    // Batch 2: Verified Color defaults
+    val bwInst = registry.findById(EffectCatalog.ID_NM_BLACK_AND_WHITE)!!.createInstance()
+    assertEquals(40f, bwInst.eval("reds", 0L), 1e-4f)
+    assertEquals(60f, bwInst.eval("yellows", 0L), 1e-4f)
+    assertEquals(20f, bwInst.eval("blues", 0L), 1e-4f)
+    assertEquals(80f, bwInst.eval("magentas", 0L), 1e-4f)
+
+    // Batch 2: Verified Light defaults (Glow, Glow 3, Optical Flares 9 objects, Saber 5 groups)
+    val glowInst = registry.findById(EffectCatalog.ID_NM_GLOW)!!.createInstance()
+    assertEquals(1000f, glowInst.eval("radius", 0L), 1e-4f)
+    assertTrue(glowInst.evalBool("unmult", 0L))
+    val glow3Inst = registry.findById(EffectCatalog.ID_NM_GLOW_3)!!.createInstance()
+    assertEquals(1.00f, glow3Inst.eval("widthRed", 0L), 1e-4f)
+    assertEquals(1.20f, glow3Inst.eval("widthGreen", 0L), 1e-4f)
+    assertEquals(1.40f, glow3Inst.eval("widthBlue", 0L), 1e-4f)
+    val flaresSpec = registry.findById(EffectCatalog.ID_NM_OPTICAL_FLARES)!!
+    assertEquals(9, flaresSpec.groups.size)
+    val saberSpec = registry.findById(EffectCatalog.ID_NM_SABER)!!
+    assertEquals(5, saberSpec.groups.size)
+
+    // Batch 2: Verified Texture defaults (Fractal Noise, Texture Cells, Texture Plasma, Turbulent Noise)
+    val fnInst = registry.findById(EffectCatalog.ID_NM_FRACTAL_NOISE)!!.createInstance()
+    assertEquals(6.0f, fnInst.eval("complexity", 0L), 1e-4f)
+    assertEquals(70.0f, fnInst.eval("subInfluence", 0L), 1e-4f)
+    assertEquals(56.0f, fnInst.eval("subScaling", 0L), 1e-4f)
+    val cellsInst = registry.findById(EffectCatalog.ID_NM_TEXTURE_CELLS)!!.createInstance()
+    assertEquals(16.0f, cellsInst.eval("frequency", 0L), 1e-4f)
+    assertEquals(-90.0f, cellsInst.eval("rotateSpeed", 0L), 1e-4f)
+    val turbInst = registry.findById(EffectCatalog.ID_NM_TURBULENT_NOISE)!!.createInstance()
+    assertEquals(1.50f, turbInst.eval("turbulenceFactor", 0L), 1e-4f)
+
+    // Curves LUT builder monotonic identity sanity check
+    val idLut = com.example.engine.effects.NodeMotionColorRenderer.buildCurveLut256(
+      listOf(com.example.model.effects.CurveControlPoint(0f, 0f), com.example.model.effects.CurveControlPoint(0.5f, 0.5f), com.example.model.effects.CurveControlPoint(1f, 1f))
+    )
+    assertEquals(0, idLut[0])
+    assertEquals(128, idLut[128])
+    assertEquals(255, idLut[255])
+
+    // Global instant search across Custom + Node Motion + Batches 4-8
+    assertTrue(registry.searchGlobal("twitch").any { it.id == "nm_twitch" })
+    assertTrue(registry.searchGlobal("twitch").any { it.id == EffectCatalog.ID_DW_TWITCH_AE })
+    assertTrue(registry.searchGlobal("deep glow").any { it.id == "ae_deep_glow" })
+    assertTrue(registry.searchGlobal("deep glow").any { it.id == EffectCatalog.ID_BLUR_DEEP_GLOW_AE })
+    assertTrue(registry.searchGlobal("saber").any { it.id == EffectCatalog.ID_NM_SABER })
+    assertTrue(registry.searchGlobal("plasma").any { it.id == EffectCatalog.ID_NM_TEXTURE_PLASMA })
+    assertTrue(registry.searchGlobal("cc tools").any { it.id == EffectCatalog.ID_NM_CC_TOOLS })
+    assertTrue(registry.searchGlobal("particular").any { it.id == EffectCatalog.ID_NM_PARTICULAR })
+    assertTrue(registry.searchGlobal("shatter").any { it.id == EffectCatalog.ID_NM_SHATTER })
+    assertTrue(registry.searchGlobal("unmult").any { it.id == EffectCatalog.ID_NM_UNMULT })
+    assertTrue(registry.searchGlobal("card wipe").any { it.id == EffectCatalog.ID_NM_CARD_WIPE })
+    assertEquals(6, registry.searchGlobal("controls").count { it.nodeMotionSubCategory == com.example.model.NodeMotionSubCategory.CONTROLS })
+  }
+
+  @Test
+  fun batch3_globalSliderRangePolicy_andInteractiveExtraDataRoundTrips() {
+    val registry = com.example.model.effects.EffectRegistry
+
+    // 1. Global Slider Range Policy: defaults like 100% / 1.00 MUST NOT act as hard caps on unbounded params
+    val strengthParam = com.example.model.effects.EffectParamBuilders.slider("strength", "Strength", 100f, 0f, 100f, "%")
+    val expandedStrength = com.example.model.effects.EffectParamRangePolicy.resolveSliderRange(strengthParam)
+    assertTrue("Strength slider must allow >100% headroom (got ${expandedStrength.endInclusive})", expandedStrength.endInclusive >= 300f)
+
+    // True bounded opacity stays bounded to 0..100% on the slider
+    val opacityParam = com.example.model.effects.EffectParamBuilders.slider("opacity", "Opacity", 100f, 0f, 100f, "%")
+    val opacityRange = com.example.model.effects.EffectParamRangePolicy.resolveSliderRange(opacityParam)
+    assertEquals(0f, opacityRange.start, 1e-4f)
+    assertEquals(100f, opacityRange.endInclusive, 1e-4f)
+
+    // Crash-safe Tap-to-Type input bounds allow out-of-slider-range values while blocking negative blur radius
+    val blurRadiusParam = com.example.model.effects.EffectParamBuilders.slider("radius", "Blur Radius", 24f, 0f, 100f, "px")
+    val blurSafe = com.example.model.effects.EffectParamRangePolicy.resolveSafeInputBounds(blurRadiusParam)
+    assertEquals(0f, blurSafe.start, 1e-4f)
+    assertTrue("Tap-to-type must allow values above slider max (got ${blurSafe.endInclusive})", blurSafe.endInclusive > 500f)
+
+    // Signed offset/angle parameters allow negative-to-positive typing
+    val shiftParam = com.example.model.effects.EffectParamBuilders.slider("shift", "Shift", 0f, -100f, 100f, "%")
+    val shiftSafe = com.example.model.effects.EffectParamRangePolicy.resolveSafeInputBounds(shiftParam)
+    assertTrue("Signed param must allow negative values beyond slider min", shiftSafe.start < -100f)
+    assertTrue("Signed param must allow positive values beyond slider max", shiftSafe.endInclusive > 100f)
+
+    // 2. Batch 3 Verified Structural Specs (Particular 7 groups, Shatter 8 groups, Vegas 3 groups, Warp 14 styles)
+    assertEquals(7, registry.findById(EffectCatalog.ID_NM_PARTICULAR)!!.groups.size)
+    assertEquals(8, registry.findById(EffectCatalog.ID_NM_SHATTER)!!.groups.size)
+    assertEquals(3, registry.findById(EffectCatalog.ID_NM_VEGAS)!!.groups.size)
+    assertEquals(14, com.example.model.effects.NodeMotionDistortEffects.WARP_STYLES.size)
+    assertEquals(9, com.example.model.effects.LayerSubStyleType.entries.size)
+
+    // 3. Mesh Warp pure-Kotlin encode/decode round-trip
+    val meshMap = mapOf((1 to 2) to (0.15f to -0.22f), (3 to 4) to (-0.08f to 0.31f))
+    val meshDecoded = com.example.model.effects.NodeMotionDistortEffects.decodeMeshOffsets(
+      com.example.model.effects.NodeMotionDistortEffects.encodeMeshOffsets(meshMap)
+    )
+    assertEquals(2, meshDecoded.size)
+    assertEquals(0.15f, meshDecoded[1 to 2]!!.first, 1e-4f)
+    assertEquals(-0.22f, meshDecoded[1 to 2]!!.second, 1e-4f)
+
+    // 4. Puppet Pins pure-Kotlin encode/decode round-trip
+    val pins = listOf(
+      com.example.model.effects.PuppetPin("a1", 0.2f, 0.3f, 0.25f, 0.35f, 18f, 0.4f),
+      com.example.model.effects.PuppetPin("a2", 0.8f, 0.7f, 0.75f, 0.65f, -12f, 0.3f)
+    )
+    val decodedPins = com.example.model.effects.NodeMotionDistortEffects.decodePuppetPins(
+      com.example.model.effects.NodeMotionDistortEffects.encodePuppetPins(pins)
+    )
+    assertEquals(2, decodedPins.size)
+    assertEquals("a1", decodedPins[0].id)
+    assertEquals(18f, decodedPins[0].rotationDeg, 1e-4f)
+
+    // 5. Layer Styles stack addSubStyle + decodeSubStyles round-trip
+    val lsBase = registry.findById(EffectCatalog.ID_NM_LAYER_STYLES)!!.createInstance()
+    val lsWithTwo = com.example.model.effects.NodeMotionStylizeEffects.addSubStyle(
+      com.example.model.effects.NodeMotionStylizeEffects.addSubStyle(lsBase, com.example.model.effects.LayerSubStyleType.DROP_SHADOW),
+      com.example.model.effects.LayerSubStyleType.OUTER_GLOW
+    )
+    val lsDecoded = com.example.model.effects.NodeMotionStylizeEffects.decodeSubStyles(lsWithTwo)
+    assertEquals(listOf("ls_drop_shadow", "ls_outer_glow"), lsDecoded.map { it.typeId })
+
+    // 6. Paint Brush Strokes pure-Kotlin encode/decode round-trip
+    val strokes = listOf(
+      com.example.model.effects.PaintBrushStroke("s1", 0xFF38BDF8, 18f, 90f, 75f, listOf(0.1f to 0.2f, 0.5f to 0.6f, 0.9f to 0.4f))
+    )
+    val decodedStrokes = com.example.model.effects.NodeMotionChannelEffects.decodePaintStrokes(
+      com.example.model.effects.NodeMotionChannelEffects.encodePaintStrokes(strokes)
+    )
+    assertEquals(1, decodedStrokes.size)
+    assertEquals(3, decodedStrokes[0].points.size)
+    assertEquals(18f, decodedStrokes[0].size, 1e-4f)
+  }
+
+  @Test
+  fun batches4Through8_colorLight_drawingEdge_blur_andDistortionWarp81_verifiedSpecsAndSearch() {
+    val registry = com.example.model.effects.EffectRegistry
+
+    // Batch 4: Color & Light (38 Pro + 30 Standard = 68)
+    assertEquals(38, com.example.model.effects.ColorAndLightProEffects.specs.size)
+    assertEquals(30, com.example.model.effects.ColorAndLightStandardEffects.specs.size)
+    assertEquals(68, registry.byCategory(com.example.model.EffectCategory.COLOR_LIGHT).size)
+    val clarityInst = registry.findById(EffectCatalog.ID_CL_CLARITY)!!.createInstance()
+    assertEquals(0f, clarityInst.eval("clarity", 0L), 1e-4f)
+    assertEquals(40f, clarityInst.eval("radius", 0L), 1e-4f)
+    assertEquals(60f, clarityInst.eval("midtoneFocus", 0L), 1e-4f)
+
+    // Batch 5: Drawing & Edge (33 Pro + 17 Standard = 50)
+    assertEquals(33, com.example.model.effects.DrawingAndEdgeProEffects.specs.size)
+    assertEquals(17, com.example.model.effects.DrawingAndEdgeStandardEffects.specs.size)
+    assertEquals(50, registry.byCategory(com.example.model.EffectCategory.DRAWING_EDGE).size)
+    assertNotNull(registry.findById(EffectCatalog.ID_DE_RIMLIGHT_AE))
+    assertNotNull(registry.findById(EffectCatalog.ID_DE_SMOOTH_BEVEL))
+
+    // Batch 6: Blur (24 Pro + 18 Standard = 42)
+    assertEquals(24, com.example.model.effects.BlurProEffects.specs.size)
+    assertEquals(18, com.example.model.effects.BlurStandardEffects.specs.size)
+    assertEquals(42, registry.byCategory(com.example.model.EffectCategory.BLUR).size)
+    assertNotNull(registry.findById(EffectCatalog.ID_BLUR_DEEP_GLOW_AE))
+    assertNotNull(registry.findById(EffectCatalog.ID_BLUR_GAUSSIAN_BLUR))
+
+    // Batch 7 & 8: Distortion/Warp (24 Part 1 Pro + 30 Part 2 Pro + 27 Standard = 81)
+    assertEquals(24, com.example.model.effects.DistortionWarpProPart1Effects.specs.size)
+    assertEquals(30, com.example.model.effects.DistortionWarpProPart2Effects.specs.size)
+    assertEquals(27, com.example.model.effects.DistortionWarpStandardEffects.specs.size)
+    assertEquals(81, registry.byCategory(com.example.model.EffectCategory.DISTORTION_WARP).size)
+
+    // Verify CRT Monitor (12 styles, 7 groups)
+    val crtSpec = registry.findById(EffectCatalog.ID_DW_CRT_MONITOR)!!
+    assertEquals(7, crtSpec.groups.size)
+    assertEquals(12, crtSpec.params.first { it.key == "style" }.options.size)
+
+    // Verify HoloMatrix AE (6 groups, #19FF6A Rain Color, #E6FFF0 Rain Head Color)
+    val holoSpec = registry.findById(EffectCatalog.ID_DW_HOLOMATRIX_AE)!!
+    assertEquals(6, holoSpec.groups.size)
+    val holoInst = holoSpec.createInstance()
+    assertEquals(0xFF19FF6AL, holoInst.evalColor("rainColor"))
+    assertEquals(0xFFE6FFF0L, holoInst.evalColor("rainHeadColor"))
+
+    // Verify NTSC Composite (7 groups), Raindrop Stream (6 groups), Signal AE (9 groups)
+    assertEquals(7, registry.findById(EffectCatalog.ID_DW_NTSC_COMPOSITE)!!.groups.size)
+    assertEquals(6, registry.findById(EffectCatalog.ID_DW_RAINDROP_STREAM)!!.groups.size)
+    assertEquals(9, registry.findById(EffectCatalog.ID_DW_SIGNAL_AE)!!.groups.size)
+
+    // Verify Twitch AE (Base + 6 toggleable operator groups = 7 groups, 6 toggleable)
+    val twitchAeSpec = registry.findById(EffectCatalog.ID_DW_TWITCH_AE)!!
+    assertEquals(7, twitchAeSpec.groups.size)
+    assertEquals(6, twitchAeSpec.groups.count { it.toggleKey != null })
+
+    // Verify Warp Styles (15 classic envelope styles)
+    val warpStylesSpec = registry.findById(EffectCatalog.ID_DW_WARP_STYLES)!!
+    assertEquals(15, warpStylesSpec.params.first { it.key == "warpStyle" }.options.size)
+
+    // Verify Standard Distortion/Warp exact defaults
+    val rippleInst = registry.findById(EffectCatalog.ID_DW_CIRCULAR_RIPPLE)!!.createInstance()
+    assertEquals(20f, rippleInst.eval("frequency", 0L), 1e-4f)
+    assertEquals(0.61f, rippleInst.eval("radius", 0L), 1e-4f)
+    assertEquals(0.20f, rippleInst.eval("feather", 0L), 1e-4f)
+
+    val fractalInst = registry.findById(EffectCatalog.ID_DW_FRACTAL_WARP)!!.createInstance()
+    assertEquals(0.100f, fractalInst.eval("magnitude", 0L), 1e-4f)
+    assertEquals(6f, fractalInst.eval("octaves", 0L), 1e-4f)
+
+    val kaleidoInst = registry.findById(EffectCatalog.ID_DW_KALEIDOSCOPE)!!.createInstance()
+    assertEquals(6f, kaleidoInst.eval("slices", 0L), 1e-4f)
+    assertEquals(0.7f, kaleidoInst.eval("angle", 0L), 1e-4f)
+    assertTrue(kaleidoInst.evalBool("mirror", 0L))
+
+    val tilesInst = registry.findById(EffectCatalog.ID_DW_TILES)!!.createInstance()
+    assertEquals(1.000f, tilesInst.eval("crop", 0L), 1e-4f)
+    assertFalse(tilesInst.evalBool("mirror", 0L))
+
+    val waveWarpInst = registry.findById(EffectCatalog.ID_DW_WAVE_WARP)!!.createInstance()
+    assertEquals(20f, waveWarpInst.eval("spacing", 0L), 1e-4f)
+    assertEquals(4.0f, waveWarpInst.eval("magnitude", 0L), 1e-4f)
+    assertEquals(90f, waveWarpInst.eval("warpAngle", 0L), 1e-4f)
+
+    // Global instant search hits across Batches 4, 5, 6, 7 & 8
+    assertTrue(registry.searchGlobal("crt monitor").any { it.id == EffectCatalog.ID_DW_CRT_MONITOR })
+    assertTrue(registry.searchGlobal("holomatrix").any { it.id == EffectCatalog.ID_DW_HOLOMATRIX_AE })
+    assertTrue(registry.searchGlobal("ntsc").any { it.id == EffectCatalog.ID_DW_NTSC_COMPOSITE })
+    assertTrue(registry.searchGlobal("raindrop").any { it.id == EffectCatalog.ID_DW_RAINDROP_STREAM })
+    assertTrue(registry.searchGlobal("wave warp").any { it.id == EffectCatalog.ID_DW_WAVE_WARP })
+    assertTrue(registry.searchGlobal("reorient sphere").any { it.id == EffectCatalog.ID_DW_360_REORIENT_SPHERE })
+    assertTrue(registry.searchGlobal("kaleidoscope").any { it.id == EffectCatalog.ID_DW_KALEIDOSCOPE })
+    assertTrue(registry.searchGlobal("morphism glass").any { it.id == EffectCatalog.ID_BLUR_MORPHISM_GLASS })
+  }
+
+  @Test
+  fun batches9Through13_procedural116_moveTransform17_repeat8_opacity9_matte32_text15_verifiedSpecsAndSearch() {
+    val registry = com.example.model.effects.EffectRegistry
+
+    // Batches 9-11: Procedural (31 + 26 + 36 Pro + 23 Standard = 116)
+    assertEquals(31, com.example.model.effects.ProceduralProPart1Effects.specs.size)
+    assertEquals(26, com.example.model.effects.ProceduralProPart2Effects.specs.size)
+    assertEquals(36, com.example.model.effects.ProceduralProPart3Effects.specs.size)
+    assertEquals(23, com.example.model.effects.ProceduralStandardEffects.specs.size)
+    assertEquals(116, registry.byCategory(com.example.model.EffectCategory.PROCEDURAL).size)
+    assertNull(com.example.model.effects.ProceduralEffectsModule.upcomingBatchNote)
+
+    val grassInst = registry.findById(EffectCatalog.ID_PROC_2D_GRASS)!!.createInstance()
+    assertEquals(50f, grassInst.eval("amount", 0L), 1e-4f)
+    assertEquals(120f, grassInst.eval("hardness", 0L), 1e-4f)
+    assertEquals(0xFF000000L, grassInst.evalColor("colorBg"))
+
+    val fnAeSpec = registry.findById(EffectCatalog.ID_PROC_FRACTAL_NOISE_AE)!!
+    assertTrue(fnAeSpec.groups.size >= 4)
+    assertNotNull(registry.findById(EffectCatalog.ID_PROC_LIGHTNING_STORM))
+    assertNotNull(registry.findById(EffectCatalog.ID_PROC_SPECTRUM_BAR))
+    assertNotNull(registry.findById(EffectCatalog.ID_PROC_VHS_COMET_NOISE))
+    assertNotNull(registry.findById(EffectCatalog.ID_PROC_STD_VORONOI_CELLS))
+
+    // Batch 12: Move/Transform (17), Repeat (8), Opacity/Visibility (9)
+    assertEquals(17, com.example.model.effects.MoveTransformEffects.specs.size)
+    assertEquals(17, registry.byCategory(com.example.model.EffectCategory.MOVE_TRANSFORM).size)
+    assertNull(com.example.model.effects.MoveTransformEffectsModule.upcomingBatchNote)
+
+    val cornerPinInst = registry.findById(EffectCatalog.ID_MT_CORNER_PIN_FIXED)!!.createInstance()
+    assertEquals(0.0f, cornerPinInst.eval("topLeftX", 0L), 1e-4f)
+    assertEquals(1.0f, cornerPinInst.eval("topLeftY", 0L), 1e-4f)
+    assertEquals(1.0f, cornerPinInst.eval("bottomRightX", 0L), 1e-4f)
+    assertEquals(0.0f, cornerPinInst.eval("bottomRightY", 0L), 1e-4f)
+
+    val shakeAeSpec = registry.findById(EffectCatalog.ID_MT_SHAKE_AE)!!
+    assertEquals(9, shakeAeSpec.groups.size)
+    val shakeAeInst = shakeAeSpec.createInstance()
+    assertEquals(192.0f, shakeAeInst.eval("xRandAmp", 0L), 1e-4f)
+    assertEquals(96.0f, shakeAeInst.eval("yRandAmp", 0L), 1e-4f)
+
+    val shakeLighterSpec = registry.findById(EffectCatalog.ID_MT_SHAKE_LIGHTER)!!
+    assertEquals(4, shakeLighterSpec.groups.count { it.toggleKey != null })
+
+    assertEquals(8, com.example.model.effects.RepeatEffects.specs.size)
+    assertEquals(8, registry.byCategory(com.example.model.EffectCategory.REPEAT).size)
+    assertNull(com.example.model.effects.RepeatEffectsModule.upcomingBatchNote)
+    assertNotNull(registry.findById(EffectCatalog.ID_REP_MOTION_TILE_AE))
+    assertNotNull(registry.findById(EffectCatalog.ID_REP_SCATTER_FIELD))
+
+    assertEquals(9, com.example.model.effects.OpacityVisibilityEffects.specs.size)
+    assertEquals(9, registry.byCategory(com.example.model.EffectCategory.OPACITY_VISIBILITY).size)
+    assertNull(com.example.model.effects.OpacityVisibilityEffectsModule.upcomingBatchNote)
+    assertNotNull(registry.findById(EffectCatalog.ID_OV_FLICKER_PRO))
+    assertNotNull(registry.findById(EffectCatalog.ID_OV_FLICKER_REDUCTION_AE))
+
+    // Batch 13: Matte/Mask/Key (21 Pro + 11 Standard = 32) & Text (9 Pro + 6 Standard = 15)
+    assertEquals(21, com.example.model.effects.MatteMaskKeyProEffects.specs.size)
+    assertEquals(11, com.example.model.effects.MatteMaskKeyStandardEffects.specs.size)
+    assertEquals(32, registry.byCategory(com.example.model.EffectCategory.MATTE_MASK_KEY).size)
+    assertNull(com.example.model.effects.MatteMaskKeyEffectsModule.upcomingBatchNote)
+
+    val advChromaSpec = registry.findById(EffectCatalog.ID_MMK_STD_ADVANCED_CHROMA_KEY)!!
+    assertEquals(4, advChromaSpec.groups.size)
+    assertEquals(4, advChromaSpec.groups.count { it.toggleKey != null })
+    assertEquals(0xFF00FF00L, advChromaSpec.createInstance().evalColor("color1"))
+
+    assertEquals(15, com.example.model.effects.TextEffects.specs.size)
+    assertEquals(15, registry.byCategory(com.example.model.EffectCategory.TEXT).size)
+    assertNull(com.example.model.effects.TextEffectsModule.upcomingBatchNote)
+    assertNotNull(registry.findById(EffectCatalog.ID_TXT_ANIMATOR))
+    assertNotNull(registry.findById(EffectCatalog.ID_TXT_ANIMATOR_2))
+    assertNotNull(registry.findById(EffectCatalog.ID_TXT_STD_COUNT_UP_DOWN))
+    assertNotNull(registry.findById(EffectCatalog.ID_TXT_STD_TIMECODE))
+
+    // Global instant search across Batches 9-13
+    assertTrue(registry.searchGlobal("2d grass").any { it.id == EffectCatalog.ID_PROC_2D_GRASS })
+    assertTrue(registry.searchGlobal("voronoi").any { it.id == EffectCatalog.ID_PROC_STD_VORONOI_CELLS })
+    assertTrue(registry.searchGlobal("corner pin").any { it.id == EffectCatalog.ID_MT_CORNER_PIN_FIXED })
+    assertTrue(registry.searchGlobal("motion tile").any { it.id == EffectCatalog.ID_REP_MOTION_TILE_AE })
+    assertTrue(registry.searchGlobal("flicker pro").any { it.id == EffectCatalog.ID_OV_FLICKER_PRO })
+    assertTrue(registry.searchGlobal("chroma key").any { it.id == EffectCatalog.ID_MMK_STD_ADVANCED_CHROMA_KEY })
+    assertTrue(registry.searchGlobal("dust wipe").any { it.id == EffectCatalog.ID_MMK_DUST_WIPE })
+    assertTrue(registry.searchGlobal("timecode").any { it.id == EffectCatalog.ID_TXT_STD_TIMECODE })
+    assertTrue(registry.searchGlobal("text animator").any { it.id == EffectCatalog.ID_TXT_ANIMATOR })
   }
 }
 

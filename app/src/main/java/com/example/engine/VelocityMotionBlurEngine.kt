@@ -11,6 +11,8 @@ import android.graphics.PorterDuffXfermode
 import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Shader
+import com.example.model.AnimatedProperty
+import com.example.model.EffectInstance
 import com.example.model.LayerNode
 import com.example.model.LayerType
 import kotlin.math.PI
@@ -45,6 +47,19 @@ import kotlin.math.tan
 object VelocityMotionBlurEngine {
 
     const val EFFECT_ID = "motion_blur"
+
+    fun createDefaultInstance(): EffectInstance = EffectInstance(
+        definitionId = EFFECT_ID,
+        enabled = true,
+        params = mapOf(
+            "tune" to AnimatedProperty(1.0f),
+            "shutterAngle" to AnimatedProperty(180f),
+            "positionBlur" to AnimatedProperty(1f),
+            "scaleBlur" to AnimatedProperty(1f),
+            "angleBlur" to AnimatedProperty(1f),
+            "mirrorEdges" to AnimatedProperty(1f)
+        )
+    )
 
     data class MotionBlurConfig(
         val enabled: Boolean = false,

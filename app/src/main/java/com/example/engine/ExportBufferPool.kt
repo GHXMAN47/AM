@@ -15,8 +15,8 @@ import java.util.concurrent.atomic.AtomicInteger
  */
 object ExportBufferPool {
 
-    private const val MAX_EXPORT_POOL_BYTES = 72L * 1024L * 1024L // 72 MB for up to 1080p/4K reuse
-    private const val MAX_EXPORT_BITMAPS = 10
+    private const val MAX_EXPORT_POOL_BYTES = 80L * 1024L * 1024L // 80 MB for 1080p/4K + tight-crop reuse
+    private const val MAX_EXPORT_BITMAPS = 20
     private const val MAX_SINGLE_EXPORT_BITMAP_BYTES = 40L * 1024L * 1024L // supports 4K ARGB_8888 (33.1 MB)
 
     private val activeExportSessions = AtomicInteger(0)
@@ -33,6 +33,7 @@ object ExportBufferPool {
     private val scratchFloatA = ThreadLocal<FloatArray?>()
     private val scratchFloatB = ThreadLocal<FloatArray?>()
     private val scratchFloatC = ThreadLocal<FloatArray?>()
+    private val scratchFloatD = ThreadLocal<FloatArray?>()
 
     val isExportSessionActive: Boolean
         get() = activeExportSessions.get() > 0
@@ -128,6 +129,7 @@ object ExportBufferPool {
     fun obtainFloatA(minSize: Int): FloatArray = obtainFloatThreadLocal(scratchFloatA, minSize)
     fun obtainFloatB(minSize: Int): FloatArray = obtainFloatThreadLocal(scratchFloatB, minSize)
     fun obtainFloatC(minSize: Int): FloatArray = obtainFloatThreadLocal(scratchFloatC, minSize)
+    fun obtainFloatD(minSize: Int): FloatArray = obtainFloatThreadLocal(scratchFloatD, minSize)
 
     private fun obtainIntThreadLocal(holder: ThreadLocal<IntArray?>, minSize: Int): IntArray {
         val needed = minSize.coerceAtLeast(1)
@@ -165,6 +167,7 @@ object ExportBufferPool {
         scratchFloatA.remove()
         scratchFloatB.remove()
         scratchFloatC.remove()
+        scratchFloatD.remove()
     }
 
     /** Test/diagnostic helper returning the number of currently pooled Bitmaps. */

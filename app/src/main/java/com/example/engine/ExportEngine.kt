@@ -20,9 +20,12 @@ import android.os.Environment
 import android.provider.MediaStore
 import android.os.SystemClock
 import java.nio.ByteBuffer
+import com.example.model.LayerNode
+import com.example.model.LayerType
 import com.example.model.Project
 import com.example.model.ResolutionPreset
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
@@ -30,6 +33,7 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.OutputStream
+import java.util.concurrent.Executors
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 import kotlin.coroutines.coroutineContext
@@ -82,8 +86,20 @@ data class ExportResult(
     val savedToGallery: Boolean,
     val sampleRate: Int = TimelineAudioMixer.DEFAULT_SAMPLE_RATE,
     val audioBitrateKbps: Int = 192,
-    val audioChannels: Int = TimelineAudioMixer.CHANNELS
-)
+    val audioChannels: Int = TimelineAudioMixer.CHANNELS,
+    val totalFramesWritten: Int = frameCount,
+    val uniqueDecodedSourceFrames: Int = 0,
+    val hasVideoSourceLayers: Boolean = false
+) {
+    fun formatVerificationDiagnostic(): String {
+        val written = totalFramesWritten.coerceAtLeast(frameCount)
+        return if (hasVideoSourceLayers) {
+            "$written frames @ ${fps}fps • $uniqueDecodedSourceFrames unique source frames"
+        } else {
+            "$written frames @ ${fps}fps"
+        }
+    }
+}
 
 class ExportEngine(
     private val context: Context,
@@ -608,329 +624,388 @@ class ExportEngine(
             }
         }
 
-        // Primary fast path: Hardware COLOR_FormatSurface + OpenGL ES 2.0 direct Surface rendering
-        // (eliminates CPU Bitmap.getPixels + per-pixel Kotlin ARGB->YUV420 conversion loops).
-        // Automatically falls back to YUV420 ByteBuffer encoding if a device/driver rejects EGL Surface input.
-        var useSurfaceMode = false
-        var encW = w
-        var encH = h
-        var chosenColorFormat = MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
-        var codec: MediaCodec? = null
-        var eglRenderer: EglSurfaceInputRenderer? = null
+        val hasVideoLayers = projectHasVideoLayers(project.layers)
+        val eglDispatcher = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "EglMp4ExportThread").apply { priority = Thread.NORM_PRIORITY }
+        }.asCoroutineDispatcher()
 
-        val surfaceProfile = HardwareSurfaceEncoderHelper.selectSurfaceAvcEncoder(w, h, resolution, safeFps, quality)
-        val surfaceInitOk = runCatching {
-            val hwCodec = if (surfaceProfile.codecName != null) {
-                MediaCodec.createByCodecName(surfaceProfile.codecName)
-            } else {
-                MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-            }
-            try {
-                val surfaceFmt = HardwareSurfaceEncoderHelper.createSurfaceMediaFormat(surfaceProfile, safeFps)
-                hwCodec.configure(surfaceFmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                val inputSurface = hwCodec.createInputSurface()
-                val glUploader = try {
-                    EglSurfaceInputRenderer(inputSurface, surfaceProfile.safeWidth, surfaceProfile.safeHeight)
-                } catch (t: Throwable) {
-                    runCatching { inputSurface.release() }
-                    throw t
-                }
-                try {
-                    hwCodec.start()
-                } catch (t: Throwable) {
-                    glUploader.release()
-                    throw t
-                }
-                codec = hwCodec
-                eglRenderer = glUploader
-                encW = surfaceProfile.safeWidth
-                encH = surfaceProfile.safeHeight
-                chosenColorFormat = MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
-                true
-            } catch (t: Throwable) {
-                runCatching { hwCodec.stop() }
-                runCatching { hwCodec.release() }
-                throw t
-            }
-        }.getOrDefault(false)
-
-        if (surfaceInitOk && codec != null && eglRenderer != null) {
-            useSurfaceMode = true
-        } else {
-            // Fallback path: YUV420 ByteBuffer H.264 encoder
-            val (encoderName, yuvColorFmt, yuvW, yuvH) = selectYuv420AvcEncoder(w, h)
-            encW = yuvW
-            encH = yuvH
-            chosenColorFormat = yuvColorFmt
-            val fallbackBitrate = HardwareSurfaceEncoderHelper.computeHardwareExportBitrate(
-                resolution = resolution,
-                width = encW,
-                height = encH,
-                fps = safeFps,
-                quality = quality
-            )
-            val fallbackFmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, encW, encH).apply {
-                setInteger(MediaFormat.KEY_COLOR_FORMAT, chosenColorFormat)
-                setInteger(MediaFormat.KEY_BIT_RATE, fallbackBitrate)
-                setInteger(MediaFormat.KEY_FRAME_RATE, safeFps)
-                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, HardwareSurfaceEncoderHelper.computeIFrameInterval(resolution, safeFps))
-            }
-            val fbCodec = if (encoderName != null) {
-                MediaCodec.createByCodecName(encoderName)
-            } else {
-                MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-            }
-            fbCodec.configure(fallbackFmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            fbCodec.start()
-            codec = fbCodec
-        }
-
-        val activeCodec = codec ?: error("Failed to initialize H.264 video encoder")
-        val muxer = MediaMuxer(outFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-        var videoTrackIndex = -1
-        var audioTrackIndex = -1
-        var muxerStarted = false
-        var lastMuxedPtsUs = -1L
-        val bufferInfo = MediaCodec.BufferInfo()
-
-        // Pre-allocated reusable master frame buffer (zero per-frame master Bitmap GC churn)
-        val reusableMasterBmp = Bitmap.createBitmap(encW, encH, Bitmap.Config.ARGB_8888)
-        // Allocate CPU YUV scratch buffers ONLY when falling back to ByteBuffer mode
-        val argbPixels = if (useSurfaceMode) null else IntArray(encW * encH)
-        val yuvFrameSize = (encW * encH * 3) / 2
-        val yRowScratch = if (useSurfaceMode) null else ByteArray(encW)
-        val yuvByteScratch = if (useSurfaceMode) null else ByteArray(yuvFrameSize)
-        val isSemiPlanarFallback = chosenColorFormat == MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar
-        var completed = false
-
-        renderEngine.beginExportSession()
         try {
-            fun drainOutput(waitForEos: Boolean) {
-                val timeoutUs = if (waitForEos) 10_000L else 0L
-                var eosRetries = 0
-                while (true) {
-                    val outIdx = activeCodec.dequeueOutputBuffer(bufferInfo, timeoutUs)
-                    when {
-                        outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> {
-                            if (!waitForEos) break
-                            eosRetries++
-                            if (eosRetries > 400) break
-                        }
-                        outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                            if (!muxerStarted) {
-                                videoTrackIndex = muxer.addTrack(activeCodec.outputFormat)
-                                if (audioSourceFormat != null) {
-                                    audioTrackIndex = runCatching { muxer.addTrack(audioSourceFormat) }.getOrDefault(-1)
-                                }
-                                muxer.start()
-                                muxerStarted = true
-                            }
-                        }
-                        outIdx >= 0 -> {
-                            eosRetries = 0
-                            val isCodecConfig = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
-                            val isEos = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
-                            if (!isCodecConfig && bufferInfo.size > 0 && muxerStarted) {
-                                val encoded = activeCodec.getOutputBuffer(outIdx)
-                                if (encoded != null) {
-                                    // Guarantee strictly monotonic linear muxer PTS so players never stall or jump
-                                    val safePts = if (bufferInfo.presentationTimeUs <= lastMuxedPtsUs) {
-                                        lastMuxedPtsUs + 1L
-                                    } else {
-                                        bufferInfo.presentationTimeUs
-                                    }
-                                    lastMuxedPtsUs = safePts
-                                    bufferInfo.presentationTimeUs = safePts
-                                    encoded.position(bufferInfo.offset)
-                                    encoded.limit(bufferInfo.offset + bufferInfo.size)
-                                    muxer.writeSampleData(videoTrackIndex, encoded, bufferInfo)
-                                }
-                            }
-                            activeCodec.releaseOutputBuffer(outIdx, false)
-                            if (isEos) break
-                        }
-                    }
-                }
-            }
+            return withContext(eglDispatcher) {
+                // Primary fast path: Hardware COLOR_FormatSurface + OpenGL ES 2.0 direct Surface rendering
+                // pinned to a single dedicated EGL thread so GPU shaders (Deep Glow / Bevel Alpha) and
+                // texture upload run on the same active EGL context with zero context-switch overhead.
+                var useSurfaceMode = false
+                var encW = w
+                var encH = h
+                var chosenColorFormat = MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
+                var codec: MediaCodec? = null
+                var eglRenderer: EglSurfaceInputRenderer? = null
 
-            fun dequeueInputWithDrain(): Int {
-                for (attempt in 0 until 250) {
-                    val inIdx = activeCodec.dequeueInputBuffer(10_000L)
-                    if (inIdx >= 0) return inIdx
-                    drainOutput(waitForEos = false)
-                }
-                return -1
-            }
-
-            val encodeStartClock = SystemClock.elapsedRealtime()
-            val encoderLabel = if (useSurfaceMode) "HW H.264" else "H.264"
-            for (frameIndex in 0 until totalFrames) {
-                coroutineContext.ensureActive()
-                // Strictly linear presentation timestamp (frameIndex * 1_000_000L / 60L at 60fps)
-                // passed at exact microsecond precision into RenderEngine / TwixtorVideoEngine.
-                val presentationTimeUs = computeLinearPresentationTimeUs(frameIndex, safeFps)
-                val frameTimeMs = presentationTimeUs / 1000L
-
-                val bmp = renderEngine.renderFrame(
-                    project = project,
-                    timeMs = frameTimeMs,
-                    outWidth = encW,
-                    outHeight = encH,
-                    drawTransparentChecker = false,
-                    isExport = true,
-                    timeUs = presentationTimeUs,
-                    reusableTargetBitmap = reusableMasterBmp
-                )
-                val previewSnap: Bitmap?
-                try {
-                    if (frameIndex == 0) {
-                        FileOutputStream(posterFile).use { pf -> bmp.compress(Bitmap.CompressFormat.PNG, 92, pf) }
-                    }
-                    val now = SystemClock.elapsedRealtime()
-                    previewSnap = if (frameIndex == 0 || now - lastPreviewClock >= 180L || frameIndex == totalFrames - 1) {
-                        lastPreviewClock = now
-                        createLivePreviewSnapshot(bmp)
-                    } else null
-
-                    if (useSurfaceMode) {
-                        // Zero-CPU-YUV hardware Surface upload with exact linear nanosecond timestamp
-                        eglRenderer!!.submitFrame(bmp, presentationTimeUs)
-                        drainOutput(waitForEos = false)
+                val surfaceProfile = HardwareSurfaceEncoderHelper.selectSurfaceAvcEncoder(w, h, resolution, safeFps, quality)
+                val surfaceInitOk = runCatching {
+                    val hwCodec = if (surfaceProfile.codecName != null) {
+                        MediaCodec.createByCodecName(surfaceProfile.codecName)
                     } else {
-                        bmp.getPixels(argbPixels!!, 0, encW, 0, 0, encW, encH)
+                        MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
                     }
-                } finally {
-                    if (bmp !== reusableMasterBmp && !bmp.isRecycled) bmp.recycle()
-                }
-
-                if (!useSurfaceMode) {
-                    val inIdx = dequeueInputWithDrain()
-                    if (inIdx < 0) error("Video encoder timed out waiting for input buffer at frame $frameIndex")
-
-                    val inputImage = if (chosenColorFormat == MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible) {
-                        runCatching { activeCodec.getInputImage(inIdx) }.getOrNull()
-                    } else null
-
-                    val bytesQueued: Int = if (inputImage != null) {
+                    try {
+                        val surfaceFmt = HardwareSurfaceEncoderHelper.createSurfaceMediaFormat(surfaceProfile, safeFps)
+                        hwCodec.configure(surfaceFmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                        val inputSurface = hwCodec.createInputSurface()
+                        val glUploader = try {
+                            EglSurfaceInputRenderer(inputSurface, surfaceProfile.safeWidth, surfaceProfile.safeHeight)
+                        } catch (t: Throwable) {
+                            runCatching { inputSurface.release() }
+                            throw t
+                        }
                         try {
-                            writeArgbToYuv420Image(argbPixels!!, encW, encH, inputImage, yRowScratch!!)
-                            yuvFrameSize
-                        } finally {
-                            inputImage.close()
+                            hwCodec.start()
+                        } catch (t: Throwable) {
+                            glUploader.release()
+                            throw t
                         }
-                    } else {
-                        val inBuf = activeCodec.getInputBuffer(inIdx)
-                            ?: error("Video encoder returned null input buffer")
-                        inBuf.clear()
-                        writeArgbToYuv420ByteBuffer(argbPixels!!, encW, encH, inBuf, yuvByteScratch!!, semiPlanar = isSemiPlanarFallback)
-                        yuvFrameSize
+                        codec = hwCodec
+                        eglRenderer = glUploader
+                        encW = surfaceProfile.safeWidth
+                        encH = surfaceProfile.safeHeight
+                        chosenColorFormat = MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
+                        true
+                    } catch (t: Throwable) {
+                        runCatching { hwCodec.stop() }
+                        runCatching { hwCodec.release() }
+                        throw t
                     }
+                }.getOrDefault(false)
 
-                    activeCodec.queueInputBuffer(inIdx, 0, bytesQueued, presentationTimeUs, 0)
-                    drainOutput(waitForEos = false)
+                if (surfaceInitOk && codec != null && eglRenderer != null) {
+                    useSurfaceMode = true
+                } else {
+                    // Fallback path: YUV420 ByteBuffer H.264 encoder
+                    val (encoderName, yuvColorFmt, yuvW, yuvH) = selectYuv420AvcEncoder(w, h)
+                    encW = yuvW
+                    encH = yuvH
+                    chosenColorFormat = yuvColorFmt
+                    val fallbackBitrate = HardwareSurfaceEncoderHelper.computeHardwareExportBitrate(
+                        resolution = resolution,
+                        width = encW,
+                        height = encH,
+                        fps = safeFps,
+                        quality = quality
+                    )
+                    val fallbackFmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, encW, encH).apply {
+                        setInteger(MediaFormat.KEY_COLOR_FORMAT, chosenColorFormat)
+                        setInteger(MediaFormat.KEY_BIT_RATE, fallbackBitrate)
+                        setInteger(MediaFormat.KEY_FRAME_RATE, safeFps)
+                        setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, HardwareSurfaceEncoderHelper.computeIFrameInterval(resolution, safeFps))
+                    }
+                    val fbCodec = if (encoderName != null) {
+                        MediaCodec.createByCodecName(encoderName)
+                    } else {
+                        MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                    }
+                    fbCodec.configure(fallbackFmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                    fbCodec.start()
+                    codec = fbCodec
                 }
 
-                val (elapsed, speed, rem) = computeExportMetrics(encodeStartClock, frameIndex + 1, totalFrames)
-                val prog = ((frameIndex + 1).toFloat() / totalFrames) * (if (audioTrackIndex >= 0) 0.96f else 1f)
+                val activeCodec = codec ?: error("Failed to initialize H.264 video encoder")
+                val muxer = MediaMuxer(outFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+                var videoTrackIndex = -1
+                var audioTrackIndex = -1
+                var muxerStarted = false
+                var lastMuxedPtsUs = -1L
+                var totalFramesWritten = 0
+                var uniqueDecodedSourceFrames = 0
+                val bufferInfo = MediaCodec.BufferInfo()
+
+                // Pre-allocated reusable master frame buffer (zero per-frame master Bitmap GC churn)
+                val reusableMasterBmp = Bitmap.createBitmap(encW, encH, Bitmap.Config.ARGB_8888)
+                // Allocate CPU YUV scratch buffers ONLY when falling back to ByteBuffer mode
+                val argbPixels = if (useSurfaceMode) null else IntArray(encW * encH)
+                val yuvFrameSize = (encW * encH * 3) / 2
+                val yRowScratch = if (useSurfaceMode) null else ByteArray(encW)
+                val yuvByteScratch = if (useSurfaceMode) null else ByteArray(yuvFrameSize)
+                val isSemiPlanarFallback = chosenColorFormat == MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar
+                var completed = false
+
+                renderEngine.beginExportSession()
+                try {
+                    fun drainOutput(waitForEos: Boolean) {
+                        val timeoutUs = if (waitForEos) 10_000L else 0L
+                        var eosRetries = 0
+                        while (true) {
+                            val outIdx = activeCodec.dequeueOutputBuffer(bufferInfo, timeoutUs)
+                            when {
+                                outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> {
+                                    if (!waitForEos) break
+                                    eosRetries++
+                                    if (eosRetries > 400) break
+                                }
+                                outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                                    if (!muxerStarted) {
+                                        videoTrackIndex = muxer.addTrack(activeCodec.outputFormat)
+                                        if (audioSourceFormat != null) {
+                                            audioTrackIndex = runCatching { muxer.addTrack(audioSourceFormat) }.getOrDefault(-1)
+                                        }
+                                        muxer.start()
+                                        muxerStarted = true
+                                    }
+                                }
+                                outIdx >= 0 -> {
+                                    eosRetries = 0
+                                    val isCodecConfig = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+                                    val isEos = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
+                                    if (!isCodecConfig && bufferInfo.size > 0 && muxerStarted) {
+                                        val encoded = activeCodec.getOutputBuffer(outIdx)
+                                        if (encoded != null) {
+                                            // Guarantee strictly monotonic linear muxer PTS so players never stall or jump
+                                            val safePts = if (bufferInfo.presentationTimeUs <= lastMuxedPtsUs) {
+                                                lastMuxedPtsUs + 1L
+                                            } else {
+                                                bufferInfo.presentationTimeUs
+                                            }
+                                            lastMuxedPtsUs = safePts
+                                            bufferInfo.presentationTimeUs = safePts
+                                            encoded.position(bufferInfo.offset)
+                                            encoded.limit(bufferInfo.offset + bufferInfo.size)
+                                            muxer.writeSampleData(videoTrackIndex, encoded, bufferInfo)
+                                            totalFramesWritten++
+                                        }
+                                    }
+                                    activeCodec.releaseOutputBuffer(outIdx, false)
+                                    if (isEos) break
+                                }
+                            }
+                        }
+                    }
+
+                    fun dequeueInputWithDrain(): Int {
+                        for (attempt in 0 until 250) {
+                            val inIdx = activeCodec.dequeueInputBuffer(10_000L)
+                            if (inIdx >= 0) return inIdx
+                            drainOutput(waitForEos = false)
+                        }
+                        return -1
+                    }
+
+                    val encodeStartClock = SystemClock.elapsedRealtime()
+                    val encoderLabel = if (useSurfaceMode) "HW H.264" else "H.264"
+                    var lastSubmittedHash: Long? = null
+                    for (frameIndex in 0 until totalFrames) {
+                        coroutineContext.ensureActive()
+                        // Strictly linear presentation timestamp at exact nanosecond & microsecond precision
+                        val presentationTimeUs = computeLinearPresentationTimeUs(frameIndex, safeFps)
+                        val presentationTimeNs = HardwareSurfaceEncoderHelper.computeLinearPresentationTimeNs(frameIndex, safeFps)
+                        val frameTimeMs = presentationTimeUs / 1000L
+
+                        // Static frame cache: if every active layer, camera, light, and effect parameter
+                        // evaluates to the exact same state hash as the previous frame, skip re-rendering
+                        // AND reuse the already-uploaded GPU texture (<0.5ms per static hold frame).
+                        val frameHash = renderEngine.computeFrameStateHash(
+                            project = project,
+                            timeMs = frameTimeMs,
+                            timeUs = presentationTimeUs,
+                            outWidth = encW,
+                            outHeight = encH,
+                            useCamera = true
+                        )
+                        val isIdenticalStaticFrame = useSurfaceMode &&
+                            frameIndex > 0 &&
+                            lastSubmittedHash != null &&
+                            frameHash == lastSubmittedHash
+
+                        val previewSnap: Bitmap?
+                        if (isIdenticalStaticFrame) {
+                            eglRenderer!!.submitFrame(
+                                bitmap = reusableMasterBmp,
+                                presentationTimeNs = presentationTimeNs,
+                                reusePreviousTexture = true
+                            )
+                            drainOutput(waitForEos = false)
+                            previewSnap = null
+                        } else {
+                            val bmp = renderEngine.renderFrame(
+                                project = project,
+                                timeMs = frameTimeMs,
+                                outWidth = encW,
+                                outHeight = encH,
+                                drawTransparentChecker = false,
+                                isExport = true,
+                                timeUs = presentationTimeUs,
+                                reusableTargetBitmap = reusableMasterBmp
+                            )
+                            try {
+                                if (frameIndex == 0) {
+                                    FileOutputStream(posterFile).use { pf -> bmp.compress(Bitmap.CompressFormat.PNG, 92, pf) }
+                                }
+                                val now = SystemClock.elapsedRealtime()
+                                previewSnap = if (frameIndex == 0 || now - lastPreviewClock >= 180L || frameIndex == totalFrames - 1) {
+                                    lastPreviewClock = now
+                                    createLivePreviewSnapshot(bmp)
+                                } else null
+
+                                if (useSurfaceMode) {
+                                    // Zero-CPU-YUV hardware Surface upload with exact linear nanosecond timestamp
+                                    eglRenderer!!.submitFrame(
+                                        bitmap = bmp,
+                                        presentationTimeNs = presentationTimeNs,
+                                        reusePreviousTexture = false
+                                    )
+                                    lastSubmittedHash = frameHash
+                                    drainOutput(waitForEos = false)
+                                } else {
+                                    bmp.getPixels(argbPixels!!, 0, encW, 0, 0, encW, encH)
+                                }
+                            } finally {
+                                if (bmp !== reusableMasterBmp && !bmp.isRecycled) bmp.recycle()
+                            }
+
+                            if (!useSurfaceMode) {
+                                val inIdx = dequeueInputWithDrain()
+                                if (inIdx < 0) error("Video encoder timed out waiting for input buffer at frame $frameIndex")
+
+                                val inputImage = if (chosenColorFormat == MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible) {
+                                    runCatching { activeCodec.getInputImage(inIdx) }.getOrNull()
+                                } else null
+
+                                val bytesQueued: Int = if (inputImage != null) {
+                                    try {
+                                        writeArgbToYuv420Image(argbPixels!!, encW, encH, inputImage, yRowScratch!!)
+                                        yuvFrameSize
+                                    } finally {
+                                        inputImage.close()
+                                    }
+                                } else {
+                                    val inBuf = activeCodec.getInputBuffer(inIdx)
+                                        ?: error("Video encoder returned null input buffer")
+                                    inBuf.clear()
+                                    writeArgbToYuv420ByteBuffer(argbPixels!!, encW, encH, inBuf, yuvByteScratch!!, semiPlanar = isSemiPlanarFallback)
+                                    yuvFrameSize
+                                }
+
+                                activeCodec.queueInputBuffer(inIdx, 0, bytesQueued, presentationTimeUs, 0)
+                                drainOutput(waitForEos = false)
+                            }
+                        }
+
+                        val (elapsed, speed, rem) = computeExportMetrics(encodeStartClock, frameIndex + 1, totalFrames)
+                        val prog = ((frameIndex + 1).toFloat() / totalFrames) * (if (audioTrackIndex >= 0) 0.96f else 1f)
+                        emit(
+                            ExportProgressUpdate(
+                                progress = prog.coerceIn(0f, 0.99f),
+                                currentFrame = frameIndex + 1,
+                                totalFrames = totalFrames,
+                                message = "Encoding $encoderLabel MP4 (${encW}×${encH} · ${safeFps}fps)...",
+                                previewBitmap = previewSnap,
+                                timecodeMs = frameTimeMs,
+                                elapsedMs = elapsed,
+                                fpsSpeed = speed,
+                                remainingMs = rem
+                            )
+                        )
+                    }
+
+                    // Signal End-Of-Stream cleanly and drain all remaining hardware-encoded frames
+                    if (useSurfaceMode) {
+                        activeCodec.signalEndOfInputStream()
+                    } else {
+                        val eosIdx = dequeueInputWithDrain()
+                        if (eosIdx >= 0) {
+                            val endPtsUs = computeLinearPresentationTimeUs(totalFrames, safeFps)
+                            activeCodec.queueInputBuffer(eosIdx, 0, 0, endPtsUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                        }
+                    }
+                    drainOutput(waitForEos = true)
+
+                    // Mux synced AAC audio track alongside the H.264 video track when audio is present
+                    if (muxerStarted && audioTrackIndex >= 0 && audioExtractor != null) {
+                        val maxAudioPtsUs = project.durationMs * 1000L + 50_000L
+                        val audioBuf = ByteBuffer.allocate(64 * 1024)
+                        val audioInfo = MediaCodec.BufferInfo()
+                        var lastAudioPtsUs = -1L
+                        while (true) {
+                            coroutineContext.ensureActive()
+                            audioBuf.clear()
+                            val sampleSize = audioExtractor.readSampleData(audioBuf, 0)
+                            if (sampleSize < 0) break
+                            val samplePtsUs = audioExtractor.sampleTime.coerceAtLeast(0L)
+                            if (samplePtsUs > maxAudioPtsUs) break
+                            val safeAudioPts = if (samplePtsUs <= lastAudioPtsUs) lastAudioPtsUs + 1L else samplePtsUs
+                            lastAudioPtsUs = safeAudioPts
+                            audioInfo.offset = 0
+                            audioInfo.size = sampleSize
+                            audioInfo.presentationTimeUs = safeAudioPts
+                            audioInfo.flags = if ((audioExtractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) {
+                                MediaCodec.BUFFER_FLAG_KEY_FRAME
+                            } else 0
+                            audioBuf.position(0)
+                            audioBuf.limit(sampleSize)
+                            muxer.writeSampleData(audioTrackIndex, audioBuf, audioInfo)
+                            audioExtractor.advance()
+                        }
+                    }
+                    completed = muxerStarted
+                } finally {
+                    uniqueDecodedSourceFrames = renderEngine.getExportUniqueDecodedSourceFrames()
+                    renderEngine.endExportSession()
+                    if (!reusableMasterBmp.isRecycled) reusableMasterBmp.recycle()
+                    runCatching { eglRenderer?.release() }
+                    runCatching { activeCodec.stop(); activeCodec.release() }
+                    if (muxerStarted) runCatching { muxer.stop() }
+                    runCatching { muxer.release() }
+                    runCatching { audioExtractor?.release() }
+                    runCatching { if (tempAudioFile != null && tempAudioFile.exists()) tempAudioFile.delete() }
+                    if (!completed) {
+                        runCatching { if (outFile.exists()) outFile.delete() }
+                        runCatching { if (posterFile.exists()) posterFile.delete() }
+                    }
+                }
+
+                val (elapsed, speed, _) = computeExportMetrics(startClock, totalFrames, totalFrames)
                 emit(
                     ExportProgressUpdate(
-                        progress = prog.coerceIn(0f, 0.99f),
-                        currentFrame = frameIndex + 1,
+                        progress = 1f,
+                        currentFrame = totalFrames,
                         totalFrames = totalFrames,
-                        message = "Encoding $encoderLabel MP4 (${encW}×${encH} · ${safeFps}fps)...",
-                        previewBitmap = previewSnap,
-                        timecodeMs = frameTimeMs,
+                        message = "MP4 Video ready",
+                        timecodeMs = project.durationMs,
                         elapsedMs = elapsed,
                         fpsSpeed = speed,
-                        remainingMs = rem
+                        remainingMs = 0L
                     )
                 )
+                ExportResult(
+                    format = ExportFormat.MP4_VIDEO,
+                    fileName = displayFileName,
+                    displayPath = "Ready to save · $displayFileName",
+                    uri = null,
+                    localPreviewPath = outFile.absolutePath,
+                    previewPosterPath = posterFile.absolutePath,
+                    mimeType = ExportFormat.MP4_VIDEO.mimeType,
+                    width = encW,
+                    height = encH,
+                    fps = safeFps,
+                    durationMs = project.durationMs,
+                    frameCount = totalFrames,
+                    fileSizeBytes = outFile.length(),
+                    savedToGallery = false,
+                    totalFramesWritten = totalFramesWritten.coerceAtLeast(if (completed) totalFrames else 0),
+                    uniqueDecodedSourceFrames = uniqueDecodedSourceFrames,
+                    hasVideoSourceLayers = hasVideoLayers
+                )
             }
-
-            // Signal End-Of-Stream cleanly and drain all remaining hardware-encoded frames
-            if (useSurfaceMode) {
-                activeCodec.signalEndOfInputStream()
-            } else {
-                val eosIdx = dequeueInputWithDrain()
-                if (eosIdx >= 0) {
-                    val endPtsUs = computeLinearPresentationTimeUs(totalFrames, safeFps)
-                    activeCodec.queueInputBuffer(eosIdx, 0, 0, endPtsUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                }
-            }
-            drainOutput(waitForEos = true)
-
-            // Mux synced AAC audio track alongside the H.264 video track when audio is present
-            if (muxerStarted && audioTrackIndex >= 0 && audioExtractor != null) {
-                val maxAudioPtsUs = project.durationMs * 1000L + 50_000L
-                val audioBuf = ByteBuffer.allocate(64 * 1024)
-                val audioInfo = MediaCodec.BufferInfo()
-                var lastAudioPtsUs = -1L
-                while (true) {
-                    coroutineContext.ensureActive()
-                    audioBuf.clear()
-                    val sampleSize = audioExtractor.readSampleData(audioBuf, 0)
-                    if (sampleSize < 0) break
-                    val samplePtsUs = audioExtractor.sampleTime.coerceAtLeast(0L)
-                    if (samplePtsUs > maxAudioPtsUs) break
-                    val safeAudioPts = if (samplePtsUs <= lastAudioPtsUs) lastAudioPtsUs + 1L else samplePtsUs
-                    lastAudioPtsUs = safeAudioPts
-                    audioInfo.offset = 0
-                    audioInfo.size = sampleSize
-                    audioInfo.presentationTimeUs = safeAudioPts
-                    audioInfo.flags = if ((audioExtractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) {
-                        MediaCodec.BUFFER_FLAG_KEY_FRAME
-                    } else 0
-                    audioBuf.position(0)
-                    audioBuf.limit(sampleSize)
-                    muxer.writeSampleData(audioTrackIndex, audioBuf, audioInfo)
-                    audioExtractor.advance()
-                }
-            }
-            completed = muxerStarted
         } finally {
-            renderEngine.endExportSession()
-            if (!reusableMasterBmp.isRecycled) reusableMasterBmp.recycle()
-            runCatching { eglRenderer?.release() }
-            runCatching { activeCodec.stop(); activeCodec.release() }
-            if (muxerStarted) runCatching { muxer.stop() }
-            runCatching { muxer.release() }
-            runCatching { audioExtractor?.release() }
-            runCatching { if (tempAudioFile != null && tempAudioFile.exists()) tempAudioFile.delete() }
-            if (!completed) {
-                runCatching { if (outFile.exists()) outFile.delete() }
-                runCatching { if (posterFile.exists()) posterFile.delete() }
-            }
+            eglDispatcher.close()
         }
+    }
 
-        val (elapsed, speed, _) = computeExportMetrics(startClock, totalFrames, totalFrames)
-        emit(
-            ExportProgressUpdate(
-                progress = 1f,
-                currentFrame = totalFrames,
-                totalFrames = totalFrames,
-                message = "MP4 Video ready",
-                timecodeMs = project.durationMs,
-                elapsedMs = elapsed,
-                fpsSpeed = speed,
-                remainingMs = 0L
-            )
-        )
-        return ExportResult(
-            format = ExportFormat.MP4_VIDEO,
-            fileName = displayFileName,
-            displayPath = "Ready to save · $displayFileName",
-            uri = null,
-            localPreviewPath = outFile.absolutePath,
-            previewPosterPath = posterFile.absolutePath,
-            mimeType = ExportFormat.MP4_VIDEO.mimeType,
-            width = encW,
-            height = encH,
-            fps = safeFps,
-            durationMs = project.durationMs,
-            frameCount = totalFrames,
-            fileSizeBytes = outFile.length(),
-            savedToGallery = false
-        )
+    private fun projectHasVideoLayers(layers: List<LayerNode>): Boolean {
+        for (layer in layers) {
+            if (!layer.visible) continue
+            if (layer.type == LayerType.VIDEO && !layer.mediaData?.uriString.isNullOrBlank()) return true
+            if (layer.children.isNotEmpty() && projectHasVideoLayers(layer.children)) return true
+        }
+        return false
     }
 
     private fun createLivePreviewSnapshot(src: Bitmap): Bitmap? {

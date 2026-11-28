@@ -108,7 +108,6 @@ fun EditorWorkspaceScreen(
     BackHandler {
         when {
             isFullscreenPreview -> isFullscreenPreview = false
-            state.editingCcPresetId != null -> viewModel.cancelEditingCcPreset()
             state.activeProToolModal != null -> viewModel.openProToolModal(null)
             state.showProToolsDrawer -> viewModel.setShowProToolsDrawer(false)
             state.showExportDialog -> {
@@ -386,7 +385,7 @@ fun EditorWorkspaceScreen(
 
                     // Floating Bottom-Right Dark Circular "+" Button with Emerald Green Border
                     androidx.compose.animation.AnimatedVisibility(
-                        visible = !(state.showInspector && state.primarySelectedLayer != null) && state.editingCcPresetId == null,
+                        visible = !(state.showInspector && state.primarySelectedLayer != null),
                         enter = fadeIn(),
                         exit = fadeOut(),
                         modifier = Modifier
@@ -417,7 +416,7 @@ fun EditorWorkspaceScreen(
 
                     // Slide-Up Alight Motion Layer Inspector WITH Always-Visible Docked Mini-Timeline Scrubber Strip
                     androidx.compose.animation.AnimatedVisibility(
-                        visible = state.showInspector && state.primarySelectedLayer != null && state.editingCcPresetId == null,
+                        visible = state.showInspector && state.primarySelectedLayer != null,
                         enter = slideInVertically(initialOffsetY = { it }),
                         exit = slideOutVertically(targetOffsetY = { it }),
                         modifier = Modifier.fillMaxSize()
@@ -452,32 +451,6 @@ fun EditorWorkspaceScreen(
                                     )
                                 }
                             }
-                        }
-                    }
-
-                    // In-Place CC Preset Editor docked below the live Preview Canvas so users see real-time grading changes
-                    androidx.compose.animation.AnimatedVisibility(
-                        visible = state.editingCcPresetId != null && state.editingCcParams != null,
-                        enter = slideInVertically(initialOffsetY = { it }),
-                        exit = slideOutVertically(targetOffsetY = { it }),
-                        modifier = Modifier.fillMaxSize()
-                    ) {
-                        val editId = state.editingCcPresetId
-                        val editParams = state.editingCcParams
-                        if (editId != null && editParams != null) {
-                            val presetName = remember(editId, state.ccPresetsRevision) {
-                                StudioPresetLibrary.byCategory(StudioPresetCategory.CC)
-                                    .firstOrNull { it.id == editId }?.name ?: "CC Preset"
-                            }
-                            CcPresetEditorPanel(
-                                presetName = presetName,
-                                params = editParams,
-                                isLivePreviewAvailable = true,
-                                onParamsChange = { updated -> viewModel.updateEditingCcParams(updated) },
-                                onResetDefault = { viewModel.resetEditingCcPreset() },
-                                onSaveAndUpdate = { viewModel.saveEditingCcPreset() },
-                                onCancel = { viewModel.cancelEditingCcPreset() }
-                            )
                         }
                     }
                 }
@@ -626,10 +599,8 @@ fun EditorWorkspaceScreen(
     if (state.showPresetsSheet) {
         EditorPresetsBottomSheet(
             targetLayer = state.primarySelectedLayer,
-            presetsRevision = state.ccPresetsRevision,
             onDismiss = { viewModel.setShowPresetsSheet(false) },
-            onApplyPreset = { preset -> viewModel.applyStudioPreset(preset) },
-            onEditCcPreset = { preset -> viewModel.startEditingCcPreset(preset.id) }
+            onApplyPreset = { preset -> viewModel.applyStudioPreset(preset) }
         )
     }
 

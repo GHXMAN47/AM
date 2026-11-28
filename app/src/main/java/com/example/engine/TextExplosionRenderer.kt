@@ -30,6 +30,69 @@ object TextExplosionRenderer {
      */
     private const val CHAR_SEED_PRIME: Long = 2654435761L
 
+    /**
+     * Pre-rasterized character / word glyph sprite cached across frames so 60fps Text Explosion
+     * draws hardware-accelerated textured quads instead of re-rasterizing vector text glyphs
+     * every frame.
+     */
+    private data class GlyphSprite(
+        val bitmap: Bitmap,
+        val padX: Float,
+        val baselineOffsetY: Float
+    )
+
+    private val glyphCacheLock = Any()
+    private val glyphSpriteCache = object : android.util.LruCache<String, GlyphSprite>(16 * 1024) {
+        override fun sizeOf(key: String, value: GlyphSprite): Int =
+            (value.bitmap.byteCount / 1024).coerceAtLeast(1)
+    }
+
+    fun clearGlyphCache() {
+        synchronized(glyphCacheLock) {
+            glyphSpriteCache.evictAll()
+        }
+    }
+
+    private fun obtainGlyphSprite(
+        pieceText: String,
+        td: TextLayerData,
+        paint: Paint,
+        isStroke: Boolean
+    ): GlyphSprite? {
+        if (pieceText.isEmpty() || pieceText.length > 24) return null
+        if (paint.shader != null || paint.maskFilter != null) return null
+        val qSize = (paint.textSize * 4f).roundToInt()
+        val qStroke = if (isStroke) (paint.strokeWidth * 4f).roundToInt() else 0
+        val colorNoAlpha = paint.color or (0xFF shl 24)
+        val key = "${pieceText}|${td.fontName}|${td.customFontPath ?: ""}|${td.bold}|$qSize|$qStroke|$isStroke|$colorNoAlpha"
+
+        synchronized(glyphCacheLock) {
+            glyphSpriteCache.get(key)?.takeIf { !it.bitmap.isRecycled }?.let { return it }
+        }
+
+        val fm = paint.fontMetrics
+        val textW = paint.measureText(pieceText).coerceAtLeast(2f)
+        val textH = (fm.bottom - fm.top).coerceAtLeast(4f)
+        val pad = (if (isStroke) paint.strokeWidth * 0.75f + 4f else 4f).coerceAtLeast(4f)
+        val bw = ceil(textW + pad * 2f).toInt().coerceIn(8, 1024)
+        val bh = ceil(textH + pad * 2f).toInt().coerceIn(8, 1024)
+
+        val bmp = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
+        val c = Canvas(bmp)
+        val drawP = Paint(paint).apply {
+            alpha = 255
+            colorFilter = null
+        }
+        val baselineOff = pad - fm.top
+        c.drawText(pieceText, pad, baselineOff, drawP)
+
+        val sprite = GlyphSprite(bitmap = bmp, padX = pad, baselineOffsetY = baselineOff)
+        synchronized(glyphCacheLock) {
+            glyphSpriteCache.put(key, sprite)
+        }
+        return sprite
+    }
+
     internal data class FlickerSample(
         val alphaMult: Float,
         val sparkFlash: Float
@@ -254,26 +317,9 @@ object TextExplosionRenderer {
     ) {
         val params = readParams(fx, timeMs)
         val td = layer.textData ?: TextLayerData()
-        var displayText = td.text
-
-        // Respect stacked Text effects (Count Up/Down, Randomize Text, Text Spacing)
-        val countFx = layer.effects.firstOrNull { it.enabled && it.definitionId == "count_up_down" }
-        if (countFx != null) {
-            val v = countFx.eval("value", timeMs, 100f)
-            val dec = countFx.eval("decimals", timeMs, 0f).toInt().coerceIn(0, 2)
-            val pct = countFx.evalBool("percent", timeMs, false)
-            val fmt = "%.${dec}f".format(v)
-            displayText = if (pct) "$fmt%" else fmt
-        }
-        val randFx = layer.effects.firstOrNull { it.enabled && it.definitionId == "randomize_text" }
-        if (randFx != null) {
-            val amt = randFx.eval("amount", timeMs, 0.5f)
-            val seed = (randFx.eval("seed", timeMs, 1f) + (timeMs / 80L)).toInt()
-            displayText = EffectProcessorCat7to12.applyRandomizeText(displayText, amt, seed)
-        }
-        val spacingFx = layer.effects.firstOrNull { it.enabled && it.definitionId == "text_spacing" }
-        val combinedTrackingEm = td.letterSpacing + (spacingFx?.eval("tracking", timeMs, 0f) ?: 0f)
-        val lineMult = (td.lineHeightMultiplier + ((spacingFx?.eval("lineHeight", timeMs, 1.2f) ?: 1.2f) - 1.2f)).coerceIn(0.45f, 4.0f)
+        val displayText = td.text
+        val combinedTrackingEm = td.letterSpacing
+        val lineMult = td.lineHeightMultiplier.coerceIn(0.45f, 4.0f)
 
         val tp = Paint(basePaint).apply {
             flags = flags or Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG or Paint.SUBPIXEL_TEXT_FLAG or Paint.LINEAR_TEXT_FLAG
@@ -402,13 +448,19 @@ object TextExplosionRenderer {
             if (params.mode == 1) letterSpacing = combinedTrackingEm
         }
         val mainPaint = Paint(drawPaint)
+        val spritePaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
         val trailPaint = if (params.motionBlurTrail && !isStroke) Paint(drawPaint) else null
         val sparkMatrix = ColorMatrix()
+        val canUseGlyphSprites = basePaint.shader == null && basePaint.maskFilter == null && params.mode == 0
 
         for (piece in sortedPieces) {
             val ph = piece.physics
             val baseAlpha = (tp.alpha * ph.alphaMult).toInt().coerceIn(0, 255)
             if (baseAlpha <= 1) continue
+
+            val cachedSprite = if (canUseGlyphSprites) {
+                obtainGlyphSprite(piece.text, td, drawPaint, isStroke)
+            } else null
 
             // Optional Motion Blur / Echo Trail — strictly OFF by default so letters NEVER draw stepped ghost copies
             if (params.motionBlurTrail && trailPaint != null && !isStroke && params.progress > 1.5f) {
@@ -437,9 +489,7 @@ object TextExplosionRenderer {
             }
 
             // Single crisp sharp piece draw along its exact 3D physics trajectory
-            mainPaint.alpha = baseAlpha
-            mainPaint.maskFilter = drawPaint.maskFilter
-            mainPaint.colorFilter = if (ph.sparkFlash > 0.18f && !isStroke) {
+            val activeColorFilter = if (ph.sparkFlash > 0.18f && !isStroke) {
                 val boost = 1f + ph.sparkFlash * 0.45f
                 val lift = ph.sparkFlash * 28f
                 sparkMatrix.set(
@@ -454,13 +504,28 @@ object TextExplosionRenderer {
             } else {
                 drawPaint.colorFilter
             }
+
             canvas.save()
             apply3DPieceMatrix(
                 camera3D, matrix3D, piece.anchorX, piece.anchorY,
                 ph.dx, ph.dy, ph.dz, ph.rotX, ph.rotY, ph.rotZ, ph.scale, scaleToProject
             )
             canvas.concat(matrix3D)
-            canvas.drawText(piece.text, piece.drawX, piece.baselineY, mainPaint)
+            if (cachedSprite != null && !cachedSprite.bitmap.isRecycled) {
+                spritePaint.alpha = baseAlpha
+                spritePaint.colorFilter = activeColorFilter
+                canvas.drawBitmap(
+                    cachedSprite.bitmap,
+                    piece.drawX - cachedSprite.padX,
+                    piece.baselineY - cachedSprite.baselineOffsetY,
+                    spritePaint
+                )
+            } else {
+                mainPaint.alpha = baseAlpha
+                mainPaint.maskFilter = drawPaint.maskFilter
+                mainPaint.colorFilter = activeColorFilter
+                canvas.drawText(piece.text, piece.drawX, piece.baselineY, mainPaint)
+            }
             canvas.restore()
         }
     }
@@ -486,7 +551,7 @@ object TextExplosionRenderer {
         val pad = (24f * scaleToProject).coerceIn(8f, 48f)
         val bmpW = (w + pad * 2f).toInt().coerceIn(32, 2048)
         val bmpH = (h + pad * 2f).toInt().coerceIn(32, 2048)
-        val srcBmp = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888)
+        val srcBmp = ExportBufferPool.obtainBitmap(bmpW, bmpH, clearTransparent = true)
         try {
             val sc = Canvas(srcBmp)
             sc.translate(pad, pad)
@@ -519,13 +584,13 @@ object TextExplosionRenderer {
             )
             canvas.restore()
         } finally {
-            if (!srcBmp.isRecycled) srcBmp.recycle()
+            ExportBufferPool.releaseBitmap(srcBmp)
         }
     }
 
     /**
      * Also works as a fallback pixel-stage shatter processor when "Text Explosion" is stacked on
-     * any non-Text layer (Shape, Vector, Image, Video). Returns a freshly allocated exploded ARGB_8888 Bitmap.
+     * any non-Text layer (Shape, Vector, Image, Video). Returns a pooled exploded ARGB_8888 Bitmap.
      */
     fun processNonTextLayerExplosion(
         src: Bitmap,
@@ -538,7 +603,7 @@ object TextExplosionRenderer {
         val params = readParams(fx, timeMs)
         val dstW = outW.coerceIn(src.width, 2048)
         val dstH = outH.coerceIn(src.height, 2048)
-        val out = Bitmap.createBitmap(dstW, dstH, Bitmap.Config.ARGB_8888)
+        val out = ExportBufferPool.obtainBitmap(dstW, dstH, clearTransparent = true)
         try {
             val c = Canvas(out)
             val offX = (dstW - src.width) * 0.5f
@@ -556,7 +621,7 @@ object TextExplosionRenderer {
             c.restore()
             return out
         } catch (t: Throwable) {
-            if (!out.isRecycled) out.recycle()
+            ExportBufferPool.releaseBitmap(out)
             throw t
         }
     }
@@ -605,8 +670,8 @@ object TextExplosionRenderer {
             }
         }
 
-        // Fast coarse alpha check to skip empty cells (huge speedup on wide text!)
-        val samplePixels = IntArray(bw * bh)
+        // Fast coarse alpha check using pooled buffer to skip empty cells (huge speedup on wide text!)
+        val samplePixels = ExportBufferPool.obtainIntD(bw * bh)
         srcBmp.getPixels(samplePixels, 0, bw, 0, 0, bw, bh)
 
         fun hasOpaquePixels(minX: Float, minY: Float, maxX: Float, maxY: Float): Boolean {

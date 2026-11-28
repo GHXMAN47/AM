@@ -297,11 +297,11 @@ fun ProToolsDrawerPanel(
                                     modifier = Modifier.weight(1f).fillMaxHeight()
                                 )
                                 ProToolTile(
-                                    label = "Adj. Layer",
-                                    icon = Icons.Outlined.AutoAwesomeMotion,
-                                    accent = Color(0xFFF472B6),
-                                    badge = "BG",
-                                    testTag = "pro_tool_adj_layer",
+                                    label = "3D Null",
+                                    icon = Icons.Outlined.ControlCamera,
+                                    accent = TrackNullColor,
+                                    badge = "3D",
+                                    testTag = "pro_tool_3d_null",
                                     onClick = onInsertAdjLayer,
                                     modifier = Modifier.weight(1f).fillMaxHeight()
                                 )

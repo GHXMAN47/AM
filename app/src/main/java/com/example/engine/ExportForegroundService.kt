@@ -426,11 +426,14 @@ class ExportForegroundService : Service() {
         } else {
             "${result.fileName} is ready"
         }
+        val diagLine = if (result.format == ExportFormat.MP4_VIDEO) {
+            "\n${result.formatVerificationDiagnostic()}"
+        } else ""
         val notif = NotificationCompat.Builder(this, CHANNEL_EXPORT_COMPLETE)
             .setSmallIcon(R.drawable.ic_stat_export)
             .setContentTitle("Export Complete")
             .setContentText("$projectName · $savedNote")
-            .setStyle(NotificationCompat.BigTextStyle().bigText("$projectName · $savedNote\n${result.displayPath}"))
+            .setStyle(NotificationCompat.BigTextStyle().bigText("$projectName · $savedNote$diagLine\n${result.displayPath}"))
             .setAutoCancel(true)
             .setCategory(NotificationCompat.CATEGORY_STATUS)
             .setPriority(NotificationCompat.PRIORITY_DEFAULT)

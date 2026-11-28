@@ -186,9 +186,7 @@ data class StudioUiState(
     val showGridGuides: Boolean = false,
     val autoSaveEnabled: Boolean = true,
     val snackbarMessage: String? = null,
-    val editingCcPresetId: String? = null,
-    val editingCcParams: CcPresetParams? = null,
-    val ccPresetsRevision: Int = StudioPresetLibrary.revision,
+    val hasClipboardTransform: Boolean = false,
     val timelineJumpSeq: Long = 0L,
     val lastBeatFeedbackSeq: Long = 0L
 ) {
@@ -257,7 +255,6 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     init {
         StudioPresetLibrary.init(application)
-        _uiState.update { it.copy(ccPresetsRevision = StudioPresetLibrary.revision) }
         viewModelScope.launch {
             repository.ensureStarterData()
         }
@@ -299,17 +296,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch(Dispatchers.Default) {
             renderRequests.collect { reqSeq ->
                 val st = _uiState.value
-                val baseProj = st.activeProject ?: return@collect
-                val liveCcId = st.editingCcPresetId
-                val liveCcParams = st.editingCcParams
-                val proj = if (liveCcId != null && liveCcParams != null) {
-                    buildLiveCcPreviewProject(
-                        project = baseProj,
-                        selectedLayerId = st.primarySelectedLayer?.id,
-                        presetId = liveCcId,
-                        params = liveCcParams
-                    )
-                } else baseProj
+                val proj = st.activeProject ?: return@collect
 
                 val t = st.playheadMs
                 val rawUs = precisePlayheadUs
@@ -415,31 +402,28 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    private fun buildLiveCcPreviewProject(
-        project: Project,
-        selectedLayerId: String?,
-        presetId: String,
-        params: CcPresetParams
-    ): Project {
-        val visualTarget = project.layers.firstOrNull {
-            it.id == selectedLayerId && it.type != LayerType.AUDIO && it.type != LayerType.CAMERA && it.type != LayerType.NULL_ADJUSTMENT && it.type != LayerType.LIGHT
-        } ?: project.layers.firstOrNull {
-            it.type == LayerType.VIDEO || it.type == LayerType.IMAGE || it.type == LayerType.SHAPE || it.type == LayerType.TEXT
-        } ?: return project
-        val previewStack = StudioPresetLibrary.buildCcEffectStack(presetId, params)
-        val ccEffectIds = setOf(
-            "ae_magic_bullet_looks", "ae_looks_colorista", "ae_looks_hue_sat", "ae_looks_ca",
-            "ae_looks_haze_flare", "ae_looks_edge_softness", "ae_hue_saturation",
-            "ae_s_sharpen", "ae_bcc_unsharp_mask", "ae_s_glow", "vignette"
-        )
-        return project.copy(
-            layers = project.layers.map { layer ->
-                if (layer.id == visualTarget.id) {
-                    val kept = layer.effects.filterNot { it.definitionId in ccEffectIds }
-                    layer.copy(effects = kept + previewStack)
-                } else layer
-            }
-        )
+    // Transform copy/paste clipboard for Alight Motion Move & Transform (...) menu
+    private var copiedTransformClipboard: TransformData? = null
+
+    fun copySelectedTransform() {
+        val sel = _uiState.value.primarySelectedLayer ?: return
+        copiedTransformClipboard = sel.transform
+        _uiState.update { it.copy(hasClipboardTransform = true) }
+        showSnackbar("Copied transform")
+    }
+
+    fun pasteTransformToSelected() {
+        val clip = copiedTransformClipboard ?: run {
+            showSnackbar("No copied transform in clipboard")
+            return
+        }
+        updateSelectedLayer(recordUndo = true) { it.copy(transform = clip) }
+        showSnackbar("Pasted transform")
+    }
+
+    fun resetSelectedTransform() {
+        updateSelectedLayer(recordUndo = true) { it.copy(transform = TransformData()) }
+        showSnackbar("Reset transform")
     }
 
     // ==================== NAVIGATION ====================
@@ -1060,59 +1044,6 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         requestPreviewRender()
     }
 
-    // ==================== IN-PLACE CC PRESET EDITOR ====================
-
-    fun startEditingCcPreset(presetId: String) {
-        val params = StudioPresetLibrary.getCcParams(presetId)
-        _uiState.update {
-            it.copy(
-                showPresetsSheet = false,
-                showInspector = false,
-                editingCcPresetId = presetId,
-                editingCcParams = params
-            )
-        }
-        requestPreviewRender()
-    }
-
-    fun updateEditingCcParams(params: CcPresetParams) {
-        _uiState.update { it.copy(editingCcParams = params.clamped()) }
-        requestPreviewRender()
-    }
-
-    fun resetEditingCcPreset() {
-        val id = _uiState.value.editingCcPresetId ?: return
-        val def = StudioPresetLibrary.defaultCcParams(id)
-        _uiState.update { it.copy(editingCcParams = def) }
-        requestPreviewRender()
-    }
-
-    fun saveEditingCcPreset() {
-        val id = _uiState.value.editingCcPresetId ?: return
-        val params = _uiState.value.editingCcParams ?: return
-        StudioPresetLibrary.updateCcPresetInPlace(id, params)
-        val presetName = StudioPresetLibrary.findById(id)?.name ?: "CC Preset"
-        _uiState.update {
-            it.copy(
-                editingCcPresetId = null,
-                editingCcParams = null,
-                ccPresetsRevision = StudioPresetLibrary.revision
-            )
-        }
-        showSnackbar("Updated \"$presetName\" in-place")
-        requestPreviewRender()
-    }
-
-    fun cancelEditingCcPreset() {
-        _uiState.update {
-            it.copy(
-                editingCcPresetId = null,
-                editingCcParams = null
-            )
-        }
-        requestPreviewRender()
-    }
-
     // ==================== SELECTION & LAYER CRUD ====================
 
     fun toggleMultiSelect() {
@@ -1158,13 +1089,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 setOf(layerId)
             }
             val stillMulti = st.multiSelectMode && nextSet.isNotEmpty()
-            val selectedLayer = st.currentTimelineLayers.firstOrNull { it.id == nextSet.firstOrNull() }
             val switchedLayer = nextSet != st.selectedLayerIds
             st.copy(
                 multiSelectMode = stillMulti,
                 selectedLayerIds = nextSet,
                 showInspector = if (openInspector && !stillMulti && nextSet.size == 1) true else st.showInspector && nextSet.size == 1,
-                textInspectorShowHub = if (selectedLayer?.type == LayerType.TEXT && (switchedLayer || !st.showInspector)) true else st.textInspectorShowHub,
+                textInspectorShowHub = if (switchedLayer || !st.showInspector) true else st.textInspectorShowHub,
                 vectorEditMode = if (nextSet.size != 1) false else st.vectorEditMode,
                 showQuickFontStrip = false
             )
@@ -1217,7 +1147,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update {
             it.copy(
                 showInspector = show,
-                textInspectorShowHub = if (show && it.primarySelectedLayer?.type == LayerType.TEXT) true else it.textInspectorShowHub,
+                textInspectorShowHub = if (show) true else it.textInspectorShowHub,
                 showQuickFontStrip = if (!show) false else it.showQuickFontStrip
             )
         }
@@ -1450,35 +1380,19 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(vectorEditMode = true, selectedVectorPointId = points.firstOrNull()?.id) }
     }
 
-    fun addNullOrAdjustmentLayer(asCopyBgAdjustment: Boolean = false) {
+    fun addNullOrAdjustmentLayer(@Suppress("UNUSED_PARAMETER") asCopyBgAdjustment: Boolean = false) {
         val proj = _uiState.value.activeProject ?: return
         val start = _uiState.value.playheadMs.coerceAtLeast(0L)
         val spanEnd = max(proj.effectiveDurationMs, start + 4000L)
-        val layer = if (asCopyBgAdjustment) {
-            LayerNode(
-                name = "Adjustment (Copy BG)",
-                type = LayerType.SHAPE,
-                startTimeMs = start,
-                endTimeMs = spanEnd,
-                baseWidth = proj.width.toFloat(),
-                baseHeight = proj.height.toFloat(),
-                fillStyle = FillStyle(primaryColor = AnimatedColorProperty(0x00000000)),
-                effects = listOf(
-                    EffectCatalog.findById("copy_background")!!.createInstance(),
-                    EffectCatalog.findById("exposure_gamma")!!.createInstance()
-                )
-            )
-        } else {
-            LayerNode(
-                name = "3D Null ${proj.layers.count { it.type == LayerType.NULL_ADJUSTMENT } + 1}",
-                type = LayerType.NULL_ADJUSTMENT,
-                startTimeMs = start,
-                endTimeMs = spanEnd,
-                baseWidth = 180f,
-                baseHeight = 180f,
-                is3D = true
-            )
-        }
+        val layer = LayerNode(
+            name = "3D Null ${proj.layers.count { it.type == LayerType.NULL_ADJUSTMENT } + 1}",
+            type = LayerType.NULL_ADJUSTMENT,
+            startTimeMs = start,
+            endTimeMs = spanEnd,
+            baseWidth = 180f,
+            baseHeight = 180f,
+            is3D = true
+        )
         insertLayer(layer)
     }
 
@@ -2245,8 +2159,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 else "Motion Blur OFF (${target.name})"
             )
         } else {
-            val def = EffectCatalog.findById(com.example.engine.VelocityMotionBlurEngine.EFFECT_ID) ?: return
-            val instance = def.createInstance()
+            val instance = com.example.engine.VelocityMotionBlurEngine.createDefaultInstance()
             updateSelectedLayer(recordUndo = true) { layer ->
                 layer.copy(effects = layer.effects + instance)
             }

@@ -297,6 +297,11 @@ object ProjectSerializer {
                     put("params", JSONObject().apply {
                         fx.params.forEach { (k, v) -> put(k, encodeAnimProp(v)) }
                     })
+                    if (fx.extraData.isNotEmpty()) {
+                        put("extraData", JSONObject().apply {
+                            fx.extraData.forEach { (ek, ev) -> put(ek, ev) }
+                        })
+                    }
                 })
             }
         })
@@ -468,13 +473,23 @@ object ProjectSerializer {
                     colorsMap[ck] = colorsObj.optLong(ck, 0xFF00E676)
                 }
             }
+            val extraObj = f.optJSONObject("extraData")
+            val extraMap = mutableMapOf<String, String>()
+            if (extraObj != null) {
+                val eKeys = extraObj.keys()
+                while (eKeys.hasNext()) {
+                    val ek = eKeys.next()
+                    extraMap[ek] = extraObj.optString(ek, "")
+                }
+            }
             EffectInstance(
                 id = f.optString("id", UUID.randomUUID().toString()),
                 definitionId = f.optString("definitionId", ""),
                 enabled = f.optBoolean("enabled", true),
                 params = paramsMap,
                 colorValue = f.optLong("colorValue", 0xFF00E676),
-                colors = colorsMap
+                colors = colorsMap,
+                extraData = extraMap
             )
         }
 

@@ -320,11 +320,8 @@ fun DashboardHostScreen(
 private fun DashboardPresetsTab(
     onUsePreset: (StudioPresetItem) -> Unit
 ) {
-    var selectedCategory by remember { mutableStateOf(StudioPresetCategory.CC) }
-    var expandedId by remember { mutableStateOf<String?>(StudioPresetLibrary.PRESET_CRISP_WARM_HDR_ID) }
-    var presetsRevision by remember { mutableIntStateOf(StudioPresetLibrary.revision) }
-    var editingPreset by remember { mutableStateOf<StudioPresetItem?>(null) }
-    var editingParams by remember { mutableStateOf<CcPresetParams?>(null) }
+    var selectedCategory by remember { mutableStateOf(StudioPresetCategory.TEXT_ANIMATOR) }
+    var expandedId by remember { mutableStateOf<String?>(null) }
 
     Column(
         modifier = Modifier
@@ -339,7 +336,7 @@ private fun DashboardPresetsTab(
             color = StudioTextPrimary
         )
         Text(
-            text = "Saved Text Animator, CC & Shake presets ready to edit in-place or apply in 1 tap.",
+            text = "Saved Text Animator & Text Explosion presets ready to apply in 1 tap.",
             style = MaterialTheme.typography.bodySmall,
             color = StudioTextSecondary
         )
@@ -351,10 +348,8 @@ private fun DashboardPresetsTab(
                 val selected = selectedCategory == cat
                 val icon = when (cat) {
                     StudioPresetCategory.TEXT_ANIMATOR -> Icons.Filled.TextFields
-                    StudioPresetCategory.CC -> Icons.Filled.ColorLens
-                    StudioPresetCategory.SHAKE -> Icons.Filled.Vibration
                 }
-                val count = remember(cat, presetsRevision) { StudioPresetLibrary.byCategory(cat).size }
+                val count = remember(cat) { StudioPresetLibrary.byCategory(cat).size }
                 Surface(
                     color = if (selected) EmeraldAccentContainer else StudioPanel,
                     shape = RoundedCornerShape(12.dp),
@@ -397,7 +392,7 @@ private fun DashboardPresetsTab(
             label = "home_presets_category_anim",
             modifier = Modifier.weight(1f)
         ) { cat ->
-            val presets = remember(cat, presetsRevision) { StudioPresetLibrary.byCategory(cat) }
+            val presets = remember(cat) { StudioPresetLibrary.byCategory(cat) }
             LazyColumn(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
                 contentPadding = PaddingValues(bottom = 112.dp),
@@ -410,55 +405,9 @@ private fun DashboardPresetsTab(
                         onToggleExpand = { expandedId = if (expandedId == preset.id) null else preset.id },
                         actionLabel = "Use",
                         onAction = { onUsePreset(preset) },
-                        onEdit = if (preset.category == StudioPresetCategory.CC) {
-                            {
-                                editingPreset = preset
-                                editingParams = StudioPresetLibrary.getCcParams(preset.id)
-                            }
-                        } else null
+                        onEdit = null
                     )
                 }
-            }
-        }
-    }
-
-    val currentEditPreset = editingPreset
-    val currentEditParams = editingParams
-    if (currentEditPreset != null && currentEditParams != null) {
-        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-        ModalBottomSheet(
-            onDismissRequest = {
-                editingPreset = null
-                editingParams = null
-            },
-            sheetState = sheetState,
-            containerColor = StudioPanel,
-            dragHandle = null
-        ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .fillMaxHeight(0.84f)
-            ) {
-                CcPresetEditorPanel(
-                    presetName = currentEditPreset.name,
-                    params = currentEditParams,
-                    isLivePreviewAvailable = false,
-                    onParamsChange = { editingParams = it },
-                    onResetDefault = {
-                        editingParams = StudioPresetLibrary.defaultCcParams(currentEditPreset.id)
-                    },
-                    onSaveAndUpdate = {
-                        StudioPresetLibrary.updateCcPresetInPlace(currentEditPreset.id, currentEditParams)
-                        presetsRevision = StudioPresetLibrary.revision
-                        editingPreset = null
-                        editingParams = null
-                    },
-                    onCancel = {
-                        editingPreset = null
-                        editingParams = null
-                    }
-                )
             }
         }
     }

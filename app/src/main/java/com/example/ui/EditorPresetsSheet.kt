@@ -53,14 +53,9 @@ fun EditorPresetsBottomSheet(
     targetLayer: LayerNode?,
     presetsRevision: Int = StudioPresetLibrary.revision,
     onDismiss: () -> Unit,
-    onApplyPreset: (StudioPresetItem) -> Unit,
-    onEditCcPreset: ((StudioPresetItem) -> Unit)? = null
+    onApplyPreset: (StudioPresetItem) -> Unit
 ) {
-    val defaultCategory = remember(targetLayer?.type) {
-        if (targetLayer?.type == LayerType.TEXT) StudioPresetCategory.TEXT_ANIMATOR
-        else StudioPresetCategory.CC
-    }
-    var selectedCategory by remember(targetLayer?.id) { mutableStateOf(defaultCategory) }
+    var selectedCategory by remember(targetLayer?.id) { mutableStateOf(StudioPresetCategory.TEXT_ANIMATOR) }
     var expandedPresetId by remember { mutableStateOf<String?>(null) }
 
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -155,8 +150,6 @@ fun EditorPresetsBottomSheet(
                     val isSelected = selectedCategory == cat
                     val icon = when (cat) {
                         StudioPresetCategory.TEXT_ANIMATOR -> Icons.Filled.TextFields
-                        StudioPresetCategory.CC -> Icons.Filled.ColorLens
-                        StudioPresetCategory.SHAKE -> Icons.Filled.Vibration
                     }
                     val count = remember(cat) { StudioPresetLibrary.byCategory(cat).size }
                     Surface(
@@ -237,7 +230,7 @@ fun EditorPresetsBottomSheet(
                                 modifier = Modifier.fillMaxWidth()
                             ) {
                                 Text(
-                                    text = "Tip: Select a Text layer to apply Text Animator presets, or tap CC / Shake for this ${targetLayer?.type?.name?.lowercase()} layer.",
+                                    text = "Tip: Select a Text layer to apply Text Animator or Text Explosion presets.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = StudioWarning,
                                     modifier = Modifier.padding(12.dp)
@@ -255,9 +248,7 @@ fun EditorPresetsBottomSheet(
                             },
                             actionLabel = "Apply",
                             onAction = { onApplyPreset(preset) },
-                            onEdit = if (preset.category == StudioPresetCategory.CC && onEditCcPreset != null) {
-                                { onEditCcPreset(preset) }
-                            } else null
+                            onEdit = null
                         )
                     }
                 }
@@ -277,7 +268,7 @@ fun StudioPresetCard(
     modifier: Modifier = Modifier
 ) {
     val accent = Color(preset.accentHex)
-    val isHeroCc = preset.id == StudioPresetLibrary.PRESET_CRISP_WARM_HDR_ID
+    val isHeroCc = false
 
     Surface(
         color = StudioPanelElevated,
@@ -310,8 +301,6 @@ fun StudioPresetCard(
                     ) {
                         val icon = when (preset.category) {
                             StudioPresetCategory.TEXT_ANIMATOR -> Icons.Filled.TextFields
-                            StudioPresetCategory.CC -> Icons.Filled.ColorLens
-                            StudioPresetCategory.SHAKE -> Icons.Filled.Bolt
                         }
                         Icon(
                             imageVector = icon,

@@ -1427,6 +1427,16 @@ private fun ExportPreviewAndSaveView(
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
+                    if (result.format == ExportFormat.MP4_VIDEO) {
+                        Text(
+                            text = result.formatVerificationDiagnostic(),
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = EmeraldAccent,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.testTag("export_frame_verification_line")
+                        )
+                    }
                 }
             }
         }

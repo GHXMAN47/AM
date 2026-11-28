@@ -73,7 +73,7 @@ fun EffectsBrowserModal(
                 ) {
                     Column {
                         Text("Effects Library", style = MaterialTheme.typography.headlineSmall, color = StudioTextPrimary)
-                        Text("${filtered.size} effects · After Effects Pro + 12 Categories · Keyframeable", style = MaterialTheme.typography.labelSmall, color = EmeraldAccent)
+                        Text("${filtered.size} effects · 14 Categories · Keyframeable", style = MaterialTheme.typography.labelSmall, color = EmeraldAccent)
                     }
                     IconButton(onClick = onDismiss) {
                         Icon(Icons.Filled.Close, contentDescription = "Close Effects Browser", tint = StudioTextPrimary)
@@ -85,7 +85,7 @@ fun EffectsBrowserModal(
                 OutlinedTextField(
                     value = query,
                     onValueChange = { query = it },
-                    placeholder = { Text("Search Deep Glow, Saber, S_TextureFlux, Turbulent Displace...", color = StudioTextMuted) },
+                    placeholder = { Text("Search Deep Glow, Bokeh, Shake, Twitch, Echo...", color = StudioTextMuted) },
                     leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null, tint = StudioTextSecondary) },
                     singleLine = true,
                     shape = RoundedCornerShape(10.dp),
@@ -100,7 +100,7 @@ fun EffectsBrowserModal(
 
                 Spacer(Modifier.height(10.dp))
 
-                // After Effects Pro + Category 1-12 Filter Strip
+                // 14-Category Filter Strip
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     item {
                         StudioChoiceChip(
@@ -110,7 +110,7 @@ fun EffectsBrowserModal(
                         )
                     }
                     items(EffectCategory.entries) { cat ->
-                        val chipText = if (cat == EffectCategory.AFTER_EFFECTS_PRO) {
+                        val chipText = if (cat == EffectCategory.CUSTOM) {
                             "★ ${cat.label}"
                         } else {
                             "${cat.number}. ${cat.label}"

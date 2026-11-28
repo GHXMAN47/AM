@@ -108,6 +108,17 @@ object HardwareSurfaceEncoderHelper {
     }
 
     /**
+     * Pure-logic exact monotonic nanosecond presentation timestamp for EGLSurface encoding:
+     *   ptsNs = frameIndex * 1_000_000_000L / targetFps
+     * Never depends on wall-clock time so hardware encoders never stall, drop, or clump frames.
+     */
+    fun computeLinearPresentationTimeNs(frameIndex: Int, targetFps: Int): Long {
+        val safeIdx = frameIndex.toLong().coerceAtLeast(0L)
+        val safeFps = targetFps.coerceIn(1, 240).toLong()
+        return (safeIdx * 1_000_000_000L) / safeFps
+    }
+
+    /**
      * Queries device H.264/AVC encoders to pick the fastest hardware encoder supporting
      * `COLOR_FormatSurface`, clamping safely to 16-aligned dimensions if hardware limits fall below 4K.
      */
@@ -363,29 +374,38 @@ internal class EglSurfaceInputRenderer(
     }
 
     /**
-     * Uploads [bitmap] to GPU and submits it to MediaCodec's hardware Surface with exact
-     * linear timestamp [presentationTimeUs] (converted to nanoseconds for EGL).
+     * Uploads [bitmap] to GPU (or reuses the already-resident GPU texture when [reusePreviousTexture]
+     * is true for static hold frames) and submits it to MediaCodec's hardware Surface with exact
+     * linear nanosecond timestamp [presentationTimeNs] via `EGLExt.eglPresentationTimeANDROID`.
      */
-    fun submitFrame(bitmap: Bitmap, presentationTimeUs: Long) {
+    fun submitFrame(
+        bitmap: Bitmap,
+        presentationTimeNs: Long,
+        reusePreviousTexture: Boolean = false
+    ) {
         if (released) return
-        // Ensure our EGL context is current on whichever coroutine worker thread resumed here
         if (EGL14.eglGetCurrentContext() != eglContext || EGL14.eglGetCurrentSurface(EGL14.EGL_DRAW) != eglSurface) {
             if (!EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)) {
                 error("eglMakeCurrent failed on submitFrame (err=0x${Integer.toHexString(EGL14.eglGetError())})")
             }
         }
 
+        // Restore default framebuffer (in case GPU shader effects bound an offscreen FBO)
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+        GLES20.glDisable(GLES20.GL_BLEND)
         GLES20.glViewport(0, 0, width, height)
         GLES20.glUseProgram(programId)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textureId)
 
-        if (texAllocatedW != bitmap.width || texAllocatedH != bitmap.height) {
-            GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bitmap, 0)
-            texAllocatedW = bitmap.width
-            texAllocatedH = bitmap.height
-        } else {
-            GLUtils.texSubImage2D(GLES20.GL_TEXTURE_2D, 0, 0, 0, bitmap)
+        if (!reusePreviousTexture || texAllocatedW != bitmap.width || texAllocatedH != bitmap.height) {
+            if (texAllocatedW != bitmap.width || texAllocatedH != bitmap.height) {
+                GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bitmap, 0)
+                texAllocatedW = bitmap.width
+                texAllocatedH = bitmap.height
+            } else {
+                GLUtils.texSubImage2D(GLES20.GL_TEXTURE_2D, 0, 0, 0, bitmap)
+            }
         }
 
         GLES20.glUniform1i(textureUniformHandle, 0)
@@ -403,7 +423,7 @@ internal class EglSurfaceInputRenderer(
         GLES20.glDisableVertexAttribArray(positionHandle)
         GLES20.glDisableVertexAttribArray(texCoordHandle)
 
-        EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, presentationTimeUs * 1000L)
+        EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, presentationTimeNs)
         if (!EGL14.eglSwapBuffers(eglDisplay, eglSurface)) {
             error("eglSwapBuffers failed (err=0x${Integer.toHexString(EGL14.eglGetError())})")
         }
@@ -417,6 +437,8 @@ internal class EglSurfaceInputRenderer(
                 if (eglContext != EGL14.EGL_NO_CONTEXT && eglSurface != EGL14.EGL_NO_SURFACE) {
                     EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)
                 }
+                // Release GPU effect shaders & FBOs while our EGLContext is still current
+                GpuEffectsPipeline.releaseForCurrentContext()
                 if (textureId != 0) {
                     GLES20.glDeleteTextures(1, intArrayOf(textureId), 0)
                     textureId = 0

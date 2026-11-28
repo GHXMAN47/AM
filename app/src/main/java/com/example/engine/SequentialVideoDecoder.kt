@@ -8,13 +8,18 @@ import android.graphics.ImageFormat
 import android.graphics.Paint
 import android.graphics.Rect
 import android.media.Image
+import android.media.ImageReader
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.net.Uri
+import android.os.Handler
+import android.os.HandlerThread
 import java.nio.ByteBuffer
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 import kotlin.math.floor
 import kotlin.math.max
@@ -49,6 +54,8 @@ class SequentialVideoDecoder private constructor(
     private val videoTrackIndex: Int,
     private var extractor: MediaExtractor,
     private val codec: MediaCodec,
+    private val imageReader: ImageReader?,
+    private val readerThread: HandlerThread?,
     val durationMs: Long,
     val sourceFps: Float,
     private val rotationDeg: Int,
@@ -140,6 +147,20 @@ class SequentialVideoDecoder private constructor(
     private var ptsOriginUs = -1L
     private var nextDecodedFrameCounter = 0L
     private var measuredFrameStepUs = (1_000_000.0 / sourceFps.coerceIn(10f, 120f))
+
+    @Volatile
+    var uniqueDecodedFrameCount: Int = 0
+        private set
+
+    @Volatile
+    private var pendingImageLatch: CountDownLatch? = null
+
+    init {
+        if (imageReader != null && readerThread != null) {
+            val handler = Handler(readerThread.looper)
+            imageReader.setOnImageAvailableListener({ pendingImageLatch?.countDown() }, handler)
+        }
+    }
 
     // Pre-allocated reusable YUV bulk-transfer ByteArrays (zero per-frame heap allocation)
     private var scratchYBytes = ByteArray(0)
@@ -233,6 +254,9 @@ class SequentialVideoDecoder private constructor(
         scratchPackedYuvBytes = ByteArray(0)
         runCatching { codec.stop() }
         runCatching { codec.release() }
+        runCatching { imageReader?.setOnImageAvailableListener(null, null) }
+        runCatching { imageReader?.close() }
+        runCatching { readerThread?.quitSafely() }
         runCatching { extractor.release() }
     }
 
@@ -428,21 +452,21 @@ class SequentialVideoDecoder private constructor(
         var noProgressIterations = 0
 
         while (!outputEos && noProgressIterations < 200) {
-            // 1. Feed compressed sample to MediaCodec
+            // 1. Feed up to 4 compressed samples to keep MediaCodec's hardware reorder pipeline saturated
             if (!inputEos) {
-                val inIdx = runCatching { codec.dequeueInputBuffer(4_000L) }.getOrDefault(-1)
-                if (inIdx >= 0) {
-                    val inBuf = codec.getInputBuffer(inIdx)
-                    if (inBuf != null) {
-                        val sampleSize = extractor.readSampleData(inBuf, 0)
-                        if (sampleSize < 0) {
-                            codec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                            inputEos = true
-                        } else {
-                            val ptsUs = extractor.sampleTime.coerceAtLeast(0L)
-                            codec.queueInputBuffer(inIdx, 0, sampleSize, ptsUs, 0)
-                            extractor.advance()
-                        }
+                for (feed in 0 until 4) {
+                    if (inputEos) break
+                    val inIdx = runCatching { codec.dequeueInputBuffer(if (feed == 0) 4_000L else 0L) }.getOrDefault(-1)
+                    if (inIdx < 0) break
+                    val inBuf = codec.getInputBuffer(inIdx) ?: break
+                    val sampleSize = extractor.readSampleData(inBuf, 0)
+                    if (sampleSize < 0) {
+                        codec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                        inputEos = true
+                    } else {
+                        val ptsUs = extractor.sampleTime.coerceAtLeast(0L)
+                        codec.queueInputBuffer(inIdx, 0, sampleSize, ptsUs, 0)
+                        extractor.advance()
                     }
                 }
             }
@@ -461,18 +485,19 @@ class SequentialVideoDecoder private constructor(
                     noProgressIterations = 0
                     val isEos = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
                     val rawPtsUs = bufferInfo.presentationTimeUs.coerceAtLeast(0L)
-                    // Never drop the last valid decoded frame when BUFFER_FLAG_END_OF_STREAM is set!
-                    val hasData = bufferInfo.size > 0
-                    if (hasData && ptsOriginUs < 0L) {
-                        // Normalize stream origin from the very first decoded video frame so frame 0 == 0us
-                        ptsOriginUs = if (rawPtsUs in 0L..1_000_000L) rawPtsUs else 0L
+                    // In Surface/ImageReader mode, some OEM codecs report bufferInfo.size == 0 on valid frames
+                    val hasData = bufferInfo.size > 0 || (imageReader != null && !isEos)
+                    val (ptsUs, updatedOrigin) = if (hasData) {
+                        normalizePtsUs(
+                            rawPtsUs = rawPtsUs,
+                            currentOriginUs = ptsOriginUs,
+                            lastDecodedPtsUs = lastDecodedPtsUs,
+                            measuredFrameStepUs = measuredFrameStepUs
+                        )
+                    } else {
+                        0L to ptsOriginUs
                     }
-                    var ptsUs = (rawPtsUs - ptsOriginUs.coerceAtLeast(0L)).coerceAtLeast(0L)
-
-                    // Guarantee strictly monotonic PTS even on VFR/quirky muxers so ptsB > ptsA always holds
-                    if (hasData && lastDecodedPtsUs >= 0L && ptsUs <= lastDecodedPtsUs) {
-                        ptsUs = lastDecodedPtsUs + max(1_000L, measuredFrameStepUs.toLong())
-                    }
+                    ptsOriginUs = updatedOrigin
 
                     if (hasData && skipConversionBeforeUs > 0L && ptsUs < skipConversionBeforeUs && !isEos) {
                         if (lastDecodedPtsUs >= 0L && ptsUs > lastDecodedPtsUs) {
@@ -482,14 +507,21 @@ class SequentialVideoDecoder private constructor(
                             }
                         }
                         lastDecodedPtsUs = ptsUs
+                        uniqueDecodedFrameCount++
                         codec.releaseOutputBuffer(outIdx, false)
                         continue
                     }
 
                     var filledSlot: RingSlot? = null
+                    var releasedOutput = false
                     if (hasData) {
                         val targetSlot = acquireNextWriteSlot()
-                        val ok = extractOutputIntoSlotLocked(outIdx, targetSlot)
+                        val ok = if (imageReader != null) {
+                            releasedOutput = true
+                            extractSurfaceImageIntoSlotLocked(outIdx, targetSlot)
+                        } else {
+                            extractOutputIntoSlotLocked(outIdx, targetSlot)
+                        }
                         if (ok) {
                             if (lastDecodedPtsUs >= 0L && ptsUs > lastDecodedPtsUs) {
                                 val deltaUs = (ptsUs - lastDecodedPtsUs).toDouble()
@@ -498,6 +530,7 @@ class SequentialVideoDecoder private constructor(
                                 }
                             }
                             lastDecodedPtsUs = ptsUs
+                            uniqueDecodedFrameCount++
                             targetSlot.ptsUs = ptsUs
                             targetSlot.frameNumber = nextDecodedFrameCounter++
                             targetSlot.valid = true
@@ -506,7 +539,9 @@ class SequentialVideoDecoder private constructor(
                         }
                     }
 
-                    codec.releaseOutputBuffer(outIdx, false)
+                    if (!releasedOutput) {
+                        codec.releaseOutputBuffer(outIdx, false)
+                    }
                     if (isEos) {
                         outputEos = true
                         newestRingSlot()?.takeIf { it.valid }?.let { backupLastValidSlot.copyFrom(it) }
@@ -518,6 +553,33 @@ class SequentialVideoDecoder private constructor(
             }
         }
         return null
+    }
+
+    private fun extractSurfaceImageIntoSlotLocked(outIdx: Int, targetSlot: RingSlot): Boolean {
+        val reader = imageReader ?: run {
+            codec.releaseOutputBuffer(outIdx, false)
+            return false
+        }
+        // Drain any stale queued image before rendering this new frame
+        while (true) {
+            val stale = runCatching { reader.acquireNextImage() }.getOrNull() ?: break
+            runCatching { stale.close() }
+        }
+        val latch = CountDownLatch(1)
+        pendingImageLatch = latch
+        codec.releaseOutputBuffer(outIdx, true)
+        var img = runCatching { reader.acquireLatestImage() }.getOrNull()
+        if (img == null) {
+            runCatching { latch.await(45L, TimeUnit.MILLISECONDS) }
+            img = runCatching { reader.acquireLatestImage() }.getOrNull()
+        }
+        pendingImageLatch = null
+        if (img == null) return false
+        return try {
+            yuvImageIntoSlotLocked(img, targetSlot)
+        } finally {
+            runCatching { img.close() }
+        }
     }
 
     // ==================== FAST BULK-BUFFER YUV -> ROTATED ARGB EXTRACTION ====================
@@ -850,17 +912,69 @@ class SequentialVideoDecoder private constructor(
         }
 
         /**
-         * Opens a reliable byte-buffer/YUV420 MediaCodec decoder for [mime], trying the default
-         * hardware decoder (both native format and flexible YUV420) and falling back to all
-         * registered decoders (including Android software c2.android/OMX.google decoders) so
-         * sequential decoding never silently fails on picky OEM hardware codecs.
+         * Pure-logic PTS origin normalizer ensuring ANY non-zero edit-list / trimmed-clip PTS
+         * origin (even > 1s, such as camera/screen-recorded clips starting at 4.2s) normalizes
+         * cleanly to frame 0 == 0us while preserving strict monotonicity.
+         */
+        fun normalizePtsUs(
+            rawPtsUs: Long,
+            currentOriginUs: Long,
+            lastDecodedPtsUs: Long,
+            measuredFrameStepUs: Double = 33_333.33
+        ): Pair<Long, Long> {
+            val safeRaw = rawPtsUs.coerceAtLeast(0L)
+            val origin = if (currentOriginUs < 0L) safeRaw else currentOriginUs
+            var norm = (safeRaw - origin).coerceAtLeast(0L)
+            if (lastDecodedPtsUs >= 0L && norm <= lastDecodedPtsUs) {
+                norm = lastDecodedPtsUs + max(1_000L, measuredFrameStepUs.toLong())
+            }
+            return norm to origin
+        }
+
+        private data class OpenedCodecBundle(
+            val codec: MediaCodec,
+            val imageReader: ImageReader?,
+            val readerThread: HandlerThread?
+        )
+
+        /**
+         * Opens a reliable MediaCodec decoder for [mime]:
+         * - Tier 1: Hardware Surface decoding into `ImageReader(YUV_420_888)` (highest throughput &
+         *   zero proprietary ByteBuffer stride quirks across Qualcomm/Exynos/MediaTek).
+         * - Tier 2: Direct ByteBuffer / `COLOR_FormatYUV420Flexible` across hardware & software codecs.
          */
         private fun openConfiguredDecoder(
             mime: String,
             extractor: MediaExtractor,
-            trackIndex: Int
-        ): MediaCodec? {
-            fun tryConfigure(createFn: () -> MediaCodec, forceFlexibleYuv: Boolean): MediaCodec? {
+            trackIndex: Int,
+            srcW: Int,
+            srcH: Int
+        ): OpenedCodecBundle? {
+            // Tier 1: Hardware ImageReader(YUV_420_888) Surface mode
+            if (srcW >= 16 && srcH >= 16) {
+                var reader: ImageReader? = null
+                var thread: HandlerThread? = null
+                var hwCodec: MediaCodec? = null
+                val surfaceBundle = try {
+                    thread = HandlerThread("SeqDecoderImgReader").apply { start() }
+                    reader = ImageReader.newInstance(srcW, srcH, ImageFormat.YUV_420_888, 3)
+                    hwCodec = MediaCodec.createDecoderByType(mime)
+                    val fmt = extractor.getTrackFormat(trackIndex)
+                    hwCodec.configure(fmt, reader.surface, null, 0)
+                    hwCodec.start()
+                    OpenedCodecBundle(hwCodec, reader, thread)
+                } catch (_: Throwable) {
+                    runCatching { hwCodec?.stop() }
+                    runCatching { hwCodec?.release() }
+                    runCatching { reader?.close() }
+                    runCatching { thread?.quitSafely() }
+                    null
+                }
+                if (surfaceBundle != null) return surfaceBundle
+            }
+
+            // Tier 2: ByteBuffer fallback (default + flexible YUV + software decoders)
+            fun tryConfigure(createFn: () -> MediaCodec, forceFlexibleYuv: Boolean): OpenedCodecBundle? {
                 var c: MediaCodec? = null
                 return try {
                     c = createFn()
@@ -873,19 +987,16 @@ class SequentialVideoDecoder private constructor(
                     }
                     c.configure(fmt, null, null, 0)
                     c.start()
-                    c
+                    OpenedCodecBundle(c, null, null)
                 } catch (_: Throwable) {
                     runCatching { c?.release() }
                     null
                 }
             }
 
-            // 1. Default system decoder with native YUV output (most compatible across Exynos/MediaTek/Qualcomm)
             tryConfigure({ MediaCodec.createDecoderByType(mime) }, forceFlexibleYuv = false)?.let { return it }
-            // 2. Default system decoder with explicit COLOR_FormatYUV420Flexible
             tryConfigure({ MediaCodec.createDecoderByType(mime) }, forceFlexibleYuv = true)?.let { return it }
 
-            // 3. Explicit codec list fallback (preferring reliable software decoders if HW decoder rejected ByteBuffer mode)
             val candidates = runCatching {
                 MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
                     .filter { info ->
@@ -914,7 +1025,7 @@ class SequentialVideoDecoder private constructor(
             val uri = runCatching { Uri.parse(uriString) }.getOrNull() ?: return null
             val appContext = context.applicationContext
             val extractor = MediaExtractor()
-            var codec: MediaCodec? = null
+            var opened: OpenedCodecBundle? = null
             return try {
                 extractor.setDataSource(appContext, uri, null)
                 var videoTrackIdx = -1
@@ -937,6 +1048,9 @@ class SequentialVideoDecoder private constructor(
                     extractor.release()
                     return null
                 }
+
+                val srcW = if (videoFormat.containsKey(MediaFormat.KEY_WIDTH)) videoFormat.getInteger(MediaFormat.KEY_WIDTH) else 0
+                val srcH = if (videoFormat.containsKey(MediaFormat.KEY_HEIGHT)) videoFormat.getInteger(MediaFormat.KEY_HEIGHT) else 0
 
                 val durationUs = if (videoFormat.containsKey(MediaFormat.KEY_DURATION)) {
                     videoFormat.getLong(MediaFormat.KEY_DURATION)
@@ -964,7 +1078,7 @@ class SequentialVideoDecoder private constructor(
                     else -> 0
                 }
 
-                codec = openConfiguredDecoder(mime, extractor, videoTrackIdx) ?: run {
+                opened = openConfiguredDecoder(mime, extractor, videoTrackIdx, srcW, srcH) ?: run {
                     extractor.release()
                     return null
                 }
@@ -974,15 +1088,19 @@ class SequentialVideoDecoder private constructor(
                     uri = uri,
                     videoTrackIndex = videoTrackIdx,
                     extractor = extractor,
-                    codec = codec,
+                    codec = opened.codec,
+                    imageReader = opened.imageReader,
+                    readerThread = opened.readerThread,
                     durationMs = durationMs,
                     sourceFps = fps,
                     rotationDeg = cleanRot,
                     maxDim = maxDim.coerceIn(240, 3840)
                 )
             } catch (_: Throwable) {
-                runCatching { codec?.stop() }
-                runCatching { codec?.release() }
+                runCatching { opened?.codec?.stop() }
+                runCatching { opened?.codec?.release() }
+                runCatching { opened?.imageReader?.close() }
+                runCatching { opened?.readerThread?.quitSafely() }
                 runCatching { extractor.release() }
                 null
             }
