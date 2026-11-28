@@ -184,8 +184,9 @@ object StudioPresetLibrary {
 
     /**
      * Builds the rebuilt "Turbulent Displace Text" preset:
-     * Renders through a real animated 20x12 Canvas.drawBitmapMesh() liquid/heat-wave displacement pipeline
-     * with silky organic motion across the entire clip duration. Zero glow, zero shadow, zero stroke.
+     * Renders through a true per-pixel OpenGL ES 2.0 2D noise liquid UV displacement fragment shader
+     * (noiseScale = 3.5..5.0, maxUvOffset = 0.014..0.022, evolution = time * 2.2) across the full clip.
+     * Zero coarse mesh distortion, zero glow, zero shadow, zero stroke.
      */
     internal fun buildTurbulentDisplaceTextEffects(
         layerStartMs: Long,
@@ -195,8 +196,7 @@ object StudioPresetLibrary {
         val dur = (layerEndMs - safeStart).coerceAtLeast(600L)
         val safeEnd = safeStart + dur
         val durSec = dur / 1000f
-        val targetEvolution = (durSec * 1.6f).coerceIn(3.5f, 18f)
-        val targetOffsetY = -(durSec * 18f).coerceIn(32f, 160f)
+        val targetEvolution = (durSec * 2.2f).coerceIn(3.5f, 24f)
 
         val turbulentDisplace = fx(
             id = EffectCatalog.ID_DW_TURBULENT_DISPLACE,
@@ -213,23 +213,9 @@ object StudioPresetLibrary {
                         Keyframe(timeMs = safeStart, value = 0f, easingToNext = EasingCurve.fromPreset(EasingPreset.LINEAR)),
                         Keyframe(timeMs = safeEnd, value = targetEvolution, easingToNext = EasingCurve.fromPreset(EasingPreset.LINEAR))
                     )
-                ),
-                "offset_x" to AnimatedProperty(
-                    baseValue = 0f,
-                    keyframes = listOf(
-                        Keyframe(timeMs = safeStart, value = 0f, easingToNext = EasingCurve.fromPreset(EasingPreset.LINEAR)),
-                        Keyframe(timeMs = safeEnd, value = 24f, easingToNext = EasingCurve.fromPreset(EasingPreset.LINEAR))
-                    )
-                ),
-                "offset_y" to AnimatedProperty(
-                    baseValue = 0f,
-                    keyframes = listOf(
-                        Keyframe(timeMs = safeStart, value = 0f, easingToNext = EasingCurve.fromPreset(EasingPreset.LINEAR)),
-                        Keyframe(timeMs = safeEnd, value = targetOffsetY, easingToNext = EasingCurve.fromPreset(EasingPreset.LINEAR))
-                    )
                 )
             ),
-            extraData = mapOf("presetProfile" to "turbulent_displace_mesh_wave")
+            extraData = mapOf("presetProfile" to "turbulent_displace_glsl_liquid")
         )
 
         return listOf(turbulentDisplace)
@@ -241,13 +227,13 @@ object StudioPresetLibrary {
                 id = ID_TEXT_EXPLOSION,
                 name = "Text Explosion",
                 category = StudioPresetCategory.TEXT_ANIMATOR,
-                subtitle = "40% crisp hold -> snappy 360° burst-then-drift (90–210dp), center spin, gentle shrink & smooth fade",
+                subtitle = "35% crisp hold -> zero-gravity 360° burst-drift (80–260dp), flat Z-spin (±210°), shrink & fade tail",
                 badge = "BURST DRIFT",
                 accentHex = 0xFF00E676,
                 stackSummary = listOf(
-                    "40% Crisp Hold -> 60% Quartic Air-Friction Drift",
-                    "360° Outward Scatter (90–210dp) + Center Spin (±170°)",
-                    "Gentle Shrink (1.0 -> 0.7x) + Smooth Fade-Out"
+                    "35% Crisp Hold -> 65% Zero-Gravity Burst + Slow Drift",
+                    "360° Outward Scatter (80–260dp) + Flat Z-Spin (±210°)",
+                    "Gradual Shrink (1.0 -> 0.5x) + Smooth Fade Tail"
                 ),
                 buildEffects = { startMs, endMs ->
                     val inst = fx(EffectCatalog.ID_TEXT_EXPLOSION)
@@ -264,13 +250,13 @@ object StudioPresetLibrary {
                 id = ID_AE_POP_FLICKER,
                 name = "AE Pop & Flicker",
                 category = StudioPresetCategory.TEXT_ANIMATOR,
-                subtitle = "Left-to-right bottom-to-top rise (+54dp->0dp), snappy scale pop (0.25x->1.12x->1.0x) & hard strobe flicker",
+                subtitle = "Left-to-right bottom-to-top rise (+55dp->0dp), snappy scale pop (0.25x->1.12x->1.0x) & 0.25s strobe flicker",
                 badge = "POP & FLICKER",
                 accentHex = 0xFF22D3EE,
                 stackSummary = listOf(
-                    "Bottom-to-Top Cubic Ease-Out Rise (+54dp -> 0dp)",
+                    "Bottom-to-Top Cubic Ease-Out Rise (+55dp -> 0dp)",
                     "Snappy Scale Pop (0.25x -> 1.12x -> 1.0x)",
-                    "Hard Strobe Flicker (0->100->15->100->30->100%)"
+                    "Crisp 0.25s Strobe Flicker (0->100->15->100->30->100%)"
                 ),
                 buildAnimators = { startMs, endMs ->
                     TextPresetLibrary.buildAePopAndFlicker(startMs = startMs, endMs = endMs, nextIndex = 1)
@@ -315,12 +301,12 @@ object StudioPresetLibrary {
                 id = ID_TURBULENT_DISPLACE_TEXT,
                 name = "Turbulent Displace Text",
                 category = StudioPresetCategory.TEXT_ANIMATOR,
-                subtitle = "Real animated 20x12 mesh liquid/heat-wave displacement warping smoothly across the full clip",
-                badge = "LIQUID WAVE",
+                subtitle = "True per-pixel OpenGL ES 2.0 smooth 2D noise liquid UV displacement across the full clip",
+                badge = "LIQUID SHADER",
                 accentHex = 0xFFFBBF24,
                 stackSummary = listOf(
-                    "20x12 Animated Mesh Warp (Zero Per-Frame Allocations)",
-                    "Silky Dual-Axis Organic Liquid / Heat-Wave Motion"
+                    "Per-Pixel GLSL ES 2.0 2D Noise UV Displacement",
+                    "Smooth Organic Liquid Flow (Zero Jagged Mesh)"
                 ),
                 buildEffects = { startMs, endMs ->
                     buildTurbulentDisplaceTextEffects(startMs, endMs)

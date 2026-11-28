@@ -125,13 +125,15 @@ object TextExplosionRenderer {
     )
 
     /**
-     * Primary Fixed "Text Explosion" Preset (Clean Kinetic Burst-Then-Drift):
-     * - Holds text completely still, centered, sharp, 1.0x scale & 100% opacity for the first 40% of the clip.
-     * - Triggers explosion across the remaining 60% (t = 0..1) using strong air-friction deceleration
-     *   eased = 1 - (1 - t)^4 (snappy pop -> very slow smooth floating drift).
-     * - 360° deterministic-random outward scatter radius clamped strictly between 90dp and 210dp.
-     * - Clean center rotateZ in [-170°, +170°] and clamped 3D tilt (rotateX/Y) in [-25°, +25°].
-     * - Gentle scale shrink (1.0 -> 0.70) and smooth fade alpha = (1 - t)^1.4. Zero glow, zero shadow.
+     * Primary Fixed "Text Explosion" Preset (Zero-Gravity Kinetic Burst-Then-Drift):
+     * - Holds text completely still, centered, sharp, 1.0x scale & 100% opacity for the first 35% of the clip.
+     * - Triggers explosion across the remaining 65% (t = 0..1) using:
+     *     burst = 1 - (1 - t)^4
+     *     motion = 0.78 * burst + 0.22 * t (snappy initial burst + continuous zero-gravity slow drift).
+     * - 360° deterministic-random outward scatter radius in 80dp..260dp.
+     * - Flat Z-rotation (rotateZ) around each character's own center in [-210°, +210°] with rotX = 0, rotY = 0.
+     * - Gradual shrink (1.0x -> 0.50x) and smooth fade tail (full 100% until t=0.20, then (1 - ((t-0.20)/0.80)^1.3)).
+     * - Zero glow, zero bloom, zero drop shadow.
      */
     fun buildRadialBurstExplosionPreset(
         inst: EffectInstance,
@@ -142,8 +144,8 @@ object TextExplosionRenderer {
         val dur = (layerEndMs - safeStart).coerceAtLeast(800L)
         val safeEnd = safeStart + dur
 
-        // Exact 40% static hold -> remaining 60% explosion (linear t in [0..1], shaped by 1 - (1 - t)^4)
-        val burstStartMs = safeStart + (dur * 0.40f).toLong()
+        // Exact 35% static hold -> remaining 65% explosion (linear t in [0..1])
+        val burstStartMs = safeStart + (dur * 0.35f).toLong()
 
         val progressProp = AnimatedProperty(
             baseValue = 0f,
@@ -174,18 +176,18 @@ object TextExplosionRenderer {
         updated["progress"] = progressProp
         fixed("mode", 0f)                  // Per-Character
         fixed("speed", 1.0f)               // Clean 1.0x speed multiplier
-        fixed("distance", 210f)            // Max scatter radius clamped 90..210dp so letters stay in-frame
+        fixed("distance", 260f)            // Max scatter radius in 80..260dp
         fixed("originX", 0f)               // Centered radial blast origin
         fixed("originY", 0f)
         fixed("spreadAngle", 360f)         // Full 360° outward radial scatter
         fixed("blastDirection", 0f)
-        fixed("zBlast", 0f)                // Keep letters legible with zero edge-on Z clipping
-        fixed("drag", 100f)                // Strong air-friction deceleration (1 - (1 - t)^4)
+        fixed("zBlast", 0f)                // Keep flat & crisp (zero Z clipping)
+        fixed("drag", 100f)                // Burst-then-drift zero-gravity curve
         fixed("gravity", 0f)               // Weightless floating drift
-        fixed("spin3D", 170f)              // Target rotateZ angle range [-170°, +170°]
+        fixed("spin3D", 210f)              // Flat rotateZ range [-210°, +210°]
         fixed("turbulence", 0f)            // Clean deterministic burst-then-drift
-        fixed("scaleDecay", -30f)          // Gentle shrink 1.0 -> 0.70
-        fixed("fadeOutStart", 0f)          // Smooth alpha = (1 - t)^1.4 fade across explosion phase
+        fixed("scaleDecay", -50f)          // Gradual shrink 1.0 -> 0.50
+        fixed("fadeOutStart", 20f)         // Full opacity until t=0.20, then smooth fade tail
         fixed("flickerEnable", 0f)         // Clean explosion (no flicker)
         fixed("flickerIntensity", 0f)
         fixed("motionBlurTrail", 0f)       // Crisp legible letters, zero muddy trails
@@ -389,15 +391,19 @@ object TextExplosionRenderer {
         basePaint: Paint,
         isStroke: Boolean
     ) {
+        if (!w.isFinite() || !h.isFinite() || w <= 0.5f || h <= 0.5f) return
+        val safeScale = if (scaleToProject.isFinite() && scaleToProject > 0.01f) scaleToProject else 1f
         val params = readParams(fx, timeMs)
         val td = layer.textData ?: TextLayerData()
         val displayText = td.text
-        val combinedTrackingEm = td.letterSpacing
-        val lineMult = td.lineHeightMultiplier.coerceIn(0.45f, 4.0f)
+        if (displayText.isBlank()) return
+        val combinedTrackingEm = if (td.letterSpacing.isFinite()) td.letterSpacing else 0f
+        val lineMult = (if (td.lineHeightMultiplier.isFinite()) td.lineHeightMultiplier else 1.15f).coerceIn(0.45f, 4.0f)
+        val safeFontSize = (if (td.fontSize.isFinite()) td.fontSize else 48f).coerceIn(6f, 600f)
 
         val tp = Paint(basePaint).apply {
             flags = flags or Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG or Paint.SUBPIXEL_TEXT_FLAG or Paint.LINEAR_TEXT_FLAG
-            textSize = (td.fontSize * scaleToProject).coerceAtLeast(10f)
+            textSize = (safeFontSize * safeScale).coerceAtLeast(10f)
             typeface = fontManager.resolveTypeface(td.fontName, td.customFontPath, td.bold)
             letterSpacing = 0f
             textAlign = Paint.Align.LEFT
@@ -917,7 +923,8 @@ object TextExplosionRenderer {
         val rScale = hash01(seed, pieceIndex, 9)
 
         if (params.kineticBurstDrift) {
-            if (u <= 0.0001f) {
+            val safeScale = if (scaleToProject.isFinite() && scaleToProject > 0.01f) scaleToProject else 1f
+            if (!u.isFinite() || u <= 0.0001f) {
                 return PiecePhysics(
                     dx = 0f, dy = 0f, dz = 0f,
                     vx = 0f, vy = 0f,
@@ -925,14 +932,15 @@ object TextExplosionRenderer {
                     scale = 1f, alphaMult = 1f, sparkFlash = 0f
                 )
             }
-            // Strong air-friction deceleration: snappy initial pop -> slow, smooth floating drift
-            val eased = 1f - (1f - u).pow(4)
-            val instVel = 4f * (1f - u).pow(3)
+            // Fast snappy initial burst + continuous zero-gravity slow floating drift
+            val burst = 1f - (1f - u).pow(4)
+            val motion = (0.78f * burst + 0.22f * u).coerceIn(0f, 1f)
+            val instVel = 0.78f * 4f * (1f - u).pow(3) + 0.22f
 
-            // 360° deterministic-random outward direction biased toward the character's side of the word
+            // 360° deterministic-random outward direction biased outward from text center
             val relX = anchorX - originX
             val relY = anchorY - originY
-            val radialAngleRad = if (hypot(relX, relY) > 2f) {
+            val radialAngleRad = if (relX.isFinite() && relY.isFinite() && hypot(relX, relY) > 2f) {
                 atan2(relY.toDouble(), relX.toDouble()).toFloat()
             } else {
                 rAngle * 2f * PI.toFloat()
@@ -942,32 +950,41 @@ object TextExplosionRenderer {
                 sin((radialAngleRad - rand360).toDouble()),
                 cos((radialAngleRad - rand360).toDouble())
             ).toFloat()
-            val launchAngle = rand360 + deltaToRadial * 0.36f
+            val launchAngle = rand360 + deltaToRadial * 0.42f
 
-            // Maximum scatter radius strictly clamped between 90dp and 210dp (scales cleanly with resolution)
-            val distFactor = ((params.distance / 210f) * params.speed).coerceIn(0.25f, 2.5f)
-            val maxRadiusDp = (90f + rDist * 120f).coerceIn(90f, 210f) * distFactor
-            val travelPx = maxRadiusDp * eased * scaleToProject
+            // Deterministic per-character scatter distance in 80dp..260dp
+            val distFactor = ((params.distance / 260f) * params.speed).coerceIn(0.25f, 2.5f)
+            val maxRadiusDp = (80f + rDist * 180f).coerceIn(80f, 260f) * distFactor
+            val travelPx = maxRadiusDp * motion * safeScale
             val dx = cos(launchAngle) * travelPx
             val dy = sin(launchAngle) * travelPx
-            val vx = cos(launchAngle) * maxRadiusDp * scaleToProject * instVel * 0.25f
-            val vy = sin(launchAngle) * maxRadiusDp * scaleToProject * instVel * 0.25f
+            val vx = cos(launchAngle) * maxRadiusDp * safeScale * instVel * 0.25f
+            val vy = sin(launchAngle) * maxRadiusDp * safeScale * instVel * 0.25f
 
-            // Clean center rotateZ in [-170°, +170°] and optional 3D tilt strictly clamped in [-25°, +25°]
-            val maxSpinZ = params.spin3D.coerceIn(0f, 170f)
-            val rotZ = (rSpinZ * maxSpinZ) * eased
-            val rotX = (rSpinX * 22f * eased).coerceIn(-25f, 25f)
-            val rotY = (rSpinY * 22f * eased).coerceIn(-25f, 25f)
+            // Flat Z-rotation around character center in [-210°, +210°], ZERO 3D rotX/rotY tilt
+            val maxSpinZ = params.spin3D.coerceIn(0f, 210f)
+            val rotZ = (rSpinZ * maxSpinZ) * motion
 
-            // Gentle scale shrink (1.0 -> 0.70) and smooth opacity fade alpha = (1 - t)^1.4
-            val pieceScale = (1f - 0.30f * eased).coerceIn(0.5f, 1.0f)
-            val alpha = (1f - u).pow(1.4f).coerceIn(0f, 1f)
+            // Gradual shrink (1.0x -> 0.50x) and smooth fade tail (100% until t=0.20, then smooth tail)
+            val pieceScale = (1f - 0.50f * motion).coerceIn(0.45f, 1.0f)
+            val alpha = if (u <= 0.20f) {
+                1f
+            } else {
+                (1f - ((u - 0.20f) / 0.80f).pow(1.3f)).coerceIn(0f, 1f)
+            }
 
             return PiecePhysics(
-                dx = dx, dy = dy, dz = 0f,
-                vx = vx, vy = vy,
-                rotX = rotX, rotY = rotY, rotZ = rotZ,
-                scale = pieceScale, alphaMult = alpha, sparkFlash = 0f
+                dx = if (dx.isFinite()) dx else 0f,
+                dy = if (dy.isFinite()) dy else 0f,
+                dz = 0f,
+                vx = if (vx.isFinite()) vx else 0f,
+                vy = if (vy.isFinite()) vy else 0f,
+                rotX = 0f,
+                rotY = 0f,
+                rotZ = if (rotZ.isFinite()) rotZ else 0f,
+                scale = pieceScale,
+                alphaMult = alpha,
+                sparkFlash = 0f
             )
         }
 

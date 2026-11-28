@@ -67,9 +67,11 @@ object TwixtorVideoEngine {
         clipDurationUs: Double,
         frameDurationUs: Double
     ): Double {
-        val safeFrameDurUs = frameDurationUs.coerceIn(8_000.0, 100_000.0)
-        val maxValidUs = max(0.0, clipDurationUs - safeFrameDurUs)
-        return sourceTimeUs.coerceIn(0.0, maxValidUs)
+        val safeSrc = if (sourceTimeUs.isFinite()) sourceTimeUs else 0.0
+        val safeDur = if (clipDurationUs.isFinite() && clipDurationUs > 0.0) clipDurationUs else 0.0
+        val safeFrameDurUs = (if (frameDurationUs.isFinite()) frameDurationUs else 33_333.33).coerceIn(8_000.0, 100_000.0)
+        val maxValidUs = max(0.0, safeDur - safeFrameDurUs)
+        return safeSrc.coerceIn(0.0, maxValidUs)
     }
 
     fun clampSourceTimeUsLong(
@@ -83,9 +85,9 @@ object TwixtorVideoEngine {
     }
 
     const val MIN_TWIXTOR_SPEED = 0.05f
-    const val MAX_TWIXTOR_SPEED = 4.00f
+    const val MAX_TWIXTOR_SPEED = 5.00f
     const val MIN_TWIXTOR_SPEED_PCT = 5f
-    const val MAX_TWIXTOR_SPEED_PCT = 400f
+    const val MAX_TWIXTOR_SPEED_PCT = 500f
 
     enum class TwixtorVelocityPreset(
         val id: String,
@@ -110,6 +112,12 @@ object TwixtorVideoEngine {
             title = "Beat Drop Ramp",
             badge = "300% → 10% Drop",
             description = "300% fast build with hard cubic ease into 10% ultra slow-motion right on the beat"
+        ),
+        VELOCITY_FLASH(
+            id = "velocity_flash",
+            title = "Velocity Flash",
+            badge = "450% → 15% → 420%",
+            description = "High-impact 450% Bezier flash-in, dramatic 15% optical-flow hold, 420% directional blur exit"
         )
     }
 
@@ -189,6 +197,19 @@ object TwixtorVideoEngine {
                     motionBlurAmount = 0.40f
                 )
             }
+            TwixtorVelocityPreset.VELOCITY_FLASH -> {
+                val mapper = SpeedRampMapper.presetVelocityFlash()
+                val curve = SpeedRampMapper.toAnimatedProperty(mapper.keyframes, startMs, d)
+                TwixtorPresetSpec(
+                    speed = 0.15f,
+                    useRamp = true,
+                    velocityCurve = curve,
+                    interpMode = TwixtorInterpMode.OPTICAL_FLOW,
+                    motionSensitivity = 0.76f,
+                    motionBlurEnabled = true,
+                    motionBlurAmount = 0.45f
+                )
+            }
         }
     }
 
@@ -230,13 +251,13 @@ object TwixtorVideoEngine {
         mediaDurationUs: Double,
         frameDurationUs: Double
     ): SubFramePosition {
-        val safeFrameDurUs = frameDurationUs.coerceIn(8_000.0, 100_000.0)
+        val safeFrameDurUs = (if (frameDurationUs.isFinite()) frameDurationUs else 33_333.33).coerceIn(8_000.0, 100_000.0)
         val clampedUs = clampSourceTimeUs(sourceTimeUs, mediaDurationUs, safeFrameDurUs)
         val rawExactFrame = clampedUs / safeFrameDurUs
         val nearestInt = kotlin.math.round(rawExactFrame)
         val exactFrame = if (abs(rawExactFrame - nearestInt) < 1e-5) nearestInt else rawExactFrame
         val baseFrameIndex = floor(exactFrame).toLong().coerceAtLeast(0L)
-        val alpha = (exactFrame - floor(exactFrame)).toFloat().coerceIn(0f, 1f)
+        val alpha = (exactFrame - floor(exactFrame)).toFloat().let { if (it.isFinite()) it.coerceIn(0f, 1f) else 0f }
         return SubFramePosition(
             clampedSourceTimeUs = clampedUs,
             exactFrame = exactFrame,
@@ -300,7 +321,7 @@ object TwixtorVideoEngine {
                 val hasSlowVelocityRamp = md.useVelocityCurve && md.velocityCurve.isAnimated &&
                     (md.velocityCurve.baseValue < 99f || md.velocityCurve.keyframes.any { it.value < 99f })
                 hasTopazFpsBoost ||
-                    (md.twixtorSmooth && (md.speed < 0.96f || hasSlowVelocityRamp || hasLegacy))
+                    (md.twixtorSmooth && (md.speed < 0.995f || hasSlowVelocityRamp || hasLegacy))
             }
             isTwixtorClip || (node.children.isNotEmpty() && check(node.children))
         }
@@ -388,16 +409,17 @@ object TwixtorVideoEngine {
         val md = layer.mediaData ?: MediaLayerData()
         val timeMs = (timeUs / 1000L).coerceAtLeast(0L)
         val rawDurUs = (actualMediaDurationMs ?: md.mediaDurationMs).coerceAtLeast(300L) * 1000.0
-        val frameDurUs = (1_000_000.0 / sourceFps.coerceIn(12f, 120f)).coerceIn(8_333.33, 66_666.67)
+        val safeFps = (if (sourceFps.isFinite() && sourceFps > 0f) sourceFps else 30f).coerceIn(12f, 120f)
+        val frameDurUs = (1_000_000.0 / safeFps).coerceIn(8_333.33, 66_666.67)
         val maxValidUs = (rawDurUs - frameDurUs).coerceAtLeast(0.0)
         val trimOffsetUs = (md.mediaTrimOffsetMs * 1000.0).coerceIn(0.0, maxValidUs)
         val layerStartUs = layer.startTimeMs * 1000L
         val localUs = (timeUs - layerStartUs).coerceAtLeast(0L).toDouble()
         val smoothEnabled = md.twixtorSmooth
         val interpMode = md.twixtorInterpMode
-        val motionSens = md.twixtorMotionSensitivity.coerceIn(0f, 1f)
+        val motionSens = (if (md.twixtorMotionSensitivity.isFinite()) md.twixtorMotionSensitivity else 0.70f).coerceIn(0f, 1f)
         val mbEnabled = md.twixtorMotionBlur
-        val mbAmount = md.twixtorMotionBlurAmount.coerceIn(0f, 1f)
+        val mbAmount = (if (md.twixtorMotionBlurAmount.isFinite()) md.twixtorMotionBlurAmount else 0.35f).coerceIn(0f, 1f)
 
         // 1. Freeze Frame holds exact captured source frame
         if (md.freezeFrameTimeMs != null) {
@@ -693,7 +715,8 @@ object TwixtorVideoEngine {
             motionBlurEnabled = sample.motionBlurEnabled,
             motionBlurAmount = if (topazFpsBoost && !sample.motionBlurEnabled) 0.18f else sample.motionBlurAmount,
             speedRatio = if (topazFpsBoost) min(sample.effectiveSpeed, 0.5f) else sample.effectiveSpeed,
-            interpMode = resolvedInterpMode
+            interpMode = resolvedInterpMode,
+            skipDuplicateFrames = md.twixtorSkipDuplicateFrames
         ) ?: mediaCache.obtainLastValidVideoFramePooled(uri, isExport = isExport)
     }
 

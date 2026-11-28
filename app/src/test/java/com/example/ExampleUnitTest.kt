@@ -3638,28 +3638,28 @@ class ExampleUnitTest {
       }
     }
 
-    // 2. Rebuilt "Text Explosion": 40% crisp hold -> 60% quartic air-friction burst-then-drift (90..210dp, ±170° rotZ, ±25° tilt, 1.0->0.7 scale, (1-t)^1.4 fade)
+    // 2. Rebuilt "Text Explosion": 35% crisp hold -> 65% zero-gravity burst-drift (80..260dp, flat ±210° rotZ, rotX=rotY=0, 1.0->0.50 scale, smooth fade tail)
     val explosionItem = lib.findById(lib.ID_TEXT_EXPLOSION)!!
     val explosionFx = explosionItem.buildEffects!!.invoke(1000L, 4000L).single()
     assertEquals(EffectCatalog.ID_TEXT_EXPLOSION, explosionFx.definitionId)
     assertEquals("kinetic_burst_drift", explosionFx.extraData["presetProfile"])
     assertEquals(0f, explosionFx.eval("progress", 1000L, -1f), 0.01f)
-    // Hold completely still through 40% of clip (1000 + 0.40 * 3000 = 2200ms)
-    assertEquals(0f, explosionFx.eval("progress", 2200L, -1f), 0.01f)
-    // Mid-explosion progress at 70% of clip (3100ms => t = 0.5)
-    assertEquals(50f, explosionFx.eval("progress", 3100L, -1f), 0.5f)
+    // Hold completely still through 35% of clip (1000 + 0.35 * 3000 = 2050ms)
+    assertEquals(0f, explosionFx.eval("progress", 2050L, -1f), 0.01f)
+    // Mid-explosion progress at 67.5% of clip (3025ms => t = 0.5)
+    assertEquals(50f, explosionFx.eval("progress", 3025L, -1f), 0.5f)
     assertEquals(100f, explosionFx.eval("progress", 4000L, -1f), 0.01f)
     assertEquals(360f, explosionFx.eval("spreadAngle", 2500L, 0f), 0.01f)
     assertFalse("Clean burst-then-drift must not use muddy trail", explosionFx.evalBool("motionBlurTrail", 2500L, true))
     assertFalse("Clean burst-then-drift must not flicker", explosionFx.evalBool("flickerEnable", 2500L, true))
 
-    val holdPiece = TextExplosionRenderer.samplePiecePhysicsForTest(explosionFx, 0, 120f, 100f, 200f, 100f, 2150L)
+    val holdPiece = TextExplosionRenderer.samplePiecePhysicsForTest(explosionFx, 0, 120f, 100f, 200f, 100f, 2000L)
     assertEquals(0f, holdPiece.dx, 0.01f)
     assertEquals(0f, holdPiece.dy, 0.01f)
     assertEquals(1f, holdPiece.scale, 0.01f)
     assertEquals(1f, holdPiece.alphaMult, 0.01f)
 
-    // Verify 360° scatter clamped strictly in [90, 210], rotZ in [-170, 170], rotX/rotY clamped in [-25, 25], gentle scale shrink & smooth fade
+    // Verify 360° scatter clamped strictly in [80, 260], flat rotZ in [-210, +210] with rotX=0 & rotY=0, smooth shrink 1.0->0.50 & fade tail
     val finalBurstPieces = (0 until 12).map { idx ->
       TextExplosionRenderer.samplePiecePhysicsForTest(explosionFx, idx, 80f + idx * 24f, 100f, 200f, 100f, 3990L)
     }
@@ -3667,28 +3667,30 @@ class ExampleUnitTest {
     assertTrue("Characters must scatter both up and down (360°)", finalBurstPieces.any { it.dy < -30f } && finalBurstPieces.any { it.dy > 30f })
     finalBurstPieces.forEach { p ->
       val r = kotlin.math.hypot(p.dx, p.dy)
-      assertTrue("Max scatter radius must stay strictly within 90..210dp (was $r)", r in 89.5f..210.5f)
-      assertTrue("rotZ must stay within [-170, +170] (was ${p.rotZ})", p.rotZ in -170.5f..170.5f)
-      assertTrue("rotX tilt must be clamped within [-25, +25] (was ${p.rotX})", p.rotX in -25.01f..25.01f)
-      assertTrue("rotY tilt must be clamped within [-25, +25] (was ${p.rotY})", p.rotY in -25.01f..25.01f)
-      assertTrue("Scale shrinks gently to ~0.70x (was ${p.scale})", p.scale in 0.69f..0.72f)
+      assertTrue("Max scatter radius must stay strictly within 80..260dp (was $r)", r in 79.5f..260.5f)
+      assertTrue("rotZ must stay within [-210, +210] (was ${p.rotZ})", p.rotZ in -210.5f..210.5f)
+      assertEquals("rotX must stay strictly 0 (flat 2D tumbling)", 0f, p.rotX, 0.001f)
+      assertEquals("rotY must stay strictly 0 (flat 2D tumbling)", 0f, p.rotY, 0.001f)
+      assertTrue("Scale shrinks smoothly toward ~0.50x (was ${p.scale})", p.scale in 0.49f..0.52f)
     }
-    // Check quartic deceleration curve at t = 0.5 (3100ms): eased = 1 - 0.5^4 = 0.9375 -> scale ~ 1 - 0.30*0.9375 = 0.71875, alpha = 0.5^1.4 ~ 0.3789
-    val midBurst = TextExplosionRenderer.samplePiecePhysicsForTest(explosionFx, 0, 120f, 100f, 200f, 100f, 3100L)
-    assertEquals(0.71875f, midBurst.scale, 0.02f)
-    assertEquals(0.3789f, midBurst.alphaMult, 0.02f)
+    // Check zero-gravity burst-drift curve at t = 0.5 (3025ms):
+    // burst = 1 - 0.5^4 = 0.9375, motion = 0.78*0.9375 + 0.22*0.5 = 0.84125
+    // scale = 1 - 0.50*0.84125 = 0.5794, alpha = 1 - ((0.5 - 0.20) / 0.80)^1.3 = 1 - 0.375^1.3 ~ 0.7204
+    val midBurst = TextExplosionRenderer.samplePiecePhysicsForTest(explosionFx, 0, 120f, 100f, 200f, 100f, 3025L)
+    assertEquals(0.579f, midBurst.scale, 0.02f)
+    assertEquals(0.72f, midBurst.alphaMult, 0.03f)
 
     val endPiece = TextExplosionRenderer.samplePiecePhysicsForTest(explosionFx, 0, 120f, 100f, 200f, 100f, 4000L)
     assertEquals(0f, endPiece.alphaMult, 0.01f)
 
-    // 3. Rebuilt "AE Pop & Flicker": left-to-right staggered within first 35% + bottom-to-top rise (+54->0) + 0.25->1.12->1.0 pop + hard strobe flicker
+    // 3. Rebuilt "AE Pop & Flicker": left-to-right staggered within first 35% + bottom-to-top rise (+55->0) + 0.25->1.12->1.0 pop + crisp 250ms strobe flicker
     val popFlicker = lib.findById(lib.ID_AE_POP_FLICKER)!!.buildAnimators!!.invoke(1000L, 4000L)
     assertEquals(1, popFlicker.animators.size)
     val startChar0 = com.example.model.TextAnimatorEvaluator.accumulateAnimators(
       animators = popFlicker.animators, charIndex = 0, totalChars = 8, charNoSpaceIndex = 0, totalCharsNoSpace = 8,
       wordIndex = 0, totalWords = 1, lineIndex = 0, totalLines = 1, timeMs = 1000L, baseColor = 0xFFFFFFFFL
     )
-    assertEquals(54f, startChar0.posY, 0.5f)
+    assertEquals(55f, startChar0.posY, 0.5f)
     assertEquals(0.25f, startChar0.scaleX, 0.02f)
     assertEquals(0f, startChar0.opacityMult, 0.02f)
 
@@ -3795,14 +3797,18 @@ class ExampleUnitTest {
     assertTrue("Clean exit blur at clip end (12..16px)", w0End.blurPx in 12f..16f)
     assertEquals(0f, w0End.opacityMult, 0.01f)
 
-    // 6. Rebuilt "Turbulent Displace Text": 20x12 animated mesh liquid/heat-wave warp formula
+    // 6. Rebuilt "Turbulent Displace Text": true per-pixel GLSL ES 2.0 smooth 2D noise liquid UV warp (NO coarse mesh!)
     val turbFx = lib.findById(lib.ID_TURBULENT_DISPLACE_TEXT)!!.buildEffects!!.invoke(1000L, 4000L).single()
     assertEquals(EffectCatalog.ID_DW_TURBULENT_DISPLACE, turbFx.definitionId)
-    assertEquals("turbulent_displace_mesh_wave", turbFx.extraData["presetProfile"])
-    val (dx0, dy0) = com.example.engine.effects.DistortionWarpStandardRendererB.computeLiquidWaveDisplacement(100f, 80f, 0f)
-    val (dx1, dy1) = com.example.engine.effects.DistortionWarpStandardRendererB.computeLiquidWaveDisplacement(100f, 80f, 0.5f)
-    assertTrue("Wave displacement must animate continuously over time", kotlin.math.abs(dx1 - dx0) > 2f || kotlin.math.abs(dy1 - dy0) > 2f)
-    assertTrue("Wave displacement amplitude must stay bounded & organic", kotlin.math.abs(dx0) <= 22.1f && kotlin.math.abs(dy0) <= 22.1f)
+    assertEquals("turbulent_displace_glsl_liquid", turbFx.extraData["presetProfile"])
+    val shader = com.example.engine.TurbulentDisplaceGpuShader
+    assertTrue("noiseScale must be in 3.5..5.0", shader.DEFAULT_NOISE_SCALE in 3.5f..5.0f)
+    assertTrue("maxUvOffset must be in 0.014..0.022", shader.DEFAULT_MAX_UV_OFFSET in 0.014f..0.022f)
+    assertEquals(2.2f, shader.EVOLUTION_SPEED, 0.01f)
+    val (du0, dv0) = shader.computeSmoothNoiseUvOffset(0.35f, 0.55f, 0.0f)
+    val (du1, dv1) = shader.computeSmoothNoiseUvOffset(0.35f, 0.55f, 0.8f)
+    assertTrue("Liquid UV displacement must animate smoothly over time", kotlin.math.abs(du1 - du0) > 0.001f || kotlin.math.abs(dv1 - dv0) > 0.001f)
+    assertTrue("Liquid UV displacement must stay bounded within maxUvOffset", kotlin.math.abs(du0) <= 0.0221f && kotlin.math.abs(dv0) <= 0.0221f)
   }
 
   @Test
@@ -3967,11 +3973,11 @@ class ExampleUnitTest {
   fun twixtorProUpgrade_velocityPresets_continuousIntegration_modesSensitivityAndVelocityBlur() {
     val engine = com.example.engine.TwixtorVideoEngine
 
-    // 1. Speed % range covers 5%..400% (0.05x..4.00x) and scales duration accurately
+    // 1. Speed % range covers 5%..500% (0.05x..5.00x) and scales duration accurately
     assertEquals(0.05f, engine.MIN_TWIXTOR_SPEED, 0.0001f)
-    assertEquals(4.00f, engine.MAX_TWIXTOR_SPEED, 0.0001f)
+    assertEquals(5.00f, engine.MAX_TWIXTOR_SPEED, 0.0001f)
     assertEquals(40_000L, engine.computeAdjustedDurationMs(2_000L, 0L, 0.05f))
-    assertEquals(500L, engine.computeAdjustedDurationMs(2_000L, 0L, 4.00f))
+    assertEquals(400L, engine.computeAdjustedDurationMs(2_000L, 0L, 5.00f))
 
     // 2. All 3 1-Tap Twixtor Velocity Presets generate authentic Speed % curves with smooth Bezier transitions
     val aeSpec = engine.buildTwixtorVelocityPreset(
@@ -4099,6 +4105,128 @@ class ExampleUnitTest {
     assertTrue("Optical Flow must eliminate double-exposure ghosting ($opticalOldGhost vs $blendOldGhost)", opticalOldGhost < 55)
     assertTrue("Motion Weighted must preserve bright warped center (got $weightedCenter)", weightedCenter > 210)
   }
+
+  @Test
+  fun twixtorSpeedRampMapper_bezierIntegration_allFourPresets_andZeroDriftSchedule() {
+    // 1. All 4 Twixtor presets exist (including Velocity Flash)
+    val presets = com.example.engine.TwixtorVideoEngine.TwixtorVelocityPreset.entries
+    assertEquals(4, presets.size)
+    assertTrue(presets.any { it.title == "AE Fast-Slow-Fast" })
+    assertTrue(presets.any { it.title == "Ultra Smooth 15%" })
+    assertTrue(presets.any { it.title == "Beat Drop Ramp" })
+    assertTrue(presets.any { it.title == "Velocity Flash" })
+
+    // 2. Verify Velocity Flash 450% -> 15% -> 420% spec & SpeedRampMapper curve evaluation (0.1x..5.0x)
+    val flashSpec = com.example.engine.TwixtorVideoEngine.buildTwixtorVelocityPreset(
+      com.example.engine.TwixtorVideoEngine.TwixtorVelocityPreset.VELOCITY_FLASH,
+      startMs = 0L,
+      clipDurationMs = 4_000L
+    )
+    assertTrue("Velocity Flash must enable speed ramp curve", flashSpec.useRamp)
+    assertEquals(450f, flashSpec.velocityCurve.evaluate(0L), 1.0f)
+    assertEquals(15f, flashSpec.velocityCurve.evaluate(2_000L), 1.0f)
+    assertEquals(420f, flashSpec.velocityCurve.evaluate(4_000L), 1.0f)
+
+    // 3. SpeedRampMapper 1000-step Simpson integration generates strictly monotonic (srcFrameIndexA, srcFrameIndexB, alpha)
+    val mappers = listOf(
+      com.example.engine.SpeedRampMapper.presetAeFastSlowFast(),
+      com.example.engine.SpeedRampMapper.presetUltraSmooth15(),
+      com.example.engine.SpeedRampMapper.presetBeatDropRamp(),
+      com.example.engine.SpeedRampMapper.presetVelocityFlash()
+    )
+    for (mapper in mappers) {
+      assertEquals(1000, mapper.integrationSteps)
+      assertEquals(0.0, mapper.evaluateNormalizedSourceProgress(0.0), 1e-6)
+      assertEquals(1.0, mapper.evaluateNormalizedSourceProgress(1.0), 1e-6)
+
+      val schedule = mapper.generateSchedule(
+        sourceFrameCount = 90,
+        sourceDurationUs = 3_000_000L,
+        outputDurationUs = 4_000_000L,
+        outputFps = 60,
+        sourceFps = 30f,
+        fitExactSourceSpan = true
+      )
+      assertEquals(240, schedule.size)
+      assertEquals(0, schedule.first().srcFrameIndexA)
+      assertEquals(89, schedule.last().srcFrameIndexB)
+
+      var prevCompositeFrame = -1.0
+      for (s in schedule) {
+        assertTrue("alpha must stay in [0, 1] (got ${s.alpha})", s.alpha in 0f..1f)
+        assertTrue("instantaneousSpeed must stay in [0.1, 5.0] (got ${s.instantaneousSpeed})", s.instantaneousSpeed in 0.10f..5.00f)
+        assertTrue("srcFrameIndexB >= srcFrameIndexA", s.srcFrameIndexB >= s.srcFrameIndexA)
+        val composite = s.srcFrameIndexA + s.alpha.toDouble()
+        assertTrue("Schedule must advance strictly monotonically (prev=$prevCompositeFrame, cur=$composite)", composite >= prevCompositeFrame - 1e-5)
+        prevCompositeFrame = composite
+      }
+    }
+  }
+
+  @Test
+  fun deadFrameFilter_zeroAllocLumaMad_skipsDuplicates_andRemapsUniqueTimestamps() {
+    val filter = com.example.engine.DeadFrameFilter(madThreshold = 2.0f)
+
+    // Create two identical 128x72 ARGB frames + one slightly noisy duplicate (MAD < 2.0) + one distinct motion frame
+    val w = 128
+    val h = 72
+    val frame0 = IntArray(w * h) { idx ->
+      val x = idx % w
+      if (x < w / 2) 0xFF202020.toInt() else 0xFFD0D0D0.toInt()
+    }
+    val frame0DupExact = frame0.copyOf()
+    val frame0DupTinyNoise = IntArray(w * h) { idx ->
+      val c = frame0[idx]
+      val ch = ((c and 0xFF) + 1).coerceAtMost(255)
+      (0xFF shl 24) or (ch shl 16) or (ch shl 8) or ch
+    }
+    val frame1Distinct = IntArray(w * h) { idx ->
+      val x = idx % w
+      if (x < w / 2 + 24) 0xFF202020.toInt() else 0xFFD0D0D0.toInt()
+    }
+
+    assertTrue("First frame must always be accepted", filter.acceptArgbPixels(frame0, w, h))
+    assertFalse("Exact duplicate frame (MAD=0) must be skipped", filter.acceptArgbPixels(frame0DupExact, w, h))
+    assertEquals(0f, filter.lastMad, 0.01f)
+    assertFalse("Near-identical anime hold frame (MAD ~1.0 < 2.0) must be skipped", filter.acceptArgbPixels(frame0DupTinyNoise, w, h))
+    assertTrue("MAD should be < 2.0 for near-duplicate (was ${filter.lastMad})", filter.lastMad < 2.0f)
+    assertTrue("Genuinely distinct motion frame must be accepted", filter.acceptArgbPixels(frame1Distinct, w, h))
+    assertTrue("MAD for moved edge must exceed threshold (was ${filter.lastMad})", filter.lastMad > 10f)
+    assertEquals(2, filter.skippedDuplicates)
+    assertEquals(2, filter.uniqueFramesKept)
+
+    val remapped = com.example.engine.DeadFrameFilter.remapUniqueFrameTimestamps(uniqueCount = 5, clipDurationUs = 4_000_000L)
+    assertEquals(5, remapped.size)
+    assertEquals(0L, remapped.first())
+    assertEquals(4_000_000L, remapped.last())
+    assertEquals(1_000_000L, remapped[1])
+    assertEquals(2_000_000L, remapped[2])
+  }
+
+  @Test
+  fun crashLogManager_formatsStacktraceAndPersistsReport() {
+    val err = IllegalStateException("Test GL shader failure")
+    val report = com.example.util.CrashLogManager.formatCrashReport(
+      threadName = "RenderThread",
+      throwable = err,
+      timestampMs = 1_700_000_000_000L,
+      deviceSummary = "TestPhone (Android 14, API 34)"
+    )
+    assertTrue(report.contains("App Crash Report"))
+    assertTrue(report.contains("RenderThread"))
+    assertTrue(report.contains("IllegalStateException: Test GL shader failure"))
+    assertTrue(report.contains("Stacktrace:"))
+
+    val tmp = java.io.File.createTempFile("last_crash_test", ".txt")
+    try {
+      com.example.util.CrashLogManager.writeCrashReportToFile(tmp, report)
+      assertTrue(tmp.exists())
+      assertEquals(report, tmp.readText(Charsets.UTF_8))
+    } finally {
+      tmp.delete()
+    }
+  }
 }
+
 
 

@@ -438,26 +438,52 @@ object TextAnimatorEvaluator {
             }
             val w = evaluateRangeWeight(anim.rangeSelector, idx, total, timeMs)
 
-            // Specialized kinetic curve: "AE Pop & Flicker" (Bottom-to-Top Cubic Ease-Out Rise +
-            // Snappy 0.25x -> 1.12x -> 1.0x Scale Pop + Hard Strobe Flicker 0%->100%->15%->100%->30%->100%)
+            // Specialized kinetic curve: "AE Pop & Flicker"
+            // - Left-to-right stagger completing within the first 35% of clip duration
+            // - Bottom-to-Top Cubic Ease-Out Rise (+55dp -> 0dp)
+            // - Snappy Scale Pop (0.25x -> 1.12x -> 1.0x)
+            // - Crisp Strobe Flicker (0% -> 100% -> 15% -> 100% -> 30% -> 100%) over the first 250ms of each char's entry
             if (anim.name.contains("AE Pop & Flicker", ignoreCase = true)) {
-                val t = (1f - w).coerceIn(0f, 1f)
-                if (t < 0.9999f) {
-                    val riseEased = 1f - (1f - t).pow(3)
-                    py += anim.posY.evaluate(timeMs) * (1f - riseEased)
+                val safeTotal = total.coerceAtLeast(1)
+                val safeIdx = idx.coerceIn(0, safeTotal - 1)
+                val offKfs = anim.rangeSelector.offset.keyframes
+                val p: Float
+                val elapsedMs: Float
+                if (offKfs.size >= 2) {
+                    val winStart = offKfs.minOf { it.timeMs }.toFloat()
+                    val winEnd = offKfs.maxOf { it.timeMs }.toFloat()
+                    val winDur = (winEnd - winStart).coerceAtLeast(250f)
+                    val charEntryMs = min(250f, winDur).coerceAtLeast(120f)
+                    val staggerSpan = (winDur - charEntryMs).coerceAtLeast(0f)
+                    val charStartMs = if (safeTotal <= 1) {
+                        winStart
+                    } else {
+                        winStart + (safeIdx.toFloat() / (safeTotal - 1).toFloat()) * staggerSpan
+                    }
+                    elapsedMs = timeMs.toFloat() - charStartMs
+                    p = (elapsedMs / charEntryMs).coerceIn(0f, 1f)
+                } else {
+                    p = (1f - w).coerceIn(0f, 1f)
+                    elapsedMs = p * 250f
+                }
 
-                    val minScX = anim.scaleX.evaluate(timeMs).coerceIn(0.05f, 1f)
-                    val minScY = anim.scaleY.evaluate(timeMs).coerceIn(0.05f, 1f)
+                if (p < 0.9999f) {
+                    val rawPosY = anim.posY.evaluate(timeMs).let { if (it.isFinite()) it else 55f }
+                    val riseEased = 1f - (1f - p).pow(3)
+                    py += rawPosY * (1f - riseEased)
+
+                    val minScX = anim.scaleX.evaluate(timeMs).let { if (it.isFinite()) it else 0.25f }.coerceIn(0.05f, 1f)
+                    val minScY = anim.scaleY.evaluate(timeMs).let { if (it.isFinite()) it else 0.25f }.coerceIn(0.05f, 1f)
                     val popNorm = when {
-                        t <= 0.0001f -> 0f
-                        t < 0.52f -> {
-                            val u = (t / 0.52f).coerceIn(0f, 1f)
+                        p <= 0.0001f -> 0f
+                        p < 0.52f -> {
+                            val u = (p / 0.52f).coerceIn(0f, 1f)
                             val e = 1f - (1f - u).pow(3)
                             // Maps 0.25 -> 1.12x at overshoot peak (0.25 + 0.75 * 1.16 = 1.12)
                             e * 1.16f
                         }
                         else -> {
-                            val u = ((t - 0.52f) / 0.48f).coerceIn(0f, 1f)
+                            val u = ((p - 0.52f) / 0.48f).coerceIn(0f, 1f)
                             val smooth = u * u * (3f - 2f * u)
                             1.16f + (1.0f - 1.16f) * smooth
                         }
@@ -465,12 +491,13 @@ object TextAnimatorEvaluator {
                     sx *= minScX + (1f - minScX) * popNorm
                     sy *= minScY + (1f - minScY) * popNorm
 
+                    // Hard strobe opacity steps over the first 250ms of each character's entry
                     val strobeAlpha = when {
-                        t <= 0.04f -> 0.00f
-                        t < 0.22f -> 1.00f
-                        t < 0.36f -> 0.15f
-                        t < 0.54f -> 1.00f
-                        t < 0.68f -> 0.30f
+                        elapsedMs <= 0f || p <= 0.04f -> 0.00f
+                        p < 0.24f -> 1.00f
+                        p < 0.40f -> 0.15f
+                        p < 0.60f -> 1.00f
+                        p < 0.76f -> 0.30f
                         else -> 1.00f
                     }
                     op *= strobeAlpha

@@ -17,4 +17,9 @@
     <string name="empty_projects_body">Tap the emerald + button below to create your first motion composition.</string>
     <string name="empty_elements_title">No Saved Elements</string>
     <string name="empty_elements_body">Select any layer or group inside the editor and save it as a reusable Element.</string>
+    <string name="crash_dialog_title">Previous Session Crash Log</string>
+    <string name="crash_dialog_subtitle">The app recovered from an unexpected error. You can copy the exact stacktrace below before continuing.</string>
+    <string name="crash_dialog_copy">Copy Error</string>
+    <string name="crash_dialog_clear_continue">Clear &amp; Continue</string>
+    <string name="crash_dialog_copied">Crash log copied to clipboard</string>
 </resources>

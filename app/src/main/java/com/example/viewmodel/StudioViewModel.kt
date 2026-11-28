@@ -2871,6 +2871,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 applyTwixtorVelocityPreset(TwixtorVideoEngine.TwixtorVelocityPreset.BEAT_DROP_RAMP)
                 return
             }
+            "Velocity Flash" -> {
+                applyTwixtorVelocityPreset(TwixtorVideoEngine.TwixtorVelocityPreset.VELOCITY_FLASH)
+                return
+            }
         }
 
         val ease = EasingCurve(EasingPreset.CUSTOM, 0.42f, 0f, 0.58f, 1f)
@@ -3765,7 +3769,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         useRamp: Boolean = false,
         velocityCurve: AnimatedProperty = AnimatedProperty(speed * 100f),
         interpMode: TwixtorInterpMode = TwixtorInterpMode.OPTICAL_FLOW,
-        motionSensitivity: Float = 0.70f
+        motionSensitivity: Float = 0.70f,
+        skipDuplicateFrames: Boolean? = null
     ) {
         val layer = _uiState.value.primarySelectedLayer
         if (layer == null || layer.type != LayerType.VIDEO || layer.mediaData == null) {
@@ -3803,6 +3808,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                             twixtorMotionSensitivity = clampedSensitivity,
                             twixtorMotionBlur = motionBlur,
                             twixtorMotionBlurAmount = clampedMbAmount,
+                            twixtorSkipDuplicateFrames = skipDuplicateFrames ?: curMd.twixtorSkipDuplicateFrames,
                             useVelocityCurve = rampActive,
                             velocityCurve = cleanCurve,
                             timeRemapEnabled = false
@@ -3838,7 +3844,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         useRamp: Boolean = false,
         velocityCurve: AnimatedProperty = AnimatedProperty(speed * 100f),
         interpMode: TwixtorInterpMode = TwixtorInterpMode.OPTICAL_FLOW,
-        motionSensitivity: Float = 0.70f
+        motionSensitivity: Float = 0.70f,
+        skipDuplicateFrames: Boolean? = null
     ) {
         applyTwixtorSettings(
             speed = speed,
@@ -3848,7 +3855,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             useRamp = useRamp,
             velocityCurve = velocityCurve,
             interpMode = interpMode,
-            motionSensitivity = motionSensitivity
+            motionSensitivity = motionSensitivity,
+            skipDuplicateFrames = skipDuplicateFrames
         )
         val project = _uiState.value.activeProject ?: return
         startExport(
@@ -4340,6 +4348,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         OfflineAiCutoutEngine.release()
         TopazAiEnhancerEngine.release()
         OfflineAiFaceTrackEngine.release()
+        runCatching { com.example.engine.TwixtorOpticalFlowGpuPipeline.releasePreviewWorker() }
+        runCatching { com.example.engine.TurbulentDisplaceGpuShader.releasePreviewWorker() }
+        runCatching { com.example.engine.TwixtorOpticalFlow.clearFlowCache() }
+        runCatching { com.example.engine.TextExplosionRenderer.clearGlyphCache() }
+        runCatching { com.example.engine.ExportBufferPool.clear() }
         mediaCache.clear()
     }
 

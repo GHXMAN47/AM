@@ -329,6 +329,7 @@ data class MediaLayerData(
     val twixtorMotionSensitivity: Float = 0.70f, // 0.0f..1.0f (0%..100%, default 70%) optical-flow warp responsiveness
     val twixtorMotionBlur: Boolean = true, // ON = AE-style directional motion blur along optical-flow vectors
     val twixtorMotionBlurAmount: Float = 0.35f, // 0.0f..1.0f (default 0.35) directional motion blur compensation
+    val twixtorSkipDuplicateFrames: Boolean = false, // Anime / 30fps Mode: zero-alloc 64x36 luma MAD duplicate frame skip
     val reverse: Boolean = false,
     val muteAudio: Boolean = false,
     val preservePitch: Boolean = true,

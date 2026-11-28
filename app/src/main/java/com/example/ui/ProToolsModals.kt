@@ -97,7 +97,8 @@ fun ProToolsModalHost(
         useRamp: Boolean,
         velocityCurve: AnimatedProperty,
         interpMode: TwixtorInterpMode,
-        motionSensitivity: Float
+        motionSensitivity: Float,
+        skipDuplicateFrames: Boolean
     ) -> Unit,
     onRenderTwixtorToCloud: (
         speed: Float,
@@ -107,8 +108,9 @@ fun ProToolsModalHost(
         useRamp: Boolean,
         velocityCurve: AnimatedProperty,
         interpMode: TwixtorInterpMode,
-        motionSensitivity: Float
-    ) -> Unit = { _, _, _, _, _, _, _, _ -> },
+        motionSensitivity: Float,
+        skipDuplicateFrames: Boolean
+    ) -> Unit = { _, _, _, _, _, _, _, _, _ -> },
     topazSplitCompareEnabled: Boolean = false,
     onToggleTopazSplitCompare: (Boolean) -> Unit = {},
     onApplyAiAutoCutout: (com.example.model.AiCutoutConfig) -> Unit = {},
@@ -867,7 +869,8 @@ private fun TwixtorModalDialog(
         useRamp: Boolean,
         velocityCurve: AnimatedProperty,
         interpMode: TwixtorInterpMode,
-        motionSensitivity: Float
+        motionSensitivity: Float,
+        skipDuplicateFrames: Boolean
     ) -> Unit,
     onRenderToCloud: (
         speed: Float,
@@ -877,7 +880,8 @@ private fun TwixtorModalDialog(
         useRamp: Boolean,
         velocityCurve: AnimatedProperty,
         interpMode: TwixtorInterpMode,
-        motionSensitivity: Float
+        motionSensitivity: Float,
+        skipDuplicateFrames: Boolean
     ) -> Unit
 ) {
     val isVideo = selectedLayer?.type == LayerType.VIDEO && selectedLayer.mediaData != null
@@ -886,9 +890,9 @@ private fun TwixtorModalDialog(
 
     val initialSpeedPct = remember(selectedLayer?.id, playheadMs) {
         if (md.useVelocityCurve && md.velocityCurve.isAnimated) {
-            md.velocityCurve.evaluate(playheadMs).coerceIn(5f, 400f)
+            md.velocityCurve.evaluate(playheadMs).coerceIn(5f, 500f)
         } else {
-            (md.speed * 100f).coerceIn(5f, 400f)
+            (md.speed * 100f).coerceIn(5f, 500f)
         }
     }
     var speedPct by remember(selectedLayer?.id) { mutableFloatStateOf(initialSpeedPct) }
@@ -898,6 +902,7 @@ private fun TwixtorModalDialog(
     var motionSensitivity by remember(selectedLayer?.id) { mutableFloatStateOf(md.twixtorMotionSensitivity.coerceIn(0f, 1f)) }
     var motionBlur by remember(selectedLayer?.id) { mutableStateOf(md.twixtorMotionBlur) }
     var motionBlurAmount by remember(selectedLayer?.id) { mutableFloatStateOf(md.twixtorMotionBlurAmount.coerceIn(0f, 1f)) }
+    var skipDuplicateFrames by remember(selectedLayer?.id) { mutableStateOf(md.twixtorSkipDuplicateFrames) }
     var useRamp by remember(selectedLayer?.id) { mutableStateOf(md.useVelocityCurve && md.velocityCurve.isAnimated) }
     var velocityCurve by remember(selectedLayer?.id) {
         mutableStateOf(
@@ -909,7 +914,7 @@ private fun TwixtorModalDialog(
     var localPlayheadMs by remember(selectedLayer?.id, playheadMs) { mutableStateOf(playheadMs) }
 
     fun updateSpeedPct(nextPct: Float) {
-        val clamped = nextPct.coerceIn(5f, 400f)
+        val clamped = nextPct.coerceIn(5f, 500f)
         speedPct = clamped
         speedInputText = clamped.roundToInt().toString()
         activePresetId = null
@@ -995,66 +1000,73 @@ private fun TwixtorModalDialog(
                             color = EmeraldAccent
                         )
                     }
-                    Row(
+                    Column(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        TwixtorVideoEngine.TwixtorVelocityPreset.entries.forEach { preset ->
-                            val isSelected = activePresetId == preset.id
-                            Surface(
-                                color = if (isSelected) EmeraldAccentContainer else StudioPanel,
-                                shape = RoundedCornerShape(10.dp),
-                                border = BorderStroke(
-                                    width = if (isSelected) 1.25.dp else 0.75.dp,
-                                    color = if (isSelected) EmeraldAccent else StudioOutline
-                                ),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .heightIn(min = 56.dp)
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .clickable {
-                                        val spec = TwixtorVideoEngine.buildTwixtorVelocityPreset(
-                                            preset = preset,
-                                            startMs = selectedLayer!!.startTimeMs,
-                                            clipDurationMs = currentDurMs
-                                        )
-                                        activePresetId = preset.id
-                                        smooth = true
-                                        interpMode = spec.interpMode
-                                        motionSensitivity = spec.motionSensitivity
-                                        motionBlur = spec.motionBlurEnabled
-                                        motionBlurAmount = spec.motionBlurAmount
-                                        useRamp = spec.useRamp
-                                        velocityCurve = spec.velocityCurve
-                                        val nextPct = if (spec.useRamp) {
-                                            spec.velocityCurve.evaluate(localPlayheadMs).coerceIn(5f, 400f)
-                                        } else {
-                                            (spec.speed * 100f).coerceIn(5f, 400f)
-                                        }
-                                        speedPct = nextPct
-                                        speedInputText = nextPct.roundToInt().toString()
-                                    }
-                                    .testTag("twixtor_velocity_preset_${preset.id}")
+                        TwixtorVideoEngine.TwixtorVelocityPreset.entries.chunked(2).forEach { rowPresets ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Column(
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp),
-                                    verticalArrangement = Arrangement.spacedBy(3.dp)
-                                ) {
-                                    Text(
-                                        text = preset.title,
-                                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.5.sp),
-                                        fontWeight = FontWeight.Bold,
-                                        color = if (isSelected) EmeraldAccent else StudioTextPrimary,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    Text(
-                                        text = preset.badge,
-                                        style = StudioTimecodeStyle.copy(fontSize = 8.8.sp),
-                                        color = if (isSelected) EmeraldAccent else StudioTextMuted,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
+                                rowPresets.forEach { preset ->
+                                    val isSelected = activePresetId == preset.id
+                                    Surface(
+                                        color = if (isSelected) EmeraldAccentContainer else StudioPanel,
+                                        shape = RoundedCornerShape(10.dp),
+                                        border = BorderStroke(
+                                            width = if (isSelected) 1.25.dp else 0.75.dp,
+                                            color = if (isSelected) EmeraldAccent else StudioOutline
+                                        ),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .heightIn(min = 56.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .clickable {
+                                                val spec = TwixtorVideoEngine.buildTwixtorVelocityPreset(
+                                                    preset = preset,
+                                                    startMs = selectedLayer!!.startTimeMs,
+                                                    clipDurationMs = currentDurMs
+                                                )
+                                                activePresetId = preset.id
+                                                smooth = true
+                                                interpMode = spec.interpMode
+                                                motionSensitivity = spec.motionSensitivity
+                                                motionBlur = spec.motionBlurEnabled
+                                                motionBlurAmount = spec.motionBlurAmount
+                                                useRamp = spec.useRamp
+                                                velocityCurve = spec.velocityCurve
+                                                val nextPct = if (spec.useRamp) {
+                                                    spec.velocityCurve.evaluate(localPlayheadMs).coerceIn(5f, 500f)
+                                                } else {
+                                                    (spec.speed * 100f).coerceIn(5f, 500f)
+                                                }
+                                                speedPct = nextPct
+                                                speedInputText = nextPct.roundToInt().toString()
+                                            }
+                                            .testTag("twixtor_velocity_preset_${preset.id}")
+                                    ) {
+                                        Column(
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                            verticalArrangement = Arrangement.spacedBy(3.dp)
+                                        ) {
+                                            Text(
+                                                text = preset.title,
+                                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
+                                                fontWeight = FontWeight.Bold,
+                                                color = if (isSelected) EmeraldAccent else StudioTextPrimary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                text = preset.badge,
+                                                style = StudioTimecodeStyle.copy(fontSize = 9.5.sp),
+                                                color = if (isSelected) EmeraldAccent else StudioTextMuted,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1102,7 +1114,7 @@ private fun TwixtorModalDialog(
                                 val filtered = raw.filter { it.isDigit() || it == '.' }.take(5)
                                 speedInputText = filtered
                                 filtered.toFloatOrNull()?.let { parsed ->
-                                    if (parsed in 5f..400f) {
+                                    if (parsed in 5f..500f) {
                                         speedPct = parsed
                                         activePresetId = null
                                         if (useRamp && velocityCurve.hasKeyframeAt(localPlayheadMs)) {
@@ -1131,9 +1143,9 @@ private fun TwixtorModalDialog(
                     }
 
                     Slider(
-                        value = speedPct.coerceIn(5f, 400f),
+                        value = speedPct.coerceIn(5f, 500f),
                         onValueChange = { updateSpeedPct(it) },
-                        valueRange = 5f..400f,
+                        valueRange = 5f..500f,
                         colors = studioSliderColors(),
                         modifier = Modifier.testTag("twixtor_speed_slider")
                     )
@@ -1261,13 +1273,13 @@ private fun TwixtorModalDialog(
                                 velocityCurve = updated
                                 useRamp = updated.isAnimated
                                 activePresetId = null
-                                val evaluated = updated.evaluate(localPlayheadMs).coerceIn(5f, 400f)
+                                val evaluated = updated.evaluate(localPlayheadMs).coerceIn(5f, 500f)
                                 speedPct = evaluated
                                 speedInputText = evaluated.roundToInt().toString()
                             },
                             onScrubTo = { tMs ->
                                 localPlayheadMs = tMs
-                                val evaluated = velocityCurve.evaluate(tMs).coerceIn(5f, 400f)
+                                val evaluated = velocityCurve.evaluate(tMs).coerceIn(5f, 500f)
                                 speedPct = evaluated
                                 speedInputText = evaluated.roundToInt().toString()
                             }
@@ -1487,6 +1499,40 @@ private fun TwixtorModalDialog(
                                 )
                             }
                         }
+
+                        HorizontalDivider(color = StudioOutlineSubtle)
+
+                        // Skip Duplicate Frames (Anime Mode) — Zero-Allocation 64x36 Luma MAD Filter
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                Text(
+                                    text = "Skip Duplicate Frames (Anime Mode)",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = StudioTextPrimary
+                                )
+                                Text(
+                                    text = "Skips repeated 2s/3s hold frames via zero-alloc luma MAD",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = StudioTextMuted
+                                )
+                            }
+                            Switch(
+                                checked = skipDuplicateFrames,
+                                onCheckedChange = { skipDuplicateFrames = it },
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = StudioBackground,
+                                    checkedTrackColor = EmeraldAccent,
+                                    uncheckedThumbColor = StudioTextSecondary,
+                                    uncheckedTrackColor = StudioPanelElevated
+                                ),
+                                modifier = Modifier.testTag("twixtor_anime_mode_switch")
+                            )
+                        }
                     }
                 }
             }
@@ -1494,7 +1540,7 @@ private fun TwixtorModalDialog(
 
         Button(
             onClick = {
-                val finalPct = speedInputText.toFloatOrNull()?.coerceIn(5f, 400f) ?: speedPct
+                val finalPct = speedInputText.toFloatOrNull()?.coerceIn(5f, 500f) ?: speedPct
                 onApply(
                     finalPct / 100f,
                     smooth,
@@ -1503,7 +1549,8 @@ private fun TwixtorModalDialog(
                     useRamp,
                     velocityCurve,
                     interpMode,
-                    motionSensitivity
+                    motionSensitivity,
+                    skipDuplicateFrames
                 )
             },
             enabled = isVideo,
@@ -1529,7 +1576,7 @@ private fun TwixtorModalDialog(
         if (isVideo) {
             OutlinedButton(
                 onClick = {
-                    val finalPct = speedInputText.toFloatOrNull()?.coerceIn(5f, 400f) ?: speedPct
+                    val finalPct = speedInputText.toFloatOrNull()?.coerceIn(5f, 500f) ?: speedPct
                     onRenderToCloud(
                         finalPct / 100f,
                         smooth,
@@ -1538,7 +1585,8 @@ private fun TwixtorModalDialog(
                         useRamp,
                         velocityCurve,
                         interpMode,
-                        motionSensitivity
+                        motionSensitivity,
+                        skipDuplicateFrames
                     )
                 },
                 border = BorderStroke(1.dp, Color(0xFF38BDF8).copy(alpha = 0.65f)),

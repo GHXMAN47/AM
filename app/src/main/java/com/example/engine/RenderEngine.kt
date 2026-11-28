@@ -1338,15 +1338,19 @@ class RenderEngine(
             return
         }
 
+        if (!w.isFinite() || !h.isFinite() || w <= 0.5f || h <= 0.5f) return
+        val safeScale = if (scaleToProject.isFinite() && scaleToProject > 0.01f) scaleToProject else 1f
         val td = layer.textData ?: TextLayerData()
         val displayText = td.text
-        val combinedTrackingEm = td.letterSpacing
-        val lineMult = td.lineHeightMultiplier.coerceIn(0.45f, 4.0f)
+        if (displayText.isBlank()) return
+        val combinedTrackingEm = if (td.letterSpacing.isFinite()) td.letterSpacing else 0f
+        val lineMult = (if (td.lineHeightMultiplier.isFinite()) td.lineHeightMultiplier else 1.15f).coerceIn(0.45f, 4.0f)
+        val safeFontSize = (if (td.fontSize.isFinite()) td.fontSize else 48f).coerceIn(6f, 600f)
         val transformFx: EffectInstance? = null
 
         val tp = Paint(basePaint).apply {
             flags = flags or Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG or Paint.SUBPIXEL_TEXT_FLAG or Paint.LINEAR_TEXT_FLAG
-            textSize = (td.fontSize * scaleToProject).coerceAtLeast(10f)
+            textSize = (safeFontSize * safeScale).coerceAtLeast(10f)
             typeface = fontManager.resolveTypeface(td.fontName, td.customFontPath, td.bold)
             letterSpacing = combinedTrackingEm
             textAlign = Paint.Align.LEFT
@@ -1454,6 +1458,7 @@ class RenderEngine(
         interactiveFastPath: Boolean = false,
         isExport: Boolean = false
     ) {
+        if (displayText.isBlank() || !w.isFinite() || !h.isFinite() || w <= 0.5f || h <= 0.5f) return
         // Explicit glyph measurement paint with letterSpacing=0f so horizontal tracking is 100% deterministic
         val glyphMeasurePaint = Paint(tp).apply { letterSpacing = 0f }
         val lines = displayText.split("\n")
@@ -1738,10 +1743,10 @@ class RenderEngine(
 
         for (u in orderedUnits) {
             val a = u.anim
-            val dx = a.posX * scaleToProject + u.pathDx
-            val dy = a.posY * scaleToProject + u.pathDy
-            val dz = if (use3D) (a.posZ + a.anchorZ) * scaleToProject else 0f
-            val totalRotZ = a.rotZ + u.pathRotDeg
+            val dx = (a.posX * scaleToProject + u.pathDx).let { if (it.isFinite()) it else 0f }
+            val dy = (a.posY * scaleToProject + u.pathDy).let { if (it.isFinite()) it else 0f }
+            val dz = (if (use3D) (a.posZ + a.anchorZ) * scaleToProject else 0f).let { if (it.isFinite()) it else 0f }
+            val totalRotZ = (a.rotZ + u.pathRotDeg).let { if (it.isFinite()) it else 0f }
 
             val hasAnimatorStroke = basePaint.style != Paint.Style.STROKE &&
                 (a.strokeWidthAdd > 0.25f || a.strokeColorOverride != null)
@@ -1751,11 +1756,15 @@ class RenderEngine(
                 (layer.strokeShadowGlow.strokeWidth.evaluate(timeMs).coerceAtLeast(2.5f)) * scaleToProject
             } else 0f
 
-            val useDirectionalBlur = (a.blurXPx > 0.5f || a.blurYPx > 0.5f) &&
-                (abs(a.blurXPx - a.blurYPx) > 1.2f || a.blurXPx > 24f || a.blurYPx > 24f)
+            val safeBlurX = if (a.blurXPx.isFinite()) a.blurXPx.coerceAtLeast(0f) else 0f
+            val safeBlurY = if (a.blurYPx.isFinite()) a.blurYPx.coerceAtLeast(0f) else 0f
+            val safeBlur = if (a.blurPx.isFinite()) a.blurPx.coerceAtLeast(0f) else 0f
 
-            val blurFilter = if (!useDirectionalBlur && a.blurPx > 0.5f) {
-                BlurMaskFilter((a.blurPx * scaleToProject).coerceIn(1f, 36f), BlurMaskFilter.Blur.NORMAL)
+            val useDirectionalBlur = (safeBlurX > 0.5f || safeBlurY > 0.5f) &&
+                (abs(safeBlurX - safeBlurY) > 1.2f || safeBlurX > 24f || safeBlurY > 24f)
+
+            val blurFilter = if (!useDirectionalBlur && safeBlur > 0.5f) {
+                BlurMaskFilter((safeBlur * scaleToProject).coerceIn(1f, 36f), BlurMaskFilter.Blur.NORMAL)
             } else if (!useDirectionalBlur) {
                 tp.maskFilter
             } else {

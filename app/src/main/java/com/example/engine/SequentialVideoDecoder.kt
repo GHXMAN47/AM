@@ -59,7 +59,9 @@ class SequentialVideoDecoder private constructor(
     val durationMs: Long,
     val sourceFps: Float,
     private val rotationDeg: Int,
-    private val maxDim: Int
+    private val maxDim: Int,
+    private val skipDuplicateFrames: Boolean = false,
+    private val deadFrameMadThreshold: Float = DeadFrameFilter.DEFAULT_ANIME_MAD_THRESHOLD
 ) {
     /**
      * Reusable ring-buffer frame slot owning a pre-allocated ARGB pixel array and matching Bitmap.
@@ -148,8 +150,14 @@ class SequentialVideoDecoder private constructor(
     private var nextDecodedFrameCounter = 0L
     private var measuredFrameStepUs = (1_000_000.0 / sourceFps.coerceIn(10f, 120f))
 
+    private val deadFrameFilter = DeadFrameFilter(deadFrameMadThreshold)
+
     @Volatile
     var uniqueDecodedFrameCount: Int = 0
+        private set
+
+    @Volatile
+    var skippedDuplicateFrameCount: Int = 0
         private set
 
     @Volatile
@@ -294,7 +302,8 @@ class SequentialVideoDecoder private constructor(
         val safeMaxUs = max(0L, durationUs - frameDurationUs.toLong())
         val clampedUs = targetTimeUs.coerceIn(0L, safeMaxUs)
 
-        // 1. Fast path: target is already inside our sliding decoded frame buffer (ZERO decode, ZERO seek!)
+        // 1. Fast path: target is already strictly bracketed [slotA.ptsUs <= targetUs < slotB.ptsUs]
+        //    inside our sliding decoded frame buffer (ZERO decode, ZERO seek!)
         findBracketInRingLocked(clampedUs)?.let { return it }
 
         val oldestPts = oldestRingSlot()?.ptsUs ?: -1L
@@ -308,12 +317,29 @@ class SequentialVideoDecoder private constructor(
             maxSequentialAdvanceUs = MAX_SEQUENTIAL_ADVANCE_US
         )
 
-        if (action == RingSeekAction.SEEK_REQUIRED) {
+        // CRITICAL DUAL-FRAME GUARANTEE:
+        // If findBracketInRingLocked() returned null (e.g. targetUs landed right on newestPts,
+        // within [newestPts, newestPts + 500us], or ringCount < 2), we MUST decode the next
+        // consecutive frame (Frame B) instead of falling through to a single frozen Frame A!
+        val mustAdvanceForFrameB = needsAdvanceForDualFrameBracket(
+            targetUs = clampedUs,
+            ringCount = ringCount,
+            oldestPtsUs = oldestPts,
+            newestPtsUs = newestPts,
+            outputEos = outputEos
+        )
+
+        if (mustAdvanceForFrameB) {
+            if (!streamPrimedFromStart && ringCount == 0 && !outputEos) {
+                streamPrimedFromStart = true
+            }
+            advanceSequentiallyToTargetLocked(clampedUs, safeMaxUs)
+        } else if (action == RingSeekAction.SEEK_REQUIRED) {
             if (!streamPrimedFromStart && ringCount == 0 && !outputEos) {
                 // Brand-new decoder already positioned at frame 0: decode sequentially forward with ZERO seekTo!
                 streamPrimedFromStart = true
                 advanceSequentiallyToTargetLocked(clampedUs, safeMaxUs)
-            } else if (ringCount > 0 && clampedUs > newestPts && !outputEos) {
+            } else if (ringCount > 0 && clampedUs >= oldestPts && !outputEos) {
                 // Forward jump ahead of current ring: decode sequentially forward (skipping YUV->RGB far before target)
                 // without ever using SEEK_TO_PREVIOUS_SYNC!
                 advanceSequentiallyToTargetLocked(clampedUs, safeMaxUs)
@@ -328,6 +354,13 @@ class SequentialVideoDecoder private constructor(
         }
 
         findBracketInRingLocked(clampedUs)?.let { return it }
+
+        // If we are still not at EOS and somehow have only 1 frame in the ring, decode one more frame
+        // so Frame A and Frame B are BOTH present simultaneously.
+        if (!outputEos && ringCount < 2) {
+            decodeNextFrameLocked(skipConversionBeforeUs = -1L)
+            findBracketInRingLocked(clampedUs)?.let { return it }
+        }
 
         // End-of-clip or single-frame guarantee: strictly hold last valid frame (NEVER black!)
         val fallback = newestValidSlot() ?: return null
@@ -400,6 +433,7 @@ class SequentialVideoDecoder private constructor(
         outputEos = false
         lastDecodedPtsUs = -1L
         ptsOriginUs = -1L
+        deadFrameFilter.reset()
     }
 
     /**
@@ -411,15 +445,20 @@ class SequentialVideoDecoder private constructor(
      * and zero frozen duplicate frames on long GOPs or trimmed clips.
      */
     private fun advanceSequentiallyToTargetLocked(targetUs: Long, safeMaxUs: Long) {
-        val nearEnd = targetUs >= max(0L, safeMaxUs - (frameDurationUs * 4.0).toLong())
-        val skipConvertBeforeUs = if (nearEnd || targetUs <= (frameDurationUs * 3.0).toLong()) {
+        val prerollWindowUs = max((frameDurationUs * 6.0).toLong(), 250_000L)
+        val nearEnd = targetUs >= max(0L, safeMaxUs - prerollWindowUs)
+        val skipConvertBeforeUs = if (nearEnd || targetUs <= prerollWindowUs) {
             -1L
         } else {
-            (targetUs - (frameDurationUs * 3.0).toLong()).coerceAtLeast(0L)
+            (targetUs - prerollWindowUs).coerceAtLeast(0L)
         }
 
         var decodedFrames = 0
         while (!outputEos && decodedFrames < MAX_SEQUENTIAL_PREROLL_FRAMES) {
+            // Stop only once the sliding ring actually holds BOTH Frame A (<= targetUs) and Frame B (> targetUs)
+            if (findBracketInRingLocked(targetUs) != null) {
+                break
+            }
             val tailPts = newestRingSlot()?.ptsUs
             if (tailPts != null && tailPts > targetUs && ringCount >= 2) {
                 break
@@ -429,7 +468,7 @@ class SequentialVideoDecoder private constructor(
                 skipConversionBeforeUs = if (needFullConvert) -1L else skipConvertBeforeUs
             )
             decodedFrames++
-            if (slot != null && slot.ptsUs > targetUs && ringCount >= 2) {
+            if (slot != null && findBracketInRingLocked(targetUs) != null) {
                 break
             }
             if (slot == null && outputEos) break
@@ -451,78 +490,79 @@ class SequentialVideoDecoder private constructor(
         if (outputEos || released) return null
         var noProgressIterations = 0
 
-        while (!outputEos && noProgressIterations < 200) {
-            // 1. Feed up to 4 compressed samples to keep MediaCodec's hardware reorder pipeline saturated
-            if (!inputEos) {
-                for (feed in 0 until 4) {
-                    if (inputEos) break
-                    val inIdx = runCatching { codec.dequeueInputBuffer(if (feed == 0) 4_000L else 0L) }.getOrDefault(-1)
-                    if (inIdx < 0) break
-                    val inBuf = codec.getInputBuffer(inIdx) ?: break
-                    val sampleSize = extractor.readSampleData(inBuf, 0)
-                    if (sampleSize < 0) {
-                        codec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                        inputEos = true
-                    } else {
-                        val ptsUs = extractor.sampleTime.coerceAtLeast(0L)
-                        codec.queueInputBuffer(inIdx, 0, sampleSize, ptsUs, 0)
-                        extractor.advance()
-                    }
-                }
-            }
-
-            // 2. Drain decoded output frame (MediaCodec emits frames in presentation order)
-            val outIdx = runCatching { codec.dequeueOutputBuffer(bufferInfo, 8_000L) }
-                .getOrDefault(MediaCodec.INFO_TRY_AGAIN_LATER)
-            when {
-                outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> {
-                    noProgressIterations++
-                }
-                outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                    // Format updated — continue draining immediately
-                }
-                outIdx >= 0 -> {
-                    noProgressIterations = 0
-                    val isEos = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
-                    val rawPtsUs = bufferInfo.presentationTimeUs.coerceAtLeast(0L)
-                    // In Surface/ImageReader mode, some OEM codecs report bufferInfo.size == 0 on valid frames
-                    val hasData = bufferInfo.size > 0 || (imageReader != null && !isEos)
-                    val (ptsUs, updatedOrigin) = if (hasData) {
-                        normalizePtsUs(
-                            rawPtsUs = rawPtsUs,
-                            currentOriginUs = ptsOriginUs,
-                            lastDecodedPtsUs = lastDecodedPtsUs,
-                            measuredFrameStepUs = measuredFrameStepUs
-                        )
-                    } else {
-                        0L to ptsOriginUs
-                    }
-                    ptsOriginUs = updatedOrigin
-
-                    if (hasData && skipConversionBeforeUs > 0L && ptsUs < skipConversionBeforeUs && !isEos) {
-                        if (lastDecodedPtsUs >= 0L && ptsUs > lastDecodedPtsUs) {
-                            val deltaUs = (ptsUs - lastDecodedPtsUs).toDouble()
-                            if (deltaUs in 6_000.0..100_000.0) {
-                                measuredFrameStepUs = measuredFrameStepUs * 0.7 + deltaUs * 0.3
+        try {
+            while (!outputEos && noProgressIterations < 200) {
+                // 1. Feed up to 4 compressed samples to keep MediaCodec's hardware reorder pipeline saturated
+                if (!inputEos) {
+                    for (feed in 0 until 4) {
+                        if (inputEos) break
+                        val inIdx = try {
+                            codec.dequeueInputBuffer(if (feed == 0) 4_000L else 0L)
+                        } catch (e: IllegalStateException) {
+                            android.util.Log.w("SequentialVideoDecoder", "dequeueInputBuffer IllegalStateException: ${e.message}")
+                            outputEos = true
+                            return null
+                        } catch (_: Throwable) {
+                            -1
+                        }
+                        if (inIdx < 0) break
+                        val inBuf = runCatching { codec.getInputBuffer(inIdx) }.getOrNull() ?: break
+                        val sampleSize = runCatching { extractor.readSampleData(inBuf, 0) }.getOrDefault(-1)
+                        if (sampleSize < 0) {
+                            runCatching {
+                                codec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                             }
-                        }
-                        lastDecodedPtsUs = ptsUs
-                        uniqueDecodedFrameCount++
-                        codec.releaseOutputBuffer(outIdx, false)
-                        continue
-                    }
-
-                    var filledSlot: RingSlot? = null
-                    var releasedOutput = false
-                    if (hasData) {
-                        val targetSlot = acquireNextWriteSlot()
-                        val ok = if (imageReader != null) {
-                            releasedOutput = true
-                            extractSurfaceImageIntoSlotLocked(outIdx, targetSlot)
+                            inputEos = true
                         } else {
-                            extractOutputIntoSlotLocked(outIdx, targetSlot)
+                            val ptsUs = runCatching { extractor.sampleTime }.getOrDefault(0L).coerceAtLeast(0L)
+                            val queued = runCatching {
+                                codec.queueInputBuffer(inIdx, 0, sampleSize, ptsUs, 0)
+                            }.isSuccess
+                            if (!queued) {
+                                outputEos = true
+                                return null
+                            }
+                            runCatching { extractor.advance() }
                         }
-                        if (ok) {
+                    }
+                }
+
+                // 2. Drain decoded output frame (MediaCodec emits frames in presentation order)
+                val outIdx = try {
+                    codec.dequeueOutputBuffer(bufferInfo, 8_000L)
+                } catch (e: IllegalStateException) {
+                    android.util.Log.w("SequentialVideoDecoder", "dequeueOutputBuffer IllegalStateException: ${e.message}")
+                    outputEos = true
+                    return null
+                } catch (_: Throwable) {
+                    MediaCodec.INFO_TRY_AGAIN_LATER
+                }
+                when {
+                    outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> {
+                        noProgressIterations++
+                    }
+                    outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                        // Format updated — continue draining immediately
+                    }
+                    outIdx >= 0 -> {
+                        noProgressIterations = 0
+                        val isEos = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
+                        val rawPtsUs = bufferInfo.presentationTimeUs.coerceAtLeast(0L)
+                        // In Surface/ImageReader mode, some OEM codecs report bufferInfo.size == 0 on valid frames
+                        val hasData = bufferInfo.size > 0 || (imageReader != null && !isEos)
+                        val (ptsUs, updatedOrigin) = if (hasData) {
+                            normalizePtsUs(
+                                rawPtsUs = rawPtsUs,
+                                currentOriginUs = ptsOriginUs,
+                                lastDecodedPtsUs = lastDecodedPtsUs,
+                                measuredFrameStepUs = measuredFrameStepUs
+                            )
+                        } else {
+                            0L to ptsOriginUs
+                        }
+                        ptsOriginUs = updatedOrigin
+
+                        if (hasData && skipConversionBeforeUs > 0L && ptsUs < skipConversionBeforeUs && !isEos) {
                             if (lastDecodedPtsUs >= 0L && ptsUs > lastDecodedPtsUs) {
                                 val deltaUs = (ptsUs - lastDecodedPtsUs).toDouble()
                                 if (deltaUs in 6_000.0..100_000.0) {
@@ -531,33 +571,79 @@ class SequentialVideoDecoder private constructor(
                             }
                             lastDecodedPtsUs = ptsUs
                             uniqueDecodedFrameCount++
-                            targetSlot.ptsUs = ptsUs
-                            targetSlot.frameNumber = nextDecodedFrameCounter++
-                            targetSlot.valid = true
-                            commitWriteSlot()
-                            filledSlot = targetSlot
+                            runCatching { codec.releaseOutputBuffer(outIdx, false) }
+                            continue
                         }
-                    }
 
-                    if (!releasedOutput) {
-                        codec.releaseOutputBuffer(outIdx, false)
-                    }
-                    if (isEos) {
-                        outputEos = true
-                        newestRingSlot()?.takeIf { it.valid }?.let { backupLastValidSlot.copyFrom(it) }
-                    }
-                    if (filledSlot != null) {
-                        return filledSlot
+                        var filledSlot: RingSlot? = null
+                        var releasedOutput = false
+                        if (hasData) {
+                            val targetSlot = acquireNextWriteSlot()
+                            val ok = runCatching {
+                                if (imageReader != null) {
+                                    releasedOutput = true
+                                    extractSurfaceImageIntoSlotLocked(outIdx, targetSlot)
+                                } else {
+                                    extractOutputIntoSlotLocked(outIdx, targetSlot)
+                                }
+                            }.onFailure { err ->
+                                android.util.Log.w("SequentialVideoDecoder", "Frame extraction failed: ${err.message}")
+                            }.getOrDefault(false)
+                            if (ok) {
+                                // Zero-allocation Anime / 30fps Duplicate Dead-Frame Filter:
+                                // Downsamples to 64x36 luma in pre-allocated ByteArray (0 heap allocs)
+                                // and skips frozen duplicate frames (MAD < threshold) so slow-motion
+                                // always interpolates between genuinely distinct motion frames.
+                                val isDuplicateFrame = skipDuplicateFrames && !isEos &&
+                                    !deadFrameFilter.acceptArgbPixels(targetSlot.pixels, targetSlot.width, targetSlot.height) &&
+                                    ringCount >= 1
+                                if (isDuplicateFrame) {
+                                    skippedDuplicateFrameCount++
+                                    if (!releasedOutput) {
+                                        runCatching { codec.releaseOutputBuffer(outIdx, false) }
+                                    }
+                                    continue
+                                }
+                                if (lastDecodedPtsUs >= 0L && ptsUs > lastDecodedPtsUs) {
+                                    val deltaUs = (ptsUs - lastDecodedPtsUs).toDouble()
+                                    if (deltaUs in 6_000.0..100_000.0) {
+                                        measuredFrameStepUs = measuredFrameStepUs * 0.7 + deltaUs * 0.3
+                                    }
+                                }
+                                lastDecodedPtsUs = ptsUs
+                                uniqueDecodedFrameCount++
+                                targetSlot.ptsUs = ptsUs
+                                targetSlot.frameNumber = nextDecodedFrameCounter++
+                                targetSlot.valid = true
+                                commitWriteSlot()
+                                filledSlot = targetSlot
+                            }
+                        }
+
+                        if (!releasedOutput) {
+                            runCatching { codec.releaseOutputBuffer(outIdx, false) }
+                        }
+                        if (isEos) {
+                            outputEos = true
+                            newestRingSlot()?.takeIf { it.valid }?.let { backupLastValidSlot.copyFrom(it) }
+                        }
+                        if (filledSlot != null) {
+                            return filledSlot
+                        }
                     }
                 }
             }
+        } catch (e: Throwable) {
+            android.util.Log.w("SequentialVideoDecoder", "decodeNextFrameLocked error, holding last valid frame: ${e.message}")
+            outputEos = true
+            newestRingSlot()?.takeIf { it.valid }?.let { backupLastValidSlot.copyFrom(it) }
         }
         return null
     }
 
     private fun extractSurfaceImageIntoSlotLocked(outIdx: Int, targetSlot: RingSlot): Boolean {
         val reader = imageReader ?: run {
-            codec.releaseOutputBuffer(outIdx, false)
+            runCatching { codec.releaseOutputBuffer(outIdx, false) }
             return false
         }
         // Drain any stale queued image before rendering this new frame
@@ -567,7 +653,11 @@ class SequentialVideoDecoder private constructor(
         }
         val latch = CountDownLatch(1)
         pendingImageLatch = latch
-        codec.releaseOutputBuffer(outIdx, true)
+        val rendered = runCatching { codec.releaseOutputBuffer(outIdx, true) }.isSuccess
+        if (!rendered) {
+            pendingImageLatch = null
+            return false
+        }
         var img = runCatching { reader.acquireLatestImage() }.getOrNull()
         if (img == null) {
             runCatching { latch.await(45L, TimeUnit.MILLISECONDS) }
@@ -912,6 +1002,25 @@ class SequentialVideoDecoder private constructor(
         }
 
         /**
+         * Pure-logic dual-frame bracket check called whenever [findBracketInRingLocked] returns null.
+         * Returns true if the decoder MUST advance sequentially to decode Frame B (e.g. when ringCount < 2,
+         * or when targetUs reached/crossed newestPtsUs — including the [newestPtsUs, newestPtsUs + 500us]
+         * boundary zone that previously stalled on a single frozen Frame A!).
+         */
+        fun needsAdvanceForDualFrameBracket(
+            targetUs: Long,
+            ringCount: Int,
+            oldestPtsUs: Long,
+            newestPtsUs: Long,
+            outputEos: Boolean
+        ): Boolean {
+            if (outputEos) return false
+            if (ringCount == 0) return true
+            if (ringCount == 1) return targetUs >= oldestPtsUs || oldestPtsUs <= 2_000L
+            return targetUs >= newestPtsUs
+        }
+
+        /**
          * Pure-logic PTS origin normalizer ensuring ANY non-zero edit-list / trimmed-clip PTS
          * origin (even > 1s, such as camera/screen-recorded clips starting at 4.2s) normalizes
          * cleanly to frame 0 == 0us while preserving strict monotonicity.
@@ -939,9 +1048,11 @@ class SequentialVideoDecoder private constructor(
 
         /**
          * Opens a reliable MediaCodec decoder for [mime]:
-         * - Tier 1: Hardware Surface decoding into `ImageReader(YUV_420_888)` (highest throughput &
-         *   zero proprietary ByteBuffer stride quirks across Qualcomm/Exynos/MediaTek).
-         * - Tier 2: Direct ByteBuffer / `COLOR_FormatYUV420Flexible` across hardware & software codecs.
+         * - Tier 1: Direct ByteBuffer / `COLOR_FormatYUV420Flexible` (`codec.getOutputImage(outIdx)`
+         *   returning CTS-guaranteed `ImageFormat.YUV_420_888` on every Android API 21+ device without
+         *   proprietary Surface-to-ImageReader opaque format stalls or frame-drop latches).
+         * - Tier 2: Named hardware & software decoders (`c2.android.*` / `omx.google.*`) in flexible YUV mode.
+         * - Tier 3: Last-resort Surface `ImageReader(YUV_420_888)` fallback if all ByteBuffer codecs refuse.
          */
         private fun openConfiguredDecoder(
             mime: String,
@@ -950,7 +1061,48 @@ class SequentialVideoDecoder private constructor(
             srcW: Int,
             srcH: Int
         ): OpenedCodecBundle? {
-            // Tier 1: Hardware ImageReader(YUV_420_888) Surface mode
+            fun tryConfigure(createFn: () -> MediaCodec, forceFlexibleYuv: Boolean): OpenedCodecBundle? {
+                var c: MediaCodec? = null
+                return try {
+                    c = createFn()
+                    val fmt = extractor.getTrackFormat(trackIndex)
+                    if (forceFlexibleYuv) {
+                        fmt.setInteger(
+                            MediaFormat.KEY_COLOR_FORMAT,
+                            MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible
+                        )
+                    }
+                    c.configure(fmt, null, null, 0)
+                    c.start()
+                    OpenedCodecBundle(c, null, null)
+                } catch (_: Throwable) {
+                    runCatching { c?.release() }
+                    null
+                }
+            }
+
+            // Tier 1: CTS-guaranteed flexible YUV420 ByteBuffer / getOutputImage (fastest & most reliable for dual-frame Twixtor)
+            tryConfigure({ MediaCodec.createDecoderByType(mime) }, forceFlexibleYuv = true)?.let { return it }
+            tryConfigure({ MediaCodec.createDecoderByType(mime) }, forceFlexibleYuv = false)?.let { return it }
+
+            // Tier 2: Explicit codec enumeration (prefer reliable hardware, then Google software c2.android / omx.google)
+            val candidates = runCatching {
+                MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+                    .filter { info ->
+                        !info.isEncoder && info.supportedTypes.any { it.equals(mime, ignoreCase = true) }
+                    }
+                    .sortedBy { info ->
+                        val n = info.name.lowercase()
+                        if (n.startsWith("c2.android.") || n.startsWith("omx.google.")) 1 else 0
+                    }
+            }.getOrDefault(emptyList())
+
+            for (info in candidates) {
+                tryConfigure({ MediaCodec.createByCodecName(info.name) }, forceFlexibleYuv = true)?.let { return it }
+                tryConfigure({ MediaCodec.createByCodecName(info.name) }, forceFlexibleYuv = false)?.let { return it }
+            }
+
+            // Tier 3: Last-resort Surface ImageReader(YUV_420_888)
             if (srcW >= 16 && srcH >= 16) {
                 var reader: ImageReader? = null
                 var thread: HandlerThread? = null
@@ -972,46 +1124,6 @@ class SequentialVideoDecoder private constructor(
                 }
                 if (surfaceBundle != null) return surfaceBundle
             }
-
-            // Tier 2: ByteBuffer fallback (default + flexible YUV + software decoders)
-            fun tryConfigure(createFn: () -> MediaCodec, forceFlexibleYuv: Boolean): OpenedCodecBundle? {
-                var c: MediaCodec? = null
-                return try {
-                    c = createFn()
-                    val fmt = extractor.getTrackFormat(trackIndex)
-                    if (forceFlexibleYuv) {
-                        fmt.setInteger(
-                            MediaFormat.KEY_COLOR_FORMAT,
-                            MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible
-                        )
-                    }
-                    c.configure(fmt, null, null, 0)
-                    c.start()
-                    OpenedCodecBundle(c, null, null)
-                } catch (_: Throwable) {
-                    runCatching { c?.release() }
-                    null
-                }
-            }
-
-            tryConfigure({ MediaCodec.createDecoderByType(mime) }, forceFlexibleYuv = false)?.let { return it }
-            tryConfigure({ MediaCodec.createDecoderByType(mime) }, forceFlexibleYuv = true)?.let { return it }
-
-            val candidates = runCatching {
-                MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
-                    .filter { info ->
-                        !info.isEncoder && info.supportedTypes.any { it.equals(mime, ignoreCase = true) }
-                    }
-                    .sortedBy { info ->
-                        val n = info.name.lowercase()
-                        if (n.startsWith("c2.android.") || n.startsWith("omx.google.")) 0 else 1
-                    }
-            }.getOrDefault(emptyList())
-
-            for (info in candidates) {
-                tryConfigure({ MediaCodec.createByCodecName(info.name) }, forceFlexibleYuv = false)?.let { return it }
-                tryConfigure({ MediaCodec.createByCodecName(info.name) }, forceFlexibleYuv = true)?.let { return it }
-            }
             return null
         }
 
@@ -1020,7 +1132,9 @@ class SequentialVideoDecoder private constructor(
             uriString: String,
             maxDim: Int,
             fallbackDurationMs: Long = 5000L,
-            fallbackRotationDeg: Int = 0
+            fallbackRotationDeg: Int = 0,
+            skipDuplicateFrames: Boolean = false,
+            deadFrameMadThreshold: Float = DeadFrameFilter.DEFAULT_ANIME_MAD_THRESHOLD
         ): SequentialVideoDecoder? {
             val uri = runCatching { Uri.parse(uriString) }.getOrNull() ?: return null
             val appContext = context.applicationContext
@@ -1094,7 +1208,9 @@ class SequentialVideoDecoder private constructor(
                     durationMs = durationMs,
                     sourceFps = fps,
                     rotationDeg = cleanRot,
-                    maxDim = maxDim.coerceIn(240, 3840)
+                    maxDim = maxDim.coerceIn(240, 3840),
+                    skipDuplicateFrames = skipDuplicateFrames,
+                    deadFrameMadThreshold = deadFrameMadThreshold
                 )
             } catch (_: Throwable) {
                 runCatching { opened?.codec?.stop() }

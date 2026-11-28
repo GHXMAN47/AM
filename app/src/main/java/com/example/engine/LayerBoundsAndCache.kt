@@ -310,6 +310,7 @@ object ExportStateHash {
                 .putFloat(md.twixtorMotionSensitivity)
                 .putBool(md.twixtorMotionBlur)
                 .putFloat(md.twixtorMotionBlurAmount)
+                .putBool(md.twixtorSkipDuplicateFrames)
                 .putBool(md.useVelocityCurve)
                 .putLong(md.mediaTrimOffsetMs)
                 .putBool(md.aiCutout.enabled)

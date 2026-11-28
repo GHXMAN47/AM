@@ -304,95 +304,71 @@ object TwixtorOpticalFlow {
         motionBlurAmount: Float = 0.35f,
         speedRatio: Float = 0.50f,
         isProxyPreview: Boolean = false,
-        interpMode: TwixtorInterpMode = TwixtorInterpMode.OPTICAL_FLOW
+        interpMode: TwixtorInterpMode = TwixtorInterpMode.OPTICAL_FLOW,
+        keyA: String? = null,
+        keyB: String? = null
     ): Bitmap {
-        val count = w * h
-        val clampedAlpha = alpha.coerceIn(0f, 1f)
-        val clampedSens = motionSensitivity.coerceIn(0f, 1f)
-        synchronized(bufferLock) {
-            // Fast OpenGL ES 2.0 GPU shader path during EGL Hardware MP4 Export (zero per-frame Bitmap allocations)
-            if (TwixtorOpticalFlowGpuPipeline.isActiveOnCurrentThread() && w >= 4 && h >= 4) {
-                if (interpMode == TwixtorInterpMode.FRAME_BLEND) {
-                    val dummy = FloatArray(4)
-                    val gpuBlend = TwixtorOpticalFlowGpuPipeline.warpAndBlendOnGpu(
-                        pxA = pxA, pxB = pxB, w = w, h = h,
-                        midVx = dummy, midVy = dummy, midVisA = dummy, midVisB = dummy,
-                        qw = 2, qh = 2, alpha = clampedAlpha, pairCacheKey = pairCacheKey,
-                        interpMode = TwixtorInterpMode.FRAME_BLEND,
-                        motionSensitivity = clampedSens,
-                        motionBlurEnabled = false,
-                        motionBlurAmount = 0f,
-                        speedRatio = speedRatio
-                    )
-                    if (gpuBlend != null) return gpuBlend
-                } else {
-                    val sensBucket = (clampedSens * 20f).roundToInt()
-                    val fullKey = if (pairCacheKey != null) "$pairCacheKey:${w}x${h}:${if (isProxyPreview) 1 else 0}:s$sensBucket" else null
-                    val cachedFlow = if (fullKey != null) {
-                        synchronized(flowCacheLock) { flowCache.get(fullKey) }
-                    } else null
+        val safeW = w.coerceAtLeast(1)
+        val safeH = h.coerceAtLeast(1)
+        val count = safeW * safeH
+        val clampedAlpha = (if (alpha.isFinite()) alpha else 0f).coerceIn(0f, 1f)
+        val clampedSens = (if (motionSensitivity.isFinite()) motionSensitivity else 0.70f).coerceIn(0f, 1f)
+        val clampedBlur = (if (motionBlurAmount.isFinite()) motionBlurAmount else 0.35f).coerceIn(0f, 1f)
+        val clampedSpeed = (if (speedRatio.isFinite()) speedRatio else 0.50f).coerceIn(0.01f, 10f)
 
-                    val resolvedFlow = cachedFlow ?: computeMultiScaleBlockFlowLocked(
-                        pxA = pxA, pxB = pxB, w = w, h = h,
-                        motionSensitivity = clampedSens.coerceIn(0.05f, 1.0f),
-                        contrastEdgePrep = contrastEdgePrep,
-                        isProxyPreview = isProxyPreview
-                    ).also { computed ->
-                        if (fullKey != null) {
-                            synchronized(flowCacheLock) { flowCache.put(fullKey, computed) }
-                        }
-                    }
-
-                    val qw = resolvedFlow.qw
-                    val qh = resolvedFlow.qh
-                    val qCount = qw * qh
-                    val midVx = obtainFloatArray(scratchMidVx, qCount).also { scratchMidVx = it }
-                    val midVy = obtainFloatArray(scratchMidVy, qCount).also { scratchMidVy = it }
-                    val midVisA = obtainFloatArray(scratchMidVisA, qCount).also { scratchMidVisA = it }
-                    val midVisB = obtainFloatArray(scratchMidVisB, qCount).also { scratchMidVisB = it }
-
-                    projectIntermediateFlowLocked(
-                        flow = resolvedFlow,
-                        alpha = clampedAlpha,
-                        midVx = midVx,
-                        midVy = midVy,
-                        midVisA = midVisA,
-                        midVisB = midVisB
-                    )
-
-                    val gpuWarped = TwixtorOpticalFlowGpuPipeline.warpAndBlendOnGpu(
-                        pxA = pxA, pxB = pxB, w = w, h = h,
-                        midVx = midVx, midVy = midVy, midVisA = midVisA, midVisB = midVisB,
-                        qw = qw, qh = qh, alpha = clampedAlpha, pairCacheKey = pairCacheKey,
-                        interpMode = interpMode,
-                        motionSensitivity = clampedSens,
-                        motionBlurEnabled = motionBlurEnabled,
-                        motionBlurAmount = motionBlurAmount.coerceIn(0f, 1f),
-                        speedRatio = speedRatio
-                    )
-                    if (gpuWarped != null) return gpuWarped
-                }
+        if (safeW < 2 || safeH < 2 || pxA.size < count || pxB.size < count) {
+            return obtainPooledBitmap(safeW, safeH).apply {
+                if (pxA.size >= count) setPixels(pxA, 0, safeW, 0, 0, safeW, safeH)
             }
+        }
 
+        val resolvedKeyA = keyA ?: pairCacheKey?.let { "$it:A" }
+        val resolvedKeyB = keyB ?: pairCacheKey?.let { "$it:B" }
+
+        // 1. Primary Dual-Frame GPU Bidirectional Optical-Flow Shader path:
+        //    Runs on the active EGL context during MP4 Export AND on a persistent headless EGL 2.0
+        //    Pbuffer worker during Live Preview (zero per-frame Bitmap allocations, O(1) texA<->texB swap).
+        if (safeW >= 4 && safeH >= 4) {
+            val gpuResult = runCatching {
+                TwixtorOpticalFlowGpuPipeline.synthesizeDualFrameOnGpu(
+                    pxA = pxA,
+                    pxB = pxB,
+                    w = safeW,
+                    h = safeH,
+                    keyA = resolvedKeyA,
+                    keyB = resolvedKeyB,
+                    alpha = clampedAlpha,
+                    interpMode = interpMode,
+                    motionSensitivity = clampedSens,
+                    motionBlurEnabled = motionBlurEnabled,
+                    motionBlurAmount = clampedBlur,
+                    speedRatio = clampedSpeed
+                )
+            }.getOrNull()
+            if (gpuResult != null) return gpuResult
+        }
+
+        // 2. Crash-safe CPU bidirectional optical-flow fallback (used if device GPU/EGL unavailable or in JVM tests)
+        synchronized(bufferLock) {
             val outPx = obtainIntArray(poolOutPx, count).also { poolOutPx = it }
             synthesizePixelsInto(
                 pxA = pxA,
                 pxB = pxB,
                 outPx = outPx,
-                w = w,
-                h = h,
+                w = safeW,
+                h = safeH,
                 alpha = clampedAlpha,
                 pairCacheKey = pairCacheKey,
                 motionSensitivity = clampedSens,
                 contrastEdgePrep = contrastEdgePrep,
                 motionBlurEnabled = motionBlurEnabled,
-                motionBlurAmount = motionBlurAmount,
-                speedRatio = speedRatio,
+                motionBlurAmount = clampedBlur,
+                speedRatio = clampedSpeed,
                 isProxyPreview = isProxyPreview,
                 interpMode = interpMode
             )
-            return obtainPooledBitmap(w, h).apply {
-                setPixels(outPx, 0, w, 0, 0, w, h)
+            return obtainPooledBitmap(safeW, safeH).apply {
+                setPixels(outPx, 0, safeW, 0, 0, safeW, safeH)
             }
         }
     }

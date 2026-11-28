@@ -140,12 +140,15 @@ object BlurStandardRenderer {
 
     // 3. Directional Blur (with clean 12-pass ±60dp 90° vertical motion streak for One-Word Vertical Blur Hue)
     private fun renderDirectionalBlur(src: Bitmap, fx: EffectInstance, ctx: EffectRenderContext): Bitmap {
+        if (src.isRecycled || src.width < 2 || src.height < 2) return src
         val t = ctx.timeMs
-        val strength = p(fx, "strength", t, 0.15f).coerceIn(0f, 3f)
+        val rawStrength = p(fx, "strength", t, 0.15f)
+        val strength = (if (rawStrength.isFinite()) rawStrength else 0f).coerceIn(0f, 3f)
+        val safeScale = if (ctx.scaleToProject.isFinite() && ctx.scaleToProject > 0.01f) ctx.scaleToProject else 1f
         if (fx.extraData["presetProfile"] == "one_word_vertical_blur_hue") {
             if (strength < 0.005f) return src
-            val maxSpanPx = (60f * strength * ctx.scaleToProject).coerceIn(0f, src.height * 0.48f)
-            if (maxSpanPx < 0.6f) return src
+            val maxSpanPx = (60f * strength * safeScale).coerceIn(0f, src.height * 0.48f)
+            if (!maxSpanPx.isFinite() || maxSpanPx < 0.6f) return src
 
             // 12 vertically offset alpha-blended passes spanning [-maxSpanPx, +maxSpanPx]
             val passCount = 12
@@ -168,9 +171,10 @@ object BlurStandardRenderer {
             return out
         }
 
-        val ang = degToRad(p(fx, "angle", t, 0f))
+        val rawAngle = p(fx, "angle", t, 0f)
+        val ang = degToRad(if (rawAngle.isFinite()) rawAngle else 0f)
         val dist = strength * min(src.width, src.height) * 0.22f
-        if (dist < 0.4f) return src
+        if (!dist.isFinite() || dist < 0.4f) return src
         val samples = if (ctx.isExport) 15 else 9
         return BlurProRendererA.renderVelocityMotionBlur(src, cos(ang) * dist, sin(ang) * dist, 0f, 0f, 0.5f, 0.5f, samples)
     }

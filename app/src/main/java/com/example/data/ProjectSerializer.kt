@@ -248,6 +248,7 @@ object ProjectSerializer {
                 put("twixtorMotionSensitivity", md.twixtorMotionSensitivity.toDouble())
                 put("twixtorMotionBlur", md.twixtorMotionBlur)
                 put("twixtorMotionBlurAmount", md.twixtorMotionBlurAmount.toDouble())
+                put("twixtorSkipDuplicateFrames", md.twixtorSkipDuplicateFrames)
                 put("reverse", md.reverse)
                 put("muteAudio", md.muteAudio)
                 put("preservePitch", md.preservePitch)
@@ -434,6 +435,7 @@ object ProjectSerializer {
                 twixtorMotionSensitivity = m.optDouble("twixtorMotionSensitivity", 0.70).toFloat().coerceIn(0f, 1f),
                 twixtorMotionBlur = m.optBoolean("twixtorMotionBlur", true),
                 twixtorMotionBlurAmount = m.optDouble("twixtorMotionBlurAmount", 0.35).toFloat().coerceIn(0f, 1f),
+                twixtorSkipDuplicateFrames = m.optBoolean("twixtorSkipDuplicateFrames", false),
                 reverse = m.optBoolean("reverse", false),
                 muteAudio = m.optBoolean("muteAudio", false),
                 preservePitch = m.optBoolean("preservePitch", true),

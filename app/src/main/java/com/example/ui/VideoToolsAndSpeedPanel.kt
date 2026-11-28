@@ -513,6 +513,37 @@ fun VideoToolsAndSpeedPanel(
                         valueRange = 0f..1f,
                         modifier = Modifier.testTag("inspector_twixtor_blur_comp_slider")
                     )
+
+                    HorizontalDivider(color = StudioOutlineSubtle)
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(Modifier.weight(1f).padding(end = 8.dp)) {
+                            Text(
+                                "Skip Duplicate Frames (Anime Mode)",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = StudioTextPrimary
+                            )
+                            Text(
+                                "Zero-alloc luma MAD filter skips 2s/3s hold frames",
+                                style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.5.sp),
+                                color = StudioTextMuted
+                            )
+                        }
+                        Switch(
+                            checked = md.twixtorSkipDuplicateFrames,
+                            onCheckedChange = { skipDup ->
+                                viewModel.updateSelectedLayer { l ->
+                                    l.copy(mediaData = l.mediaData?.copy(twixtorSkipDuplicateFrames = skipDup))
+                                }
+                            },
+                            modifier = Modifier.testTag("inspector_twixtor_anime_mode_switch")
+                        )
+                    }
                 }
             }
         }

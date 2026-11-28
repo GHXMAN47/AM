@@ -1235,9 +1235,9 @@ object TextPresetLibrary {
     /**
      * Pure per-character "AE Pop & Flicker" Text Animator (no color override, no glow, no shadow, no stroke).
      * Left-to-right staggered Range Selector completing within the first 35% of clip duration, combining:
-     * 1. Bottom-to-Top Rise (+54dp -> 0dp cubic ease-out)
+     * 1. Bottom-to-Top Rise (+55dp -> 0dp cubic ease-out)
      * 2. Snappy Scale Pop (0.25x -> 1.12x -> 1.0x)
-     * 3. Hard Strobe Flicker (0% -> 100% -> 15% -> 100% -> 30% -> 100% over ~0.25s) before locking solidly at 100%.
+     * 3. Hard Strobe Flicker (0% -> 100% -> 15% -> 100% -> 30% -> 100% over 0.25s) before locking solidly at 100%.
      */
     fun buildAePopAndFlicker(
         startMs: Long,
@@ -1246,7 +1246,7 @@ object TextPresetLibrary {
     ): TextPresetBuildResult {
         val safeStart = startMs.coerceAtLeast(0L)
         val dur = (endMs - safeStart).coerceAtLeast(800L)
-        val revealDur = (dur * 0.35f).toLong().coerceAtLeast(350L)
+        val revealDur = (dur * 0.35f).toLong().coerceAtLeast(250L)
         val revealEndMs = safeStart + revealDur
 
         return TextPresetBuildResult(
@@ -1284,7 +1284,7 @@ object TextPresetLibrary {
                         TextAnimatorPropertyType.SCALE,
                         TextAnimatorPropertyType.OPACITY
                     ),
-                    posY = AnimatedProperty(54f),
+                    posY = AnimatedProperty(55f),
                     scaleX = AnimatedProperty(0.25f),
                     scaleY = AnimatedProperty(0.25f),
                     opacity = AnimatedProperty(0f)
