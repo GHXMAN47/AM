@@ -238,7 +238,8 @@ class MediaCache(private val context: Context) {
         motionBlurAmount: Float = 0.35f,
         speedRatio: Float = 0.50f,
         interpMode: TwixtorInterpMode = TwixtorInterpMode.OPTICAL_FLOW,
-        skipDuplicateFrames: Boolean = false
+        skipDuplicateFrames: Boolean = false,
+        antiGhostingStrength: Float = 0.75f
     ): Bitmap? {
         if (uriString.isBlank()) return null
         val clampedMax = maxDim.coerceIn(240, if (isExport) 3840 else 1920)
@@ -280,8 +281,7 @@ class MediaCache(private val context: Context) {
                         fallbackFrameDurUs = decoder.frameDurationUs
                     )
 
-                    val needBlurPass = (motionBlurEnabled && motionBlurAmount > 0.02f && interpMode != TwixtorInterpMode.FRAME_BLEND) ||
-                        (speedRatio > 1.20f && interpMode != TwixtorInterpMode.FRAME_BLEND)
+                    val needBlurPass = speedRatio > 1.20f && interpMode != TwixtorInterpMode.FRAME_BLEND
                     if (alpha <= 0.0005f && !needBlurPass) {
                         return@withBracketingSlots SequentialVideoDecoder.copyPixelsToPooledBitmap(
                             slotA.pixels, slotA.width, slotA.height
@@ -311,7 +311,8 @@ class MediaCache(private val context: Context) {
                         isProxyPreview = !isExport,
                         interpMode = interpMode,
                         keyA = keyA,
-                        keyB = keyB
+                        keyB = keyB,
+                        antiGhostingStrength = antiGhostingStrength
                     )
                 }
             }.getOrNull()
@@ -375,7 +376,8 @@ class MediaCache(private val context: Context) {
                     motionBlurAmount = motionBlurAmount,
                     speedRatio = speedRatio,
                     fastDraft = !isExport,
-                    interpMode = interpMode
+                    interpMode = interpMode,
+                    antiGhostingStrength = antiGhostingStrength
                 )
             }.getOrNull()
             return out ?: bmpA

@@ -63,6 +63,7 @@ object TwixtorDirectEglExporter {
         val outputFps: Int = 60,
         val resolution: ResolutionPreset = ResolutionPreset.RES_1080P,
         val motionSensitivity: Float = 0.70f,
+        val antiGhostingStrength: Float = TwixtorOpticalFlowGpuPipeline.DEFAULT_ANTI_GHOSTING_STRENGTH,
         val motionBlurEnabled: Boolean = true,
         val motionBlurAmount: Float = 0.35f,
         val skipDuplicateFrames: Boolean = false,
@@ -258,6 +259,7 @@ object TwixtorDirectEglExporter {
                         keyB = keyB,
                         alpha = alpha,
                         motionSensitivity = request.motionSensitivity.coerceIn(0f, 1f),
+                        antiGhostingStrength = request.antiGhostingStrength.coerceIn(0f, 1f),
                         speedRatio = sample.instantaneousSpeed,
                         motionBlurEnabled = request.motionBlurEnabled,
                         motionBlurAmount = request.motionBlurAmount.coerceIn(0f, 1f),
@@ -356,8 +358,9 @@ object TwixtorDirectEglExporter {
 
     /**
      * Offscreen EGL14 context bound directly to MediaCodec's hardware encoder Surface.
-     * Holds ONLY 2 reusable `GL_TEXTURE_2D` slots (`texFrameA`, `texFrameB`) with O(1) rolling
-     * swap and renders directly to the encoder window surface — zero `glReadPixels`, zero per-frame Bitmaps.
+     * Shares the exact same GLSL ES 2.0 multi-scale coarse-to-fine optical-flow + 3x3 median/bilateral
+     * smoothing + adaptive anti-ghosting shaders from [TwixtorOpticalFlowGpuPipeline], rendering Pass 2
+     * directly to the encoder window surface (`FBO 0`) — zero `glReadPixels`, zero per-frame Bitmaps.
      */
     private class DirectSurfaceEglState(
         private val surface: Surface,
@@ -368,17 +371,42 @@ object TwixtorDirectEglExporter {
         private var eglContext: EGLContext = EGL14.EGL_NO_CONTEXT
         private var eglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
 
-        private var activeProgram = 0
+        // Shared multi-scale optical-flow programs + crash-safe linear fallback program
+        private var flowEstProgram = 0
+        private var estUFrameA = -1
+        private var estUFrameB = -1
+        private var estUTexelSize = -1
+        private var estUMaxSearchUv = -1
+        private var estUMotionSensitivity = -1
+
+        private var flowSmoothProgram = 0
+        private var smoothUFlowIn = -1
+        private var smoothUFrameA = -1
+        private var smoothUFlowTexelSize = -1
+
+        private var warpProgram = 0
+        private var warpUFrameA = -1
+        private var warpUFrameB = -1
+        private var warpUFlowTex = -1
+        private var warpUAlpha = -1
+        private var warpUMaxSearchUv = -1
+        private var warpUMotionSensitivity = -1
+        private var warpUAntiGhostingStrength = -1
+        private var warpUInterpMode = -1
+        private var warpUSpeedRatio = -1
+        private var warpUShutterSpan = -1
+        private var warpUMaxBlurUv = -1
+        private var warpUTexelSize = -1
+
+        private var fallbackProgram = 0
+        private var fbUFrameA = -1
+        private var fbUFrameB = -1
+        private var fbUAlpha = -1
+
         var usingLinearFallback = false
             private set
 
-        private var uFrameA = -1
-        private var uFrameB = -1
-        private var uAlpha = -1
-        private var uTexelSize = -1
-        private var uMotionSensitivity = -1
-        private var uShutterSpan = -1
-
+        // 2-frame sliding window textures
         private var texFrameA = 0
         private var texFrameB = 0
         private var texW = 0
@@ -386,14 +414,30 @@ object TwixtorDirectEglExporter {
         private var loadedKeyA: String? = null
         private var loadedKeyB: String? = null
 
+        // Reusable 1/4-res coarse-to-fine flow FBO pair (cached per keyA|keyB|sensBucket)
+        private var flowTex = 0
+        private var flowFbo = 0
+        private var flowSmoothTex = 0
+        private var flowSmoothFbo = 0
+        private var flowW = 0
+        private var flowH = 0
+        private var cachedFlowSignature: String? = null
+
         private var uploadBufA: ByteBuffer? = null
         private var uploadBufB: ByteBuffer? = null
         private var uploadCap = 0
 
-        private val quadVbo: FloatBuffer = ByteBuffer.allocateDirect(QUAD_VERTS.size * 4)
+        // Standard FBO quad (row 0 -> v = 0) for Pass 1 & Pass 1.5 offscreen flow FBOs
+        private val fboQuadVbo: FloatBuffer = ByteBuffer.allocateDirect(TwixtorOpticalFlowGpuPipeline.QUAD_VERTS.size * 4)
             .order(ByteOrder.nativeOrder())
             .asFloatBuffer()
-            .apply { put(QUAD_VERTS); position(0) }
+            .apply { put(TwixtorOpticalFlowGpuPipeline.QUAD_VERTS); position(0) }
+
+        // Upright Surface quad (top y=+1 -> v=0, bottom y=-1 -> v=1) for direct MediaCodec Surface output
+        private val surfaceQuadVbo: FloatBuffer = ByteBuffer.allocateDirect(SURFACE_QUAD_VERTS.size * 4)
+            .order(ByteOrder.nativeOrder())
+            .asFloatBuffer()
+            .apply { put(SURFACE_QUAD_VERTS); position(0) }
 
         init {
             initEgl()
@@ -443,22 +487,74 @@ object TwixtorDirectEglExporter {
         }
 
         private fun initShadersWithFallback() {
-            val flowProg = runCatching { linkProgram(QUAD_VS, DIRECT_OPTICAL_FLOW_FS) }.getOrDefault(0)
-            if (flowProg != 0) {
-                activeProgram = flowProg
+            fallbackProgram = TwixtorOpticalFlowGpuPipeline.linkProgram(
+                TwixtorOpticalFlowGpuPipeline.QUAD_VS,
+                TwixtorOpticalFlowGpuPipeline.LINEAR_FALLBACK_FS
+            )
+            if (fallbackProgram != 0) {
+                fbUFrameA = GLES20.glGetUniformLocation(fallbackProgram, "uFrameA")
+                fbUFrameB = GLES20.glGetUniformLocation(fallbackProgram, "uFrameB")
+                fbUAlpha = GLES20.glGetUniformLocation(fallbackProgram, "uAlpha")
+            }
+
+            val ok = runCatching {
+                flowEstProgram = TwixtorOpticalFlowGpuPipeline.linkProgram(
+                    TwixtorOpticalFlowGpuPipeline.QUAD_VS,
+                    TwixtorOpticalFlowGpuPipeline.TWIXTOR_FLOW_EST_FS
+                )
+                if (flowEstProgram == 0) return@runCatching false
+                estUFrameA = GLES20.glGetUniformLocation(flowEstProgram, "uFrameA")
+                estUFrameB = GLES20.glGetUniformLocation(flowEstProgram, "uFrameB")
+                estUTexelSize = GLES20.glGetUniformLocation(flowEstProgram, "uTexelSize")
+                estUMaxSearchUv = GLES20.glGetUniformLocation(flowEstProgram, "uMaxSearchUv")
+                estUMotionSensitivity = GLES20.glGetUniformLocation(flowEstProgram, "uMotionSensitivity")
+
+                flowSmoothProgram = TwixtorOpticalFlowGpuPipeline.linkProgram(
+                    TwixtorOpticalFlowGpuPipeline.QUAD_VS,
+                    TwixtorOpticalFlowGpuPipeline.TWIXTOR_FLOW_SMOOTH_FS
+                )
+                if (flowSmoothProgram == 0) return@runCatching false
+                smoothUFlowIn = GLES20.glGetUniformLocation(flowSmoothProgram, "uFlowIn")
+                smoothUFrameA = GLES20.glGetUniformLocation(flowSmoothProgram, "uFrameA")
+                smoothUFlowTexelSize = GLES20.glGetUniformLocation(flowSmoothProgram, "uFlowTexelSize")
+
+                warpProgram = TwixtorOpticalFlowGpuPipeline.linkProgram(
+                    TwixtorOpticalFlowGpuPipeline.QUAD_VS,
+                    TwixtorOpticalFlowGpuPipeline.TWIXTOR_WARP_FS
+                )
+                if (warpProgram == 0) return@runCatching false
+                warpUFrameA = GLES20.glGetUniformLocation(warpProgram, "uFrameA")
+                warpUFrameB = GLES20.glGetUniformLocation(warpProgram, "uFrameB")
+                warpUFlowTex = GLES20.glGetUniformLocation(warpProgram, "uFlowTex")
+                warpUAlpha = GLES20.glGetUniformLocation(warpProgram, "uAlpha")
+                warpUMaxSearchUv = GLES20.glGetUniformLocation(warpProgram, "uMaxSearchUv")
+                warpUMotionSensitivity = GLES20.glGetUniformLocation(warpProgram, "uMotionSensitivity")
+                warpUAntiGhostingStrength = GLES20.glGetUniformLocation(warpProgram, "uAntiGhostingStrength")
+                warpUInterpMode = GLES20.glGetUniformLocation(warpProgram, "uInterpMode")
+                warpUSpeedRatio = GLES20.glGetUniformLocation(warpProgram, "uSpeedRatio")
+                warpUShutterSpan = GLES20.glGetUniformLocation(warpProgram, "uShutterSpan")
+                warpUMaxBlurUv = GLES20.glGetUniformLocation(warpProgram, "uMaxBlurUv")
+                warpUTexelSize = GLES20.glGetUniformLocation(warpProgram, "uTexelSize")
+
+                estUFrameA >= 0 && estUFrameB >= 0 &&
+                    smoothUFlowIn >= 0 &&
+                    warpUFrameA >= 0 && warpUFrameB >= 0 && warpUAlpha >= 0
+            }.getOrDefault(false)
+
+            if (ok) {
                 usingLinearFallback = false
             } else {
-                Log.w(TAG, "Optical-flow GLSL shader failed to compile; activating crash-safe linear-blend fallback shader")
-                activeProgram = linkProgram(QUAD_VS, LINEAR_FALLBACK_FS)
-                check(activeProgram != 0) { "Linear fallback shader failed to compile" }
+                Log.w(TAG, "Multi-scale optical-flow shaders failed to compile; activating crash-safe linear-blend fallback")
+                deleteOpticalFlowPrograms()
+                check(fallbackProgram != 0) { "Linear fallback shader failed to compile" }
                 usingLinearFallback = true
             }
-            uFrameA = GLES20.glGetUniformLocation(activeProgram, "uFrameA")
-            uFrameB = GLES20.glGetUniformLocation(activeProgram, "uFrameB")
-            uAlpha = GLES20.glGetUniformLocation(activeProgram, "uAlpha")
-            uTexelSize = GLES20.glGetUniformLocation(activeProgram, "uTexelSize")
-            uMotionSensitivity = GLES20.glGetUniformLocation(activeProgram, "uMotionSensitivity")
-            uShutterSpan = GLES20.glGetUniformLocation(activeProgram, "uShutterSpan")
+        }
+
+        private fun deleteOpticalFlowPrograms() {
+            if (flowEstProgram != 0) { GLES20.glDeleteProgram(flowEstProgram); flowEstProgram = 0 }
+            if (flowSmoothProgram != 0) { GLES20.glDeleteProgram(flowSmoothProgram); flowSmoothProgram = 0 }
+            if (warpProgram != 0) { GLES20.glDeleteProgram(warpProgram); warpProgram = 0 }
         }
 
         fun renderDirectToSurface(
@@ -470,6 +566,7 @@ object TwixtorDirectEglExporter {
             keyB: String,
             alpha: Float,
             motionSensitivity: Float,
+            antiGhostingStrength: Float,
             speedRatio: Float,
             motionBlurEnabled: Boolean,
             motionBlurAmount: Float,
@@ -482,49 +579,127 @@ object TwixtorDirectEglExporter {
                 ensureTextures(srcW, srcH)
                 updateSlidingWindowTextures(pxA, pxB, srcW, srcH, keyA, keyB)
 
-                val shutterSpan = when {
-                    speedRatio > 1.20f && motionBlurEnabled ->
-                        (motionBlurAmount * 0.45f * ((speedRatio - 0.8f).coerceIn(0.4f, 3.5f))).coerceIn(0f, 0.85f)
-                    speedRatio > 1.20f ->
-                        ((speedRatio - 1.20f) * 0.16f).coerceIn(0f, 0.30f)
-                    motionBlurEnabled ->
-                        (motionBlurAmount * 0.20f).coerceIn(0f, 0.25f)
-                    else -> 0f
-                }
+                val clampedAlpha = alpha.coerceIn(0f, 1f)
+                val sens = motionSensitivity.coerceIn(0f, 1f)
+                val antiGhost = antiGhostingStrength.coerceIn(0f, 1f)
+                val safeSpeed = speedRatio.coerceIn(0.01f, 10f)
 
-                GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
-                GLES20.glViewport(0, 0, outW, outH)
-                GLES20.glDisable(GLES20.GL_BLEND)
-                GLES20.glDisable(GLES20.GL_DEPTH_TEST)
-                GLES20.glUseProgram(activeProgram)
-
-                GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
-                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texFrameA)
-                GLES20.glUniform1i(uFrameA, 0)
-
-                GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
-                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texFrameB)
-                GLES20.glUniform1i(uFrameB, 1)
-
-                GLES20.glUniform1f(uAlpha, alpha.coerceIn(0f, 1f))
+                var drewOpticalFlow = false
                 if (!usingLinearFallback) {
-                    if (uTexelSize >= 0) GLES20.glUniform2f(uTexelSize, 1f / srcW.toFloat(), 1f / srcH.toFloat())
-                    if (uMotionSensitivity >= 0) GLES20.glUniform1f(uMotionSensitivity, motionSensitivity)
-                    if (uShutterSpan >= 0) GLES20.glUniform1f(uShutterSpan, shutterSpan)
+                    drewOpticalFlow = runCatching {
+                        val (fw, fh) = TwixtorOpticalFlowGpuPipeline.computeFlowGridDims(srcW, srcH)
+                        ensureFlowFbos(fw, fh)
+                        val maxSearchUv = TwixtorOpticalFlowGpuPipeline.computeMaxSearchUv(sens)
+                        val sensBucket = kotlin.math.round(sens * 20f).toInt()
+                        val flowSig = "$keyA|$keyB|${srcW}x${srcH}|s$sensBucket"
+
+                        if (cachedFlowSignature != flowSig) {
+                            // Pass 1: 1/4-res wide ±6%–8% UV coarse-to-fine luminance + gradient matching
+                            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, flowFbo)
+                            GLES20.glViewport(0, 0, fw, fh)
+                            GLES20.glDisable(GLES20.GL_BLEND)
+                            GLES20.glDisable(GLES20.GL_DEPTH_TEST)
+                            GLES20.glUseProgram(flowEstProgram)
+
+                            GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+                            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texFrameA)
+                            if (estUFrameA >= 0) GLES20.glUniform1i(estUFrameA, 0)
+
+                            GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+                            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texFrameB)
+                            if (estUFrameB >= 0) GLES20.glUniform1i(estUFrameB, 1)
+
+                            if (estUTexelSize >= 0) GLES20.glUniform2f(estUTexelSize, 1f / srcW.toFloat(), 1f / srcH.toFloat())
+                            if (estUMaxSearchUv >= 0) GLES20.glUniform2f(estUMaxSearchUv, maxSearchUv, maxSearchUv)
+                            if (estUMotionSensitivity >= 0) GLES20.glUniform1f(estUMotionSensitivity, sens)
+                            drawQuad(flowEstProgram, fboQuadVbo)
+
+                            // Pass 1.5: 3x3 spatial median + luminance-guided bilateral smoother
+                            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, flowSmoothFbo)
+                            GLES20.glViewport(0, 0, fw, fh)
+                            GLES20.glUseProgram(flowSmoothProgram)
+
+                            GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+                            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, flowTex)
+                            if (smoothUFlowIn >= 0) GLES20.glUniform1i(smoothUFlowIn, 0)
+
+                            GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+                            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texFrameA)
+                            if (smoothUFrameA >= 0) GLES20.glUniform1i(smoothUFrameA, 1)
+
+                            if (smoothUFlowTexelSize >= 0) {
+                                GLES20.glUniform2f(smoothUFlowTexelSize, 1f / fw.toFloat(), 1f / fh.toFloat())
+                            }
+                            drawQuad(flowSmoothProgram, fboQuadVbo)
+
+                            cachedFlowSignature = flowSig
+                        }
+
+                        // Pass 2: Direct-to-Surface full-res bidirectional warp + adaptive anti-ghosting
+                        // Directional blur strictly active ONLY when speedRatio > 1.20f (0 in slow-motion!)
+                        val shutterSpan = TwixtorOpticalFlowGpuPipeline.computeFastRampShutterSpan(
+                            speedRatio = safeSpeed,
+                            motionBlurEnabled = motionBlurEnabled,
+                            motionBlurAmount = motionBlurAmount
+                        )
+                        val maxBlurPx = (max(srcW, srcH) * 0.026f).coerceIn(6f, 34f)
+
+                        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+                        GLES20.glViewport(0, 0, outW, outH)
+                        GLES20.glDisable(GLES20.GL_BLEND)
+                        GLES20.glDisable(GLES20.GL_DEPTH_TEST)
+                        GLES20.glUseProgram(warpProgram)
+
+                        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+                        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texFrameA)
+                        if (warpUFrameA >= 0) GLES20.glUniform1i(warpUFrameA, 0)
+
+                        GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+                        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texFrameB)
+                        if (warpUFrameB >= 0) GLES20.glUniform1i(warpUFrameB, 1)
+
+                        GLES20.glActiveTexture(GLES20.GL_TEXTURE2)
+                        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, flowSmoothTex)
+                        if (warpUFlowTex >= 0) GLES20.glUniform1i(warpUFlowTex, 2)
+
+                        if (warpUAlpha >= 0) GLES20.glUniform1f(warpUAlpha, clampedAlpha)
+                        if (warpUMaxSearchUv >= 0) GLES20.glUniform2f(warpUMaxSearchUv, maxSearchUv, maxSearchUv)
+                        if (warpUMotionSensitivity >= 0) GLES20.glUniform1f(warpUMotionSensitivity, sens)
+                        if (warpUAntiGhostingStrength >= 0) GLES20.glUniform1f(warpUAntiGhostingStrength, antiGhost)
+                        if (warpUInterpMode >= 0) GLES20.glUniform1i(warpUInterpMode, 2) // OPTICAL_FLOW
+                        if (warpUSpeedRatio >= 0) GLES20.glUniform1f(warpUSpeedRatio, safeSpeed)
+                        if (warpUShutterSpan >= 0) GLES20.glUniform1f(warpUShutterSpan, shutterSpan)
+                        if (warpUMaxBlurUv >= 0) GLES20.glUniform2f(warpUMaxBlurUv, maxBlurPx / srcW.toFloat(), maxBlurPx / srcH.toFloat())
+                        if (warpUTexelSize >= 0) GLES20.glUniform2f(warpUTexelSize, 1f / srcW.toFloat(), 1f / srcH.toFloat())
+
+                        drawQuad(warpProgram, surfaceQuadVbo)
+                        GLES20.glGetError() == GLES20.GL_NO_ERROR
+                    }.onFailure { err ->
+                        Log.w(TAG, "Direct optical-flow draw failed (${err.message}); switching to crash-safe linear fallback")
+                    }.getOrDefault(false)
+
+                    if (!drewOpticalFlow) {
+                        usingLinearFallback = true
+                    }
                 }
 
-                val posLoc = GLES20.glGetAttribLocation(activeProgram, "aPosition")
-                val uvLoc = GLES20.glGetAttribLocation(activeProgram, "aTexCoord")
-                if (posLoc >= 0 && uvLoc >= 0) {
-                    quadVbo.position(0)
-                    GLES20.glEnableVertexAttribArray(posLoc)
-                    GLES20.glVertexAttribPointer(posLoc, 2, GLES20.GL_FLOAT, false, 16, quadVbo)
-                    quadVbo.position(2)
-                    GLES20.glEnableVertexAttribArray(uvLoc)
-                    GLES20.glVertexAttribPointer(uvLoc, 2, GLES20.GL_FLOAT, false, 16, quadVbo)
-                    GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
-                    GLES20.glDisableVertexAttribArray(posLoc)
-                    GLES20.glDisableVertexAttribArray(uvLoc)
+                if (!drewOpticalFlow && fallbackProgram != 0) {
+                    GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+                    GLES20.glViewport(0, 0, outW, outH)
+                    GLES20.glDisable(GLES20.GL_BLEND)
+                    GLES20.glDisable(GLES20.GL_DEPTH_TEST)
+                    GLES20.glUseProgram(fallbackProgram)
+
+                    GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+                    GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texFrameA)
+                    if (fbUFrameA >= 0) GLES20.glUniform1i(fbUFrameA, 0)
+
+                    GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+                    GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texFrameB)
+                    if (fbUFrameB >= 0) GLES20.glUniform1i(fbUFrameB, 1)
+
+                    if (fbUAlpha >= 0) GLES20.glUniform1f(fbUAlpha, clampedAlpha)
+                    drawQuad(fallbackProgram, surfaceQuadVbo)
                 }
 
                 EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, presentationTimeNs)
@@ -532,6 +707,21 @@ object TwixtorDirectEglExporter {
             } catch (e: Throwable) {
                 Log.w(TAG, "Direct surface draw error: ${e.message}")
             }
+        }
+
+        private fun drawQuad(program: Int, vbo: FloatBuffer) {
+            val posLoc = GLES20.glGetAttribLocation(program, "aPosition")
+            val uvLoc = GLES20.glGetAttribLocation(program, "aTexCoord")
+            if (posLoc < 0 || uvLoc < 0) return
+            vbo.position(0)
+            GLES20.glEnableVertexAttribArray(posLoc)
+            GLES20.glVertexAttribPointer(posLoc, 2, GLES20.GL_FLOAT, false, 16, vbo)
+            vbo.position(2)
+            GLES20.glEnableVertexAttribArray(uvLoc)
+            GLES20.glVertexAttribPointer(uvLoc, 2, GLES20.GL_FLOAT, false, 16, vbo)
+            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+            GLES20.glDisableVertexAttribArray(posLoc)
+            GLES20.glDisableVertexAttribArray(uvLoc)
         }
 
         private fun ensureTextures(w: Int, h: Int) {
@@ -546,16 +736,48 @@ object TwixtorDirectEglExporter {
             texH = h
             loadedKeyA = null
             loadedKeyB = null
-            for (tex in t) {
-                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, tex)
-                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
-                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
-                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
-                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
-                GLES20.glTexImage2D(
-                    GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, w, h, 0,
-                    GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null
-                )
+            cachedFlowSignature = null
+            TwixtorOpticalFlowGpuPipeline.configureLinearTexture(texFrameA, w, h)
+            TwixtorOpticalFlowGpuPipeline.configureLinearTexture(texFrameB, w, h)
+        }
+
+        private fun ensureFlowFbos(fw: Int, fh: Int) {
+            if (flowFbo != 0 && flowSmoothFbo != 0 && flowW == fw && flowH == fh) return
+            if (flowTex != 0) GLES20.glDeleteTextures(1, intArrayOf(flowTex), 0)
+            if (flowSmoothTex != 0) GLES20.glDeleteTextures(1, intArrayOf(flowSmoothTex), 0)
+            if (flowFbo != 0) GLES20.glDeleteFramebuffers(1, intArrayOf(flowFbo), 0)
+            if (flowSmoothFbo != 0) GLES20.glDeleteFramebuffers(1, intArrayOf(flowSmoothFbo), 0)
+
+            val t = IntArray(2)
+            val f = IntArray(2)
+            GLES20.glGenTextures(2, t, 0)
+            GLES20.glGenFramebuffers(2, f, 0)
+            flowTex = t[0]
+            flowSmoothTex = t[1]
+            flowFbo = f[0]
+            flowSmoothFbo = f[1]
+            flowW = fw
+            flowH = fh
+            cachedFlowSignature = null
+
+            TwixtorOpticalFlowGpuPipeline.configureLinearTexture(flowTex, fw, fh)
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, flowFbo)
+            GLES20.glFramebufferTexture2D(
+                GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0,
+                GLES20.GL_TEXTURE_2D, flowTex, 0
+            )
+            check(GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER) == GLES20.GL_FRAMEBUFFER_COMPLETE) {
+                "Direct Twixtor flowFbo incomplete"
+            }
+
+            TwixtorOpticalFlowGpuPipeline.configureLinearTexture(flowSmoothTex, fw, fh)
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, flowSmoothFbo)
+            GLES20.glFramebufferTexture2D(
+                GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0,
+                GLES20.GL_TEXTURE_2D, flowSmoothTex, 0
+            )
+            check(GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER) == GLES20.GL_FRAMEBUFFER_COMPLETE) {
+                "Direct Twixtor flowSmoothFbo incomplete"
             }
         }
 
@@ -569,22 +791,24 @@ object TwixtorDirectEglExporter {
         ) {
             if (loadedKeyA == keyA && loadedKeyB == keyB) return
             if (loadedKeyB == keyA && loadedKeyA != keyB) {
-                // O(1) sliding-window handle swap: old Frame B becomes new Frame A with ZERO upload
                 val tmp = texFrameA
                 texFrameA = texFrameB
                 texFrameB = tmp
                 loadedKeyA = keyA
                 uploadArgb(pxB, w, h, texFrameB, isSlotA = false)
                 loadedKeyB = keyB
+                cachedFlowSignature = null
                 return
             }
             if (loadedKeyA != keyA) {
                 uploadArgb(pxA, w, h, texFrameA, isSlotA = true)
                 loadedKeyA = keyA
+                cachedFlowSignature = null
             }
             if (loadedKeyB != keyB) {
                 uploadArgb(pxB, w, h, texFrameB, isSlotA = false)
                 loadedKeyB = keyB
+                cachedFlowSignature = null
             }
         }
 
@@ -613,50 +837,6 @@ object TwixtorDirectEglExporter {
             )
         }
 
-        private fun linkProgram(vsSrc: String, fsSrc: String): Int {
-            val vs = compileShader(GLES20.GL_VERTEX_SHADER, vsSrc)
-            if (vs == 0) return 0
-            val fs = compileShader(GLES20.GL_FRAGMENT_SHADER, fsSrc)
-            if (fs == 0) {
-                GLES20.glDeleteShader(vs)
-                return 0
-            }
-            val p = GLES20.glCreateProgram()
-            if (p == 0) {
-                GLES20.glDeleteShader(vs)
-                GLES20.glDeleteShader(fs)
-                return 0
-            }
-            GLES20.glAttachShader(p, vs)
-            GLES20.glAttachShader(p, fs)
-            GLES20.glLinkProgram(p)
-            val st = IntArray(1)
-            GLES20.glGetProgramiv(p, GLES20.GL_LINK_STATUS, st, 0)
-            GLES20.glDeleteShader(vs)
-            GLES20.glDeleteShader(fs)
-            if (st[0] == 0) {
-                Log.w(TAG, "Program link failed: ${GLES20.glGetProgramInfoLog(p)}")
-                GLES20.glDeleteProgram(p)
-                return 0
-            }
-            return p
-        }
-
-        private fun compileShader(type: Int, src: String): Int {
-            val s = GLES20.glCreateShader(type)
-            if (s == 0) return 0
-            GLES20.glShaderSource(s, src)
-            GLES20.glCompileShader(s)
-            val st = IntArray(1)
-            GLES20.glGetShaderiv(s, GLES20.GL_COMPILE_STATUS, st, 0)
-            if (st[0] == 0) {
-                Log.w(TAG, "Shader compile failed: ${GLES20.glGetShaderInfoLog(s)}")
-                GLES20.glDeleteShader(s)
-                return 0
-            }
-            return s
-        }
-
         fun release() {
             runCatching {
                 if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
@@ -665,7 +845,12 @@ object TwixtorDirectEglExporter {
                     }
                     if (texFrameA != 0) GLES20.glDeleteTextures(1, intArrayOf(texFrameA), 0)
                     if (texFrameB != 0) GLES20.glDeleteTextures(1, intArrayOf(texFrameB), 0)
-                    if (activeProgram != 0) GLES20.glDeleteProgram(activeProgram)
+                    if (flowTex != 0) GLES20.glDeleteTextures(1, intArrayOf(flowTex), 0)
+                    if (flowSmoothTex != 0) GLES20.glDeleteTextures(1, intArrayOf(flowSmoothTex), 0)
+                    if (flowFbo != 0) GLES20.glDeleteFramebuffers(1, intArrayOf(flowFbo), 0)
+                    if (flowSmoothFbo != 0) GLES20.glDeleteFramebuffers(1, intArrayOf(flowSmoothFbo), 0)
+                    deleteOpticalFlowPrograms()
+                    if (fallbackProgram != 0) GLES20.glDeleteProgram(fallbackProgram)
                     EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
                     if (eglSurface != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(eglDisplay, eglSurface)
                     if (eglContext != EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(eglDisplay, eglContext)
@@ -673,7 +858,9 @@ object TwixtorDirectEglExporter {
                     EGL14.eglTerminate(eglDisplay)
                 }
             }
-            texFrameA = 0; texFrameB = 0; activeProgram = 0
+            texFrameA = 0; texFrameB = 0; flowTex = 0; flowSmoothTex = 0
+            flowFbo = 0; flowSmoothFbo = 0; fallbackProgram = 0
+            cachedFlowSignature = null
             uploadBufA = null; uploadBufB = null; uploadCap = 0
             eglDisplay = EGL14.EGL_NO_DISPLAY
             eglContext = EGL14.EGL_NO_CONTEXT
@@ -683,168 +870,10 @@ object TwixtorDirectEglExporter {
     }
 
     // Upright quad for MediaCodec Surface (row 0 = top)
-    private val QUAD_VERTS = floatArrayOf(
+    private val SURFACE_QUAD_VERTS = floatArrayOf(
         -1f, -1f, 0f, 1f,
          1f, -1f, 1f, 1f,
         -1f,  1f, 0f, 0f,
          1f,  1f, 1f, 0f
     )
-
-    private const val QUAD_VS = """
-        attribute vec2 aPosition;
-        attribute vec2 aTexCoord;
-        varying vec2 vTexCoord;
-        void main() {
-            gl_Position = vec4(aPosition, 0.0, 1.0);
-            vTexCoord = aTexCoord;
-        }
-    """
-
-    private const val LINEAR_FALLBACK_FS = """
-        precision mediump float;
-        varying vec2 vTexCoord;
-        uniform sampler2D uFrameA;
-        uniform sampler2D uFrameB;
-        uniform float uAlpha;
-        void main() {
-            vec3 a = texture2D(uFrameA, vTexCoord).rgb;
-            vec3 b = texture2D(uFrameB, vTexCoord).rgb;
-            gl_FragColor = vec4(mix(a, b, clamp(uAlpha, 0.0, 1.0)), 1.0);
-        }
-    """
-
-    /**
-     * Real OpenGL ES 2.0 Multi-Step Block-Matching Optical Flow (SAD Search) Fragment Shader:
-     * - Coarse 3x3 + Medium 3x3 + Fine 3x3 multi-scale patch SAD search using `uTexelSize`
-     * - Forward warp `texFrameA` by `+uAlpha * vec2(vx, vy)` & backward warp `texFrameB` by `-(1-uAlpha) * vec2(vx, vy)`
-     * - Occlusion / error-weighted confidence blending + directional velocity motion blur along `vec2(vx, vy)`
-     */
-    private const val DIRECT_OPTICAL_FLOW_FS = """
-        precision highp float;
-        varying vec2 vTexCoord;
-        uniform sampler2D uFrameA;
-        uniform sampler2D uFrameB;
-        uniform float uAlpha;
-        uniform vec2 uTexelSize;
-        uniform float uMotionSensitivity;
-        uniform float uShutterSpan;
-
-        float luma(vec3 c) {
-            return dot(c, vec3(0.299, 0.587, 0.114));
-        }
-
-        // 5-tap cross patch SAD at candidate displacement v (B relative to A)
-        float patchSad(vec2 uv, vec2 v, vec2 patchStep) {
-            vec2 uvA0 = clamp(uv - uAlpha * v, vec2(0.001), vec2(0.999));
-            vec2 uvB0 = clamp(uv + (1.0 - uAlpha) * v, vec2(0.001), vec2(0.999));
-            float sad = abs(luma(texture2D(uFrameA, uvA0).rgb) - luma(texture2D(uFrameB, uvB0).rgb));
-            sad += abs(luma(texture2D(uFrameA, clamp(uvA0 + vec2(patchStep.x, 0.0), vec2(0.001), vec2(0.999))).rgb)
-                     - luma(texture2D(uFrameB, clamp(uvB0 + vec2(patchStep.x, 0.0), vec2(0.001), vec2(0.999))).rgb));
-            sad += abs(luma(texture2D(uFrameA, clamp(uvA0 - vec2(patchStep.x, 0.0), vec2(0.001), vec2(0.999))).rgb)
-                     - luma(texture2D(uFrameB, clamp(uvB0 - vec2(patchStep.x, 0.0), vec2(0.001), vec2(0.999))).rgb));
-            sad += abs(luma(texture2D(uFrameA, clamp(uvA0 + vec2(0.0, patchStep.y), vec2(0.001), vec2(0.999))).rgb)
-                     - luma(texture2D(uFrameB, clamp(uvB0 + vec2(0.0, patchStep.y), vec2(0.001), vec2(0.999))).rgb));
-            sad += abs(luma(texture2D(uFrameA, clamp(uvA0 - vec2(0.0, patchStep.y), vec2(0.001), vec2(0.999))).rgb)
-                     - luma(texture2D(uFrameB, clamp(uvB0 - vec2(0.0, patchStep.y), vec2(0.001), vec2(0.999))).rgb));
-            return sad * 0.20;
-        }
-
-        void main() {
-            float t = clamp(uAlpha, 0.0, 1.0);
-            float sens = clamp(uMotionSensitivity, 0.05, 1.0);
-            vec2 bestV = vec2(0.0);
-            float bestErr = patchSad(vTexCoord, bestV, uTexelSize * 3.0);
-
-            // Step 1: Coarse 3x3 multi-scale search (radius = 12 texels * sens)
-            vec2 coarseStep = uTexelSize * (12.0 * sens);
-            for (int dy = -1; dy <= 1; dy++) {
-                for (int dx = -1; dx <= 1; dx++) {
-                    if (dx == 0 && dy == 0) continue;
-                    vec2 cand = vec2(float(dx), float(dy)) * coarseStep;
-                    float err = patchSad(vTexCoord, cand, uTexelSize * 3.0) + 0.004;
-                    if (err < bestErr) {
-                        bestErr = err;
-                        bestV = cand;
-                    }
-                }
-            }
-
-            // Step 2: Medium 3x3 refinement (radius = 4.5 texels * sens)
-            vec2 medStep = uTexelSize * (4.5 * sens);
-            vec2 baseMed = bestV;
-            for (int dy = -1; dy <= 1; dy++) {
-                for (int dx = -1; dx <= 1; dx++) {
-                    if (dx == 0 && dy == 0) continue;
-                    vec2 cand = baseMed + vec2(float(dx), float(dy)) * medStep;
-                    float err = patchSad(vTexCoord, cand, uTexelSize * 2.0) + 0.002;
-                    if (err < bestErr) {
-                        bestErr = err;
-                        bestV = cand;
-                    }
-                }
-            }
-
-            // Step 3: Fine 3x3 sub-pixel refinement (radius = 1.5 texels)
-            vec2 fineStep = uTexelSize * 1.5;
-            vec2 baseFine = bestV;
-            for (int dy = -1; dy <= 1; dy++) {
-                for (int dx = -1; dx <= 1; dx++) {
-                    if (dx == 0 && dy == 0) continue;
-                    vec2 cand = baseFine + vec2(float(dx), float(dy)) * fineStep;
-                    float err = patchSad(vTexCoord, cand, uTexelSize) + 0.001;
-                    if (err < bestErr) {
-                        bestErr = err;
-                        bestV = cand;
-                    }
-                }
-            }
-
-            // Occlusion / error-weighted confidence (suppresses tearing on disoccluded edges)
-            float confidence = clamp(1.0 - bestErr * 3.4, 0.0, 1.0);
-            vec2 flow = bestV * confidence;
-
-            // Bidirectional warp: Frame A forward by +t*flow (sample at uv - t*flow),
-            // Frame B backward by -(1-t)*flow (sample at uv + (1-t)*flow)
-            vec2 uvA = clamp(vTexCoord - t * flow, vec2(0.0), vec2(1.0));
-            vec2 uvB = clamp(vTexCoord + (1.0 - t) * flow, vec2(0.0), vec2(1.0));
-            vec3 sampleA = texture2D(uFrameA, uvA).rgb;
-            vec3 sampleB = texture2D(uFrameB, uvB).rgb;
-
-            // Photometric confidence weighting avoids double-exposure ghosting at motion boundaries
-            float colorDiff = length(sampleA - sampleB) * 0.57735;
-            float sharpEdge = smoothstep(0.06, 0.26, colorDiff);
-            float crispT = smoothstep(0.30, 0.70, t);
-            float blendT = mix(t, crispT, sharpEdge * (1.0 - confidence * 0.55));
-            vec3 outRgb = mix(sampleA, sampleB, blendT);
-
-            // Subtle directional velocity motion blur along flow vector when speed > 1.2x
-            if (uShutterSpan > 0.005 && length(flow) > 0.0012) {
-                vec2 blurVec = flow * uShutterSpan;
-                vec3 acc = outRgb * 0.34;
-                acc += mix(
-                    texture2D(uFrameA, clamp(uvA - blurVec * 0.5, vec2(0.0), vec2(1.0))).rgb,
-                    texture2D(uFrameB, clamp(uvB - blurVec * 0.5, vec2(0.0), vec2(1.0))).rgb,
-                    blendT
-                ) * 0.22;
-                acc += mix(
-                    texture2D(uFrameA, clamp(uvA + blurVec * 0.5, vec2(0.0), vec2(1.0))).rgb,
-                    texture2D(uFrameB, clamp(uvB + blurVec * 0.5, vec2(0.0), vec2(1.0))).rgb,
-                    blendT
-                ) * 0.22;
-                acc += mix(
-                    texture2D(uFrameA, clamp(uvA - blurVec, vec2(0.0), vec2(1.0))).rgb,
-                    texture2D(uFrameB, clamp(uvB - blurVec, vec2(0.0), vec2(1.0))).rgb,
-                    blendT
-                ) * 0.11;
-                acc += mix(
-                    texture2D(uFrameA, clamp(uvA + blurVec, vec2(0.0), vec2(1.0))).rgb,
-                    texture2D(uFrameB, clamp(uvB + blurVec, vec2(0.0), vec2(1.0))).rgb,
-                    blendT
-                ) * 0.11;
-                outRgb = acc;
-            }
-
-            gl_FragColor = vec4(outRgb, 1.0);
-        }
-    """
 }

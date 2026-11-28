@@ -4226,6 +4226,72 @@ class ExampleUnitTest {
       tmp.delete()
     }
   }
+
+  @Test
+  fun twixtorMultiScaleOpticalFlow_antiGhosting_fastRampOnlyBlur_andShaderPrecision() {
+    val gpu = com.example.engine.TwixtorOpticalFlowGpuPipeline
+
+    // 1. Wide ±6%–8% UV search radius catches fast hand/subject movement
+    assertEquals(0.06f, gpu.computeMaxSearchUv(0.0f), 1e-5f)
+    assertEquals(0.074f, gpu.computeMaxSearchUv(0.70f), 1e-5f)
+    assertEquals(0.08f, gpu.computeMaxSearchUv(1.0f), 1e-5f)
+
+    // 2. Adaptive Anti-Ghosting Blend:
+    //    - Small photometric diff -> smooth linear alpha blend
+    assertEquals(0.30f, gpu.computeAdaptiveAntiGhostingBlend(alpha = 0.30f, rgbDiff = 0.03f, antiGhostingStrength = 0.75f), 1e-4f)
+    assertEquals(0.70f, gpu.computeAdaptiveAntiGhostingBlend(alpha = 0.70f, rgbDiff = 0.03f, antiGhostingStrength = 0.75f), 1e-4f)
+    //    - High photometric diff (occluded hand boundary) -> snaps strongly toward closer frame
+    val occlNearA = gpu.computeAdaptiveAntiGhostingBlend(alpha = 0.30f, rgbDiff = 0.65f, antiGhostingStrength = 0.75f)
+    val occlNearB = gpu.computeAdaptiveAntiGhostingBlend(alpha = 0.70f, rgbDiff = 0.65f, antiGhostingStrength = 0.75f)
+    assertTrue("High diff at alpha=0.30 must bias strongly toward warpedA (got $occlNearA)", occlNearA < 0.10f)
+    assertTrue("High diff at alpha=0.70 must bias strongly toward warpedB (got $occlNearB)", occlNearB > 0.90f)
+    //    - Strength = 0% disables anti-ghosting snap; Strength = 100% fully snaps to closer frame
+    assertEquals(0.30f, gpu.computeAdaptiveAntiGhostingBlend(alpha = 0.30f, rgbDiff = 0.65f, antiGhostingStrength = 0.0f), 1e-4f)
+    assertEquals(0.00f, gpu.computeAdaptiveAntiGhostingBlend(alpha = 0.30f, rgbDiff = 0.65f, antiGhostingStrength = 1.0f), 1e-4f)
+    assertEquals(1.00f, gpu.computeAdaptiveAntiGhostingBlend(alpha = 0.70f, rgbDiff = 0.65f, antiGhostingStrength = 1.0f), 1e-4f)
+
+    // 3. Fast-ramp-only directional motion blur: strictly 0 during slow-motion (<= 1.20x), positive > 1.20x
+    assertEquals(0f, gpu.computeFastRampShutterSpan(speedRatio = 0.15f, motionBlurEnabled = true, motionBlurAmount = 0.60f), 1e-6f)
+    assertEquals(0f, gpu.computeFastRampShutterSpan(speedRatio = 0.50f, motionBlurEnabled = true, motionBlurAmount = 0.60f), 1e-6f)
+    assertEquals(0f, gpu.computeFastRampShutterSpan(speedRatio = 1.00f, motionBlurEnabled = true, motionBlurAmount = 0.60f), 1e-6f)
+    assertEquals(0f, gpu.computeFastRampShutterSpan(speedRatio = 1.20f, motionBlurEnabled = true, motionBlurAmount = 0.60f), 1e-6f)
+    assertTrue(
+      "Fast speed ramp (>120%) must activate directional velocity blur",
+      gpu.computeFastRampShutterSpan(speedRatio = 2.50f, motionBlurEnabled = true, motionBlurAmount = 0.45f) > 0.15f
+    )
+
+    // 4. All GLSL ES 2.0 fragment shaders declare `precision mediump float;` (zero `highp`) and required uniforms
+    val shaders = listOf(
+      gpu.TWIXTOR_FLOW_EST_FS,
+      gpu.TWIXTOR_FLOW_SMOOTH_FS,
+      gpu.TWIXTOR_WARP_FS,
+      gpu.LINEAR_FALLBACK_FS
+    )
+    for (src in shaders) {
+      assertTrue("Shader must use precision mediump float", src.contains("precision mediump float;"))
+      assertFalse("Shader must not require precision highp float", src.contains("precision highp float;"))
+    }
+    assertTrue("Warp shader must declare uAntiGhostingStrength", gpu.TWIXTOR_WARP_FS.contains("uniform float uAntiGhostingStrength;"))
+    assertTrue("Smooth shader must include 3x3 spatial median9", gpu.TWIXTOR_FLOW_SMOOTH_FS.contains("median9("))
+    assertTrue("Estimator shader must include 3x3 gradient patch SAD", gpu.TWIXTOR_FLOW_EST_FS.contains("patchLumaGrad9("))
+
+    // 5. Default 75% Anti-Ghosting Strength and custom value propagate cleanly through TwixtorVideoEngine
+    val defaultMd = com.example.model.MediaLayerData()
+    assertEquals(0.75f, defaultMd.twixtorAntiGhostingStrength, 1e-5f)
+    val customLayer = com.example.model.LayerNode(
+      id = "v1",
+      name = "Clip",
+      type = com.example.model.LayerType.VIDEO,
+      mediaData = defaultMd.copy(speed = 0.25f, twixtorAntiGhostingStrength = 0.88f)
+    )
+    val sample = com.example.engine.TwixtorVideoEngine.resolveSourceTimestampUs(
+      layer = customLayer,
+      timeUs = 500_000L,
+      actualMediaDurationMs = 5_000L,
+      sourceFps = 30f
+    )
+    assertEquals(0.88f, sample.antiGhostingStrength, 1e-4f)
+  }
 }
 
 

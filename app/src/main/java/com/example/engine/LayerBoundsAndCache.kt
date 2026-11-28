@@ -308,6 +308,7 @@ object ExportStateHash {
                 .putBool(md.twixtorSmooth)
                 .putInt(md.twixtorInterpMode.ordinal)
                 .putFloat(md.twixtorMotionSensitivity)
+                .putFloat(md.twixtorAntiGhostingStrength)
                 .putBool(md.twixtorMotionBlur)
                 .putFloat(md.twixtorMotionBlurAmount)
                 .putBool(md.twixtorSkipDuplicateFrames)

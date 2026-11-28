@@ -223,7 +223,8 @@ object TwixtorVideoEngine {
         val sourceTimeUs: Double = sourceTimeMs * 1000.0,
         val interpMode: TwixtorInterpMode = TwixtorInterpMode.OPTICAL_FLOW,
         val motionSensitivity: Float = 0.70f,
-        val isRamped: Boolean = false
+        val isRamped: Boolean = false,
+        val antiGhostingStrength: Float = 0.75f
     )
 
     /**
@@ -418,6 +419,7 @@ object TwixtorVideoEngine {
         val smoothEnabled = md.twixtorSmooth
         val interpMode = md.twixtorInterpMode
         val motionSens = (if (md.twixtorMotionSensitivity.isFinite()) md.twixtorMotionSensitivity else 0.70f).coerceIn(0f, 1f)
+        val antiGhost = (if (md.twixtorAntiGhostingStrength.isFinite()) md.twixtorAntiGhostingStrength else 0.75f).coerceIn(0f, 1f)
         val mbEnabled = md.twixtorMotionBlur
         val mbAmount = (if (md.twixtorMotionBlurAmount.isFinite()) md.twixtorMotionBlurAmount else 0.35f).coerceIn(0f, 1f)
 
@@ -434,7 +436,8 @@ object TwixtorVideoEngine {
                 sourceTimeUs = frozenUs,
                 interpMode = interpMode,
                 motionSensitivity = motionSens,
-                isRamped = false
+                isRamped = false,
+                antiGhostingStrength = antiGhost
             )
         }
 
@@ -454,14 +457,14 @@ object TwixtorVideoEngine {
                 val instSpeed = (((frameNum - prevFrameNum) / (33.0 * inputFps / 1000.0)).toFloat()).coerceIn(-10f, 10f)
                 val rawSourceUs = trimOffsetUs + (frameNum * 1_000_000.0 / inputFps)
                 val finalUs = applyReverseAndClampUs(rawSourceUs, trimOffsetUs, maxValidUs, md.reverse)
-                return VideoTimeSample(finalUs / 1000.0, abs(instSpeed), twixtorFx, smoothEnabled, mbEnabled && legacyMb > 0.01f, legacyMb, finalUs, interpMode, motionSens, isRamped = true)
+                return VideoTimeSample(finalUs / 1000.0, abs(instSpeed), twixtorFx, smoothEnabled, mbEnabled && legacyMb > 0.01f, legacyMb, finalUs, interpMode, motionSens, isRamped = true, antiGhostingStrength = antiGhost)
             } else {
                 val speedProp = twixtorFx.params["speedPercent"] ?: AnimatedProperty(100f)
                 val integratedUs = integrateSpeedPropertyUs(speedProp, layerStartUs, timeUs)
                 val instSpeed = (speedProp.evaluate(timeMs) / 100f).coerceIn(0.01f, 10f)
                 val rawSourceUs = trimOffsetUs + integratedUs
                 val finalUs = applyReverseAndClampUs(rawSourceUs, trimOffsetUs, maxValidUs, md.reverse)
-                return VideoTimeSample(finalUs / 1000.0, instSpeed, twixtorFx, smoothEnabled, mbEnabled && legacyMb > 0.01f, legacyMb, finalUs, interpMode, motionSens, isRamped = speedProp.isAnimated)
+                return VideoTimeSample(finalUs / 1000.0, instSpeed, twixtorFx, smoothEnabled, mbEnabled && legacyMb > 0.01f, legacyMb, finalUs, interpMode, motionSens, isRamped = speedProp.isAnimated, antiGhostingStrength = antiGhost)
             }
         }
 
@@ -471,7 +474,7 @@ object TwixtorVideoEngine {
             val prevUs = evaluatePropertyAtUs(md.timeRemapMs, (timeUs - 33_000L).coerceAtLeast(layerStartUs)) * 1000.0
             val instSpeed = ((mappedUs - prevUs) / 33_000.0).toFloat()
             val finalUs = applyReverseAndClampUs(mappedUs, 0.0, maxValidUs, md.reverse)
-            return VideoTimeSample(finalUs / 1000.0, abs(instSpeed), null, smoothEnabled, mbEnabled, mbAmount, finalUs, interpMode, motionSens, isRamped = true)
+            return VideoTimeSample(finalUs / 1000.0, abs(instSpeed), null, smoothEnabled, mbEnabled, mbAmount, finalUs, interpMode, motionSens, isRamped = true, antiGhostingStrength = antiGhost)
         }
 
         // 4. Layer Velocity / Speed Ramp Curve (Twixtor Pro Keyframed Speed Ramp — 5%..400%+)
@@ -480,14 +483,14 @@ object TwixtorVideoEngine {
             val instSpeed = (evaluatePropertyAtUs(md.velocityCurve, timeUs).toFloat() / 100f).coerceIn(MIN_TWIXTOR_SPEED, 10f)
             val rawSourceUs = trimOffsetUs + integratedUs
             val finalUs = applyReverseAndClampUs(rawSourceUs, trimOffsetUs, maxValidUs, md.reverse)
-            return VideoTimeSample(finalUs / 1000.0, instSpeed, null, smoothEnabled, mbEnabled, mbAmount, finalUs, interpMode, motionSens, isRamped = true)
+            return VideoTimeSample(finalUs / 1000.0, instSpeed, null, smoothEnabled, mbEnabled, mbAmount, finalUs, interpMode, motionSens, isRamped = true, antiGhostingStrength = antiGhost)
         }
 
         // 5. Constant Twixtor Speed + Reverse (exact double-precision microsecond math, 5%..1000%)
         val speed = md.speed.coerceIn(MIN_TWIXTOR_SPEED, 10f)
         val rawSourceUs = trimOffsetUs + localUs * speed.toDouble()
         val finalUs = applyReverseAndClampUs(rawSourceUs, trimOffsetUs, maxValidUs, md.reverse)
-        return VideoTimeSample(finalUs / 1000.0, speed, null, smoothEnabled, mbEnabled, mbAmount, finalUs, interpMode, motionSens, isRamped = false)
+        return VideoTimeSample(finalUs / 1000.0, speed, null, smoothEnabled, mbEnabled, mbAmount, finalUs, interpMode, motionSens, isRamped = false, antiGhostingStrength = antiGhost)
     }
 
     private fun applyReverseAndClampUs(
@@ -716,7 +719,8 @@ object TwixtorVideoEngine {
             motionBlurAmount = if (topazFpsBoost && !sample.motionBlurEnabled) 0.18f else sample.motionBlurAmount,
             speedRatio = if (topazFpsBoost) min(sample.effectiveSpeed, 0.5f) else sample.effectiveSpeed,
             interpMode = resolvedInterpMode,
-            skipDuplicateFrames = md.twixtorSkipDuplicateFrames
+            skipDuplicateFrames = md.twixtorSkipDuplicateFrames,
+            antiGhostingStrength = sample.antiGhostingStrength
         ) ?: mediaCache.obtainLastValidVideoFramePooled(uri, isExport = isExport)
     }
 

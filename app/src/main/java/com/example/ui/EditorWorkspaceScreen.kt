@@ -741,11 +741,11 @@ fun EditorWorkspaceScreen(
             onApplyReverseKf = { scope, rangeOnly, rStart, rEnd ->
                 viewModel.reverseSelectedKeyframes(scope, rangeOnly, rStart, rEnd)
             },
-            onApplyTwixtor = { speed, smooth, motionBlur, motionBlurAmount, useRamp, curve, interpMode, sensitivity, skipDup ->
-                viewModel.applyTwixtorSettings(speed, smooth, motionBlur, motionBlurAmount, useRamp, curve, interpMode, sensitivity, skipDup)
+            onApplyTwixtor = { speed, smooth, motionBlur, motionBlurAmount, useRamp, curve, interpMode, sensitivity, skipDup, antiGhosting ->
+                viewModel.applyTwixtorSettings(speed, smooth, motionBlur, motionBlurAmount, useRamp, curve, interpMode, sensitivity, skipDup, antiGhosting)
             },
-            onRenderTwixtorToCloud = { speed, smooth, motionBlur, motionBlurAmount, useRamp, curve, interpMode, sensitivity, skipDup ->
-                viewModel.renderTwixtorClipToCloud(speed, smooth, motionBlur, motionBlurAmount, useRamp, curve, interpMode, sensitivity, skipDup)
+            onRenderTwixtorToCloud = { speed, smooth, motionBlur, motionBlurAmount, useRamp, curve, interpMode, sensitivity, skipDup, antiGhosting ->
+                viewModel.renderTwixtorClipToCloud(speed, smooth, motionBlur, motionBlurAmount, useRamp, curve, interpMode, sensitivity, skipDup, antiGhosting)
             },
             topazSplitCompareEnabled = state.topazSplitCompareEnabled,
             onToggleTopazSplitCompare = { viewModel.setTopazSplitCompare(it) },

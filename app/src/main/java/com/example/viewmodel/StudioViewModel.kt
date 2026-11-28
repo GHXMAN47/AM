@@ -3770,7 +3770,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         velocityCurve: AnimatedProperty = AnimatedProperty(speed * 100f),
         interpMode: TwixtorInterpMode = TwixtorInterpMode.OPTICAL_FLOW,
         motionSensitivity: Float = 0.70f,
-        skipDuplicateFrames: Boolean? = null
+        skipDuplicateFrames: Boolean? = null,
+        antiGhostingStrength: Float? = null
     ) {
         val layer = _uiState.value.primarySelectedLayer
         if (layer == null || layer.type != LayerType.VIDEO || layer.mediaData == null) {
@@ -3781,6 +3782,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         val clampedSpeed = speed.coerceIn(TwixtorVideoEngine.MIN_TWIXTOR_SPEED, TwixtorVideoEngine.MAX_TWIXTOR_SPEED)
         val clampedMbAmount = motionBlurAmount.coerceIn(0f, 1f)
         val clampedSensitivity = motionSensitivity.coerceIn(0f, 1f)
+        val clampedAntiGhosting = antiGhostingStrength?.coerceIn(0f, 1f)
         val rampActive = useRamp && velocityCurve.isAnimated
         val currentDurMs = (layer.endTimeMs - layer.startTimeMs).coerceAtLeast(250L)
         val newDurMs = TwixtorVideoEngine.computeAdjustedDurationMs(
@@ -3806,6 +3808,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                             twixtorSmooth = smooth,
                             twixtorInterpMode = interpMode,
                             twixtorMotionSensitivity = clampedSensitivity,
+                            twixtorAntiGhostingStrength = clampedAntiGhosting ?: curMd.twixtorAntiGhostingStrength,
                             twixtorMotionBlur = motionBlur,
                             twixtorMotionBlurAmount = clampedMbAmount,
                             twixtorSkipDuplicateFrames = skipDuplicateFrames ?: curMd.twixtorSkipDuplicateFrames,
@@ -3845,7 +3848,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         velocityCurve: AnimatedProperty = AnimatedProperty(speed * 100f),
         interpMode: TwixtorInterpMode = TwixtorInterpMode.OPTICAL_FLOW,
         motionSensitivity: Float = 0.70f,
-        skipDuplicateFrames: Boolean? = null
+        skipDuplicateFrames: Boolean? = null,
+        antiGhostingStrength: Float? = null
     ) {
         applyTwixtorSettings(
             speed = speed,
@@ -3856,7 +3860,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             velocityCurve = velocityCurve,
             interpMode = interpMode,
             motionSensitivity = motionSensitivity,
-            skipDuplicateFrames = skipDuplicateFrames
+            skipDuplicateFrames = skipDuplicateFrames,
+            antiGhostingStrength = antiGhostingStrength
         )
         val project = _uiState.value.activeProject ?: return
         startExport(

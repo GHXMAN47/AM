@@ -246,6 +246,7 @@ object ProjectSerializer {
                 put("twixtorSmooth", md.twixtorSmooth)
                 put("twixtorInterpMode", md.twixtorInterpMode.name)
                 put("twixtorMotionSensitivity", md.twixtorMotionSensitivity.toDouble())
+                put("twixtorAntiGhostingStrength", md.twixtorAntiGhostingStrength.toDouble())
                 put("twixtorMotionBlur", md.twixtorMotionBlur)
                 put("twixtorMotionBlurAmount", md.twixtorMotionBlurAmount.toDouble())
                 put("twixtorSkipDuplicateFrames", md.twixtorSkipDuplicateFrames)
@@ -433,6 +434,7 @@ object ProjectSerializer {
                 twixtorSmooth = m.optBoolean("twixtorSmooth", true),
                 twixtorInterpMode = enumOrDefault(m.optString("twixtorInterpMode"), TwixtorInterpMode.OPTICAL_FLOW),
                 twixtorMotionSensitivity = m.optDouble("twixtorMotionSensitivity", 0.70).toFloat().coerceIn(0f, 1f),
+                twixtorAntiGhostingStrength = m.optDouble("twixtorAntiGhostingStrength", 0.75).toFloat().coerceIn(0f, 1f),
                 twixtorMotionBlur = m.optBoolean("twixtorMotionBlur", true),
                 twixtorMotionBlurAmount = m.optDouble("twixtorMotionBlurAmount", 0.35).toFloat().coerceIn(0f, 1f),
                 twixtorSkipDuplicateFrames = m.optBoolean("twixtorSkipDuplicateFrames", false),

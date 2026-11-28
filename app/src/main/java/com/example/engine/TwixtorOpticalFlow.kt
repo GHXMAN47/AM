@@ -232,10 +232,13 @@ object TwixtorOpticalFlow {
         motionBlurAmount: Float = 0.35f,
         speedRatio: Float = 0.50f,
         isProxyPreview: Boolean = false,
-        interpMode: TwixtorInterpMode = TwixtorInterpMode.OPTICAL_FLOW
+        interpMode: TwixtorInterpMode = TwixtorInterpMode.OPTICAL_FLOW,
+        antiGhostingStrength: Float = TwixtorOpticalFlowGpuPipeline.DEFAULT_ANTI_GHOSTING_STRENGTH
     ) {
         val clampedAlpha = alpha.coerceIn(0f, 1f)
         val clampedSens = motionSensitivity.coerceIn(0f, 1f)
+        val clampedAntiGhost = (if (antiGhostingStrength.isFinite()) antiGhostingStrength else TwixtorOpticalFlowGpuPipeline.DEFAULT_ANTI_GHOSTING_STRENGTH)
+            .coerceIn(0f, 1f)
         synchronized(bufferLock) {
             if (interpMode == TwixtorInterpMode.FRAME_BLEND) {
                 blendFramesLinearLocked(pxA, pxB, outPx, w * h, clampedAlpha)
@@ -275,7 +278,8 @@ object TwixtorOpticalFlow {
                 motionBlurEnabled = motionBlurEnabled,
                 motionBlurAmount = motionBlurAmount.coerceIn(0f, 1f),
                 speedRatio = speedRatio,
-                isProxyPreview = isProxyPreview
+                isProxyPreview = isProxyPreview,
+                antiGhostingStrength = clampedAntiGhost
             )
         }
     }
@@ -306,13 +310,16 @@ object TwixtorOpticalFlow {
         isProxyPreview: Boolean = false,
         interpMode: TwixtorInterpMode = TwixtorInterpMode.OPTICAL_FLOW,
         keyA: String? = null,
-        keyB: String? = null
+        keyB: String? = null,
+        antiGhostingStrength: Float = TwixtorOpticalFlowGpuPipeline.DEFAULT_ANTI_GHOSTING_STRENGTH
     ): Bitmap {
         val safeW = w.coerceAtLeast(1)
         val safeH = h.coerceAtLeast(1)
         val count = safeW * safeH
         val clampedAlpha = (if (alpha.isFinite()) alpha else 0f).coerceIn(0f, 1f)
         val clampedSens = (if (motionSensitivity.isFinite()) motionSensitivity else 0.70f).coerceIn(0f, 1f)
+        val clampedAntiGhost = (if (antiGhostingStrength.isFinite()) antiGhostingStrength else TwixtorOpticalFlowGpuPipeline.DEFAULT_ANTI_GHOSTING_STRENGTH)
+            .coerceIn(0f, 1f)
         val clampedBlur = (if (motionBlurAmount.isFinite()) motionBlurAmount else 0.35f).coerceIn(0f, 1f)
         val clampedSpeed = (if (speedRatio.isFinite()) speedRatio else 0.50f).coerceIn(0.01f, 10f)
 
@@ -325,7 +332,7 @@ object TwixtorOpticalFlow {
         val resolvedKeyA = keyA ?: pairCacheKey?.let { "$it:A" }
         val resolvedKeyB = keyB ?: pairCacheKey?.let { "$it:B" }
 
-        // 1. Primary Dual-Frame GPU Bidirectional Optical-Flow Shader path:
+        // 1. Primary Dual-Frame GPU Coarse-to-Fine Optical-Flow Shader path:
         //    Runs on the active EGL context during MP4 Export AND on a persistent headless EGL 2.0
         //    Pbuffer worker during Live Preview (zero per-frame Bitmap allocations, O(1) texA<->texB swap).
         if (safeW >= 4 && safeH >= 4) {
@@ -342,7 +349,8 @@ object TwixtorOpticalFlow {
                     motionSensitivity = clampedSens,
                     motionBlurEnabled = motionBlurEnabled,
                     motionBlurAmount = clampedBlur,
-                    speedRatio = clampedSpeed
+                    speedRatio = clampedSpeed,
+                    antiGhostingStrength = clampedAntiGhost
                 )
             }.getOrNull()
             if (gpuResult != null) return gpuResult
@@ -365,7 +373,8 @@ object TwixtorOpticalFlow {
                 motionBlurAmount = clampedBlur,
                 speedRatio = clampedSpeed,
                 isProxyPreview = isProxyPreview,
-                interpMode = interpMode
+                interpMode = interpMode,
+                antiGhostingStrength = clampedAntiGhost
             )
             return obtainPooledBitmap(safeW, safeH).apply {
                 setPixels(outPx, 0, safeW, 0, 0, safeW, safeH)
@@ -389,7 +398,8 @@ object TwixtorOpticalFlow {
         motionBlurAmount: Float = 0.35f,
         speedRatio: Float = 0.50f,
         fastDraft: Boolean = false,
-        interpMode: TwixtorInterpMode = TwixtorInterpMode.OPTICAL_FLOW
+        interpMode: TwixtorInterpMode = TwixtorInterpMode.OPTICAL_FLOW,
+        antiGhostingStrength: Float = TwixtorOpticalFlowGpuPipeline.DEFAULT_ANTI_GHOSTING_STRENGTH
     ): Bitmap {
         val w = bmpA.width
         val h = bmpA.height
@@ -413,7 +423,8 @@ object TwixtorOpticalFlow {
                 motionBlurAmount = motionBlurAmount,
                 speedRatio = speedRatio,
                 isProxyPreview = fastDraft,
-                interpMode = interpMode
+                interpMode = interpMode,
+                antiGhostingStrength = antiGhostingStrength
             )
         }
     }
@@ -1324,7 +1335,8 @@ object TwixtorOpticalFlow {
         motionBlurEnabled: Boolean,
         motionBlurAmount: Float,
         speedRatio: Float,
-        isProxyPreview: Boolean
+        isProxyPreview: Boolean,
+        antiGhostingStrength: Float = TwixtorOpticalFlowGpuPipeline.DEFAULT_ANTI_GHOSTING_STRENGTH
     ) {
         val invAlpha = 1f - alpha
         val qw = flow.qw
@@ -1351,16 +1363,20 @@ object TwixtorOpticalFlow {
             midVisB = null
         )
 
-        // 3. Per-pixel bidirectional warping + geometric & photometric occlusion-aware de-ghosting
+        // 3. Per-pixel bidirectional warping + geometric & photometric occlusion-aware anti-ghosting
         val sens = motionSensitivity.coerceIn(0f, 1f)
+        val antiGhost = antiGhostingStrength.coerceIn(0f, 1f)
         val warpScale = when (interpMode) {
             TwixtorInterpMode.FRAME_BLEND -> 0f
-            TwixtorInterpMode.MOTION_WEIGHTED -> (0.20f + 0.56f * sens)
-            TwixtorInterpMode.OPTICAL_FLOW -> (0.22f + 0.78f * sens)
+            TwixtorInterpMode.MOTION_WEIGHTED -> (0.25f + 0.70f * sens)
+            TwixtorInterpMode.OPTICAL_FLOW -> (sens / 0.70f).coerceIn(0f, 1f)
         }
-        val velBoost = computeVelocityBlurMultiplier(speedRatio)
-        val shutterSpan = if (motionBlurEnabled) motionBlurAmount * 0.34f * velBoost else 0f
-        val useMotionBlur = motionBlurEnabled && shutterSpan > 0.015f
+        val shutterSpan = TwixtorOpticalFlowGpuPipeline.computeFastRampShutterSpan(
+            speedRatio = speedRatio,
+            motionBlurEnabled = motionBlurEnabled,
+            motionBlurAmount = motionBlurAmount
+        )
+        val useMotionBlur = speedRatio > TwixtorOpticalFlowGpuPipeline.FAST_RAMP_BLUR_MIN_SPEED && shutterSpan > 0.005f
         val maxBlurPx = (max(w, h) * 0.024f).coerceIn(6f, 32f)
 
         for (y in 0 until h) {
@@ -1417,8 +1433,11 @@ object TwixtorOpticalFlow {
                 val visA = oobA * (0.30f + 0.70f * cFAtA) * (1f - (errA / visTol)).coerceIn(0f, 1f)
                 val visB = oobB * (0.30f + 0.70f * cBAtB) * (1f - (errB / visTol)).coerceIn(0f, 1f)
 
-                // Photometric agreement between warped A and warped B catches any residual occluded edge
-                val photoErr = (abs(rA - rB) + abs(gA - gB) + abs(bA - bB)) * (1f / 765f)
+                // Photometric consistency / occlusion error (Euclidean RGB diff in [0, sqrt(3)])
+                val dr = (rA - rB) * (1f / 255f)
+                val dg = (gA - gB) * (1f / 255f)
+                val db = (bA - bB) * (1f / 255f)
+                val rgbDiff = kotlin.math.sqrt(dr * dr + dg * dg + db * db)
 
                 val wA: Float
                 val wB: Float
@@ -1426,12 +1445,14 @@ object TwixtorOpticalFlow {
                 if (interpMode == TwixtorInterpMode.MOTION_WEIGHTED) {
                     val baseA = invAlpha * (0.25f + 0.75f * visA)
                     val baseB = alpha * (0.25f + 0.75f * visB)
-                    val penalty = ((photoErr - 0.14f) / 0.28f).coerceIn(0f, 1f)
-                    val sA = (baseA * (1f + penalty * visDiff * 2.4f)).coerceAtLeast(0.001f)
-                    val sB = (baseB * (1f - penalty * visDiff * 2.4f)).coerceAtLeast(0.001f)
-                    val sSum = sA + sB
-                    wA = sA / sSum
-                    wB = sB / sSum
+                    val baseT = baseB / (baseA + baseB).coerceAtLeast(1e-6f)
+                    val blendT = TwixtorOpticalFlowGpuPipeline.computeAdaptiveAntiGhostingBlend(
+                        alpha = baseT,
+                        rgbDiff = rgbDiff,
+                        antiGhostingStrength = antiGhost * 0.65f
+                    )
+                    wB = blendT
+                    wA = 1f - blendT
                 } else when {
                     // Clear geometric occlusion / disocclusion: one frame sees the true surface, other is blocked
                     visA > 0.18f && visB < 0.08f -> {
@@ -1440,36 +1461,17 @@ object TwixtorOpticalFlow {
                     visB > 0.18f && visA < 0.08f -> {
                         wA = 0f; wB = 1f
                     }
-                    // High photometric disagreement (one warped sample hit a different foreground/background color):
-                    // collapse double-exposure ghost cleanly toward the more consistent / temporally closer frame!
-                    photoErr > 0.16f -> {
-                        val scoreA = (visA * visA + 0.01f) * (0.25f + 0.75f * invAlpha) * (0.35f + 0.65f * cFAtA)
-                        val scoreB = (visB * visB + 0.01f) * (0.25f + 0.75f * alpha) * (0.35f + 0.65f * cBAtB)
-                        val sharpA = scoreA * scoreA * scoreA
-                        val sharpB = scoreB * scoreB * scoreB
-                        val sharpSum = sharpA + sharpB
-                        if (sharpSum > 1e-8f) {
-                            wA = sharpA / sharpSum
-                            wB = sharpB / sharpSum
-                        } else if (invAlpha >= alpha) {
-                            wA = 1f; wB = 0f
-                        } else {
-                            wA = 0f; wB = 1f
-                        }
-                    }
-                    visA + visB > 0.06f -> {
-                        val rawA = invAlpha * (visA * visA + if (visDiff > 0.22f) 0.14f else 0.002f)
-                        val rawB = alpha * (visB * visB + if (visDiff < -0.22f) 0.14f else 0.002f)
-                        val sum = rawA + rawB
-                        if (sum > 1e-6f) {
-                            wA = rawA / sum
-                            wB = rawB / sum
-                        } else {
-                            wA = invAlpha; wB = alpha
-                        }
-                    }
                     else -> {
-                        wA = invAlpha; wB = alpha
+                        val rawA = invAlpha * (0.25f + 0.75f * visA)
+                        val rawB = alpha * (0.25f + 0.75f * visB)
+                        val baseT = rawB / (rawA + rawB).coerceAtLeast(1e-6f)
+                        val blendT = TwixtorOpticalFlowGpuPipeline.computeAdaptiveAntiGhostingBlend(
+                            alpha = baseT,
+                            rgbDiff = rgbDiff,
+                            antiGhostingStrength = antiGhost
+                        )
+                        wB = blendT
+                        wA = 1f - blendT
                     }
                 }
 

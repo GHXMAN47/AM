@@ -98,7 +98,8 @@ fun ProToolsModalHost(
         velocityCurve: AnimatedProperty,
         interpMode: TwixtorInterpMode,
         motionSensitivity: Float,
-        skipDuplicateFrames: Boolean
+        skipDuplicateFrames: Boolean,
+        antiGhostingStrength: Float
     ) -> Unit,
     onRenderTwixtorToCloud: (
         speed: Float,
@@ -109,8 +110,9 @@ fun ProToolsModalHost(
         velocityCurve: AnimatedProperty,
         interpMode: TwixtorInterpMode,
         motionSensitivity: Float,
-        skipDuplicateFrames: Boolean
-    ) -> Unit = { _, _, _, _, _, _, _, _, _ -> },
+        skipDuplicateFrames: Boolean,
+        antiGhostingStrength: Float
+    ) -> Unit = { _, _, _, _, _, _, _, _, _, _ -> },
     topazSplitCompareEnabled: Boolean = false,
     onToggleTopazSplitCompare: (Boolean) -> Unit = {},
     onApplyAiAutoCutout: (com.example.model.AiCutoutConfig) -> Unit = {},
@@ -870,7 +872,8 @@ private fun TwixtorModalDialog(
         velocityCurve: AnimatedProperty,
         interpMode: TwixtorInterpMode,
         motionSensitivity: Float,
-        skipDuplicateFrames: Boolean
+        skipDuplicateFrames: Boolean,
+        antiGhostingStrength: Float
     ) -> Unit,
     onRenderToCloud: (
         speed: Float,
@@ -881,7 +884,8 @@ private fun TwixtorModalDialog(
         velocityCurve: AnimatedProperty,
         interpMode: TwixtorInterpMode,
         motionSensitivity: Float,
-        skipDuplicateFrames: Boolean
+        skipDuplicateFrames: Boolean,
+        antiGhostingStrength: Float
     ) -> Unit
 ) {
     val isVideo = selectedLayer?.type == LayerType.VIDEO && selectedLayer.mediaData != null
@@ -900,6 +904,7 @@ private fun TwixtorModalDialog(
     var smooth by remember(selectedLayer?.id) { mutableStateOf(md.twixtorSmooth) }
     var interpMode by remember(selectedLayer?.id) { mutableStateOf(md.twixtorInterpMode) }
     var motionSensitivity by remember(selectedLayer?.id) { mutableFloatStateOf(md.twixtorMotionSensitivity.coerceIn(0f, 1f)) }
+    var antiGhostingStrength by remember(selectedLayer?.id) { mutableFloatStateOf(md.twixtorAntiGhostingStrength.coerceIn(0f, 1f)) }
     var motionBlur by remember(selectedLayer?.id) { mutableStateOf(md.twixtorMotionBlur) }
     var motionBlurAmount by remember(selectedLayer?.id) { mutableFloatStateOf(md.twixtorMotionBlurAmount.coerceIn(0f, 1f)) }
     var skipDuplicateFrames by remember(selectedLayer?.id) { mutableStateOf(md.twixtorSkipDuplicateFrames) }
@@ -1436,11 +1441,46 @@ private fun TwixtorModalDialog(
                                     modifier = Modifier.testTag("twixtor_motion_sensitivity_slider")
                                 )
                             }
+
+                            // Anti-Ghosting Strength (0% - 100%, default 75%)
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column {
+                                        Text(
+                                            text = "Anti-Ghosting Strength",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = StudioTextPrimary
+                                        )
+                                        Text(
+                                            text = "Suppresses double-exposure on fast hands & edges (default 75%)",
+                                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                            color = StudioTextMuted
+                                        )
+                                    }
+                                    Text(
+                                        text = "${(antiGhostingStrength * 100f).roundToInt()}%",
+                                        style = StudioTimecodeStyle.copy(fontSize = 11.5.sp, fontWeight = FontWeight.Bold),
+                                        color = EmeraldAccent
+                                    )
+                                }
+                                Slider(
+                                    value = antiGhostingStrength,
+                                    onValueChange = { antiGhostingStrength = it.coerceIn(0f, 1f) },
+                                    valueRange = 0f..1f,
+                                    colors = studioSliderColors(),
+                                    modifier = Modifier.testTag("twixtor_anti_ghosting_slider")
+                                )
+                            }
                         }
 
                         HorizontalDivider(color = StudioOutlineSubtle)
 
-                        // Motion Blur Compensation (0.0 to 1.0, default 0.35)
+                        // Motion Blur Compensation (0.0 to 1.0, default 0.35 — active only on fast ramps > 120%)
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
@@ -1454,7 +1494,7 @@ private fun TwixtorModalDialog(
                                     color = StudioTextPrimary
                                 )
                                 Text(
-                                    text = "Directional velocity blur along optical-flow vectors",
+                                    text = "Directional velocity blur on fast ramps (>120%); slow-mo stays crisp",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = StudioTextMuted
                                 )
@@ -1550,7 +1590,8 @@ private fun TwixtorModalDialog(
                     velocityCurve,
                     interpMode,
                     motionSensitivity,
-                    skipDuplicateFrames
+                    skipDuplicateFrames,
+                    antiGhostingStrength
                 )
             },
             enabled = isVideo,
@@ -1586,7 +1627,8 @@ private fun TwixtorModalDialog(
                         velocityCurve,
                         interpMode,
                         motionSensitivity,
-                        skipDuplicateFrames
+                        skipDuplicateFrames,
+                        antiGhostingStrength
                     )
                 },
                 border = BorderStroke(1.dp, Color(0xFF38BDF8).copy(alpha = 0.65f)),

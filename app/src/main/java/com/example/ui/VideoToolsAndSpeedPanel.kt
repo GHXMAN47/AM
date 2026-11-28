@@ -495,7 +495,22 @@ fun VideoToolsAndSpeedPanel(
                     )
 
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text("Motion Blur Comp", style = MaterialTheme.typography.labelSmall, color = StudioTextSecondary)
+                        Text("Anti-Ghosting Strength", style = MaterialTheme.typography.labelSmall, color = StudioTextSecondary)
+                        Text("${(md.twixtorAntiGhostingStrength * 100f).roundToInt()}%", style = StudioNumericStyle, color = EmeraldAccent)
+                    }
+                    ProPrecisionSlider(
+                        value = md.twixtorAntiGhostingStrength * 100f,
+                        onValueChange = { pct ->
+                            viewModel.updateSelectedLayer(recordUndo = false) { l ->
+                                l.copy(mediaData = l.mediaData?.copy(twixtorAntiGhostingStrength = (pct / 100f).coerceIn(0f, 1f)))
+                            }
+                        },
+                        valueRange = 0f..100f,
+                        modifier = Modifier.testTag("inspector_twixtor_anti_ghosting_slider")
+                    )
+
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("Motion Blur Comp (>120%)", style = MaterialTheme.typography.labelSmall, color = StudioTextSecondary)
                         Text("%.2f".format(md.twixtorMotionBlurAmount), style = StudioNumericStyle, color = EmeraldAccent)
                     }
                     ProPrecisionSlider(
