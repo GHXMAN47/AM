@@ -121,10 +121,38 @@ object ExportBufferPool {
         }
     }
 
+    private val intArrayPool = ArrayDeque<IntArray>()
+    private const val MAX_POOLED_INT_ARRAYS = 12
+
     fun obtainIntA(minSize: Int): IntArray = obtainIntThreadLocal(scratchIntA, minSize)
     fun obtainIntB(minSize: Int): IntArray = obtainIntThreadLocal(scratchIntB, minSize)
     fun obtainIntC(minSize: Int): IntArray = obtainIntThreadLocal(scratchIntC, minSize)
     fun obtainIntD(minSize: Int): IntArray = obtainIntThreadLocal(scratchIntD, minSize)
+
+    /**
+     * Obtains a distinct reusable [IntArray] of at least [minSize] elements.
+     * Safe for callers needing multiple simultaneous pixel buffers (e.g. `srcPx` and `dstPx`).
+     */
+    fun obtainIntArray(minSize: Int): IntArray {
+        val needed = minSize.coerceAtLeast(1)
+        val reused = synchronized(lock) {
+            val idx = intArrayPool.indexOfFirst { it.size >= needed && it.size <= needed * 2 + 4096 }
+            if (idx >= 0) intArrayPool.removeAt(idx) else null
+        }
+        return reused ?: IntArray(needed)
+    }
+
+    /** Returns an [IntArray] obtained via [obtainIntArray] back to the pool. */
+    fun releaseIntArray(array: IntArray?) {
+        if (array == null || array.isEmpty() || array.size > 10_000_000) return
+        synchronized(lock) {
+            if (intArrayPool.any { it === array }) return
+            while (intArrayPool.size >= MAX_POOLED_INT_ARRAYS) {
+                intArrayPool.removeFirstOrNull()
+            }
+            intArrayPool.addLast(array)
+        }
+    }
 
     fun obtainFloatA(minSize: Int): FloatArray = obtainFloatThreadLocal(scratchFloatA, minSize)
     fun obtainFloatB(minSize: Int): FloatArray = obtainFloatThreadLocal(scratchFloatB, minSize)
@@ -159,6 +187,7 @@ object ExportBufferPool {
                 }
             }
             pooledBytes = 0L
+            intArrayPool.clear()
         }
         scratchIntA.remove()
         scratchIntB.remove()

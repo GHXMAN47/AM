@@ -396,6 +396,7 @@ data class LayerNode(
     val strokeShadowGlow: StrokeShadowGlow = StrokeShadowGlow(),
     val blendMode: LayerBlendMode = LayerBlendMode.NORMAL,
     val shapePreset: ShapePreset = ShapePreset.ROUNDED_RECT,
+    val extendedShapeId: String? = null,
     val cornerRadius: Float = 28f,
     val vectorData: VectorPathData? = null,
     val textData: TextLayerData? = null,

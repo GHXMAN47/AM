@@ -228,6 +228,7 @@ class RenderEngine(
             layer.fillStyle,
             layer.strokeShadowGlow,
             layer.shapePreset,
+            layer.extendedShapeId,
             layer.cornerRadius,
             layer.vectorData,
             layer.textData,
@@ -1050,8 +1051,26 @@ class RenderEngine(
                 if (fullFrame) {
                     canvas.drawRect(0f, 0f, w, h, paint)
                 } else {
-                    val path = buildShapePath(layer.shapePreset, w, h, layer.cornerRadius * scaleToProject)
-                    canvas.drawPath(path, paint)
+                    val extId = layer.extendedShapeId
+                    val basePath = if (!extId.isNullOrBlank()) {
+                        com.example.model.ExtendedVectorShapes.getCachedAndroidPath(
+                            extId, w, h, layer.cornerRadius * scaleToProject
+                        )
+                    } else {
+                        buildShapePath(layer.shapePreset, w, h, layer.cornerRadius * scaleToProject)
+                    }
+                    val drawProgFx = layer.effects.firstOrNull {
+                        it.enabled && (it.definitionId == "drawing_progress" || it.definitionId == EffectCatalog.ID_DE_DRAWING_PROGRESS)
+                    }
+                    val pathToDraw = if (drawProgFx != null) {
+                        val isPercentScale = drawProgFx.definitionId == EffectCatalog.ID_DE_DRAWING_PROGRESS
+                        val denom = if (isPercentScale) 100f else 1f
+                        val start = (drawProgFx.eval("start", timeMs, 0f) / denom).coerceIn(0f, 1f)
+                        val end = (drawProgFx.eval("end", timeMs, denom) / denom).coerceIn(0f, 1f)
+                        val phase = drawProgFx.eval("phase", timeMs, 0f) / denom
+                        extractPartialPath(basePath, start, end, phase)
+                    } else basePath
+                    canvas.drawPath(pathToDraw, paint)
                 }
             }
             LayerType.VECTOR_PATH -> {

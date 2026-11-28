@@ -119,6 +119,9 @@ object EffectPipelineDispatcher {
         ProceduralProPart3RendererB.registerAll { id, r -> put(id, r) }
         ProceduralStandardRenderer.registerAll { id, r -> put(id, r) }
 
+        // Category 8: 3D (Batch 16: 46 Pro + 20 Standard = 66 GPU SDF/Raymarching Effects)
+        ThreeDShapeRenderer.registerAll { id, r -> put(id, r) }
+
         // Category 9: Move/Transform (Batch 12: 5 Pro + 12 Standard = 17)
         MoveTransformRenderer.registerAll { id, r -> put(id, r) }
 
@@ -135,6 +138,13 @@ object EffectPipelineDispatcher {
 
         // Category 13: Text (Batch 13: 9 Pro + 6 Standard = 15)
         TextEffectsRenderer.registerAll { id, r -> put(id, r) }
+
+        // Category 14: Other (Batches 14-15: 35 Part 1 + 32 Part 2 + 9 Standard = 76)
+        OtherProPart1RendererA.registerAll { id, r -> put(id, r) }
+        OtherProPart1RendererB.registerAll { id, r -> put(id, r) }
+        OtherProPart2RendererA.registerAll { id, r -> put(id, r) }
+        OtherProPart2RendererB.registerAll { id, r -> put(id, r) }
+        OtherStandardRenderer.registerAll { id, r -> put(id, r) }
     }
 
     /** Returns true iff [effectId] is bound to an active non-stub renderer. */

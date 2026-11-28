@@ -439,6 +439,7 @@ internal class EglSurfaceInputRenderer(
                 }
                 // Release GPU effect shaders & FBOs while our EGLContext is still current
                 GpuEffectsPipeline.releaseForCurrentContext()
+                com.example.engine.effects.ThreeDShapeRenderer.releaseForCurrentContext()
                 if (textureId != 0) {
                     GLES20.glDeleteTextures(1, intArrayOf(textureId), 0)
                     textureId = 0

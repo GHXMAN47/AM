@@ -224,6 +224,7 @@ object ExportStateHash {
             .putFloat(layer.baseHeight)
             .putFloat(layer.cornerRadius)
             .putInt(layer.shapePreset.ordinal)
+            .putString(layer.extendedShapeId ?: "")
             .putFloat(scaleToProject)
             .putInt(canvasW)
             .putInt(canvasH)

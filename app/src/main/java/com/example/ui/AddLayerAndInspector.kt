@@ -2741,8 +2741,19 @@ private fun ContextContentSection(
                 items(ShapePreset.entries) { preset ->
                     StudioChoiceChip(
                         label = preset.label,
-                        selected = layer.shapePreset == preset,
-                        onClick = { viewModel.updateSelectedLayer { it.copy(shapePreset = preset) } }
+                        selected = layer.extendedShapeId == null && layer.shapePreset == preset,
+                        onClick = { viewModel.updateSelectedLayer { it.copy(shapePreset = preset, extendedShapeId = null) } }
+                    )
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+            Text("96-SHAPE VECTOR PACK", style = MaterialTheme.typography.labelSmall, color = StudioTextSecondary)
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                items(com.example.model.ExtendedVectorShapes.allShapes, key = { it.id }) { spec ->
+                    StudioChoiceChip(
+                        label = spec.label,
+                        selected = layer.extendedShapeId == spec.id,
+                        onClick = { viewModel.updateSelectedLayer { it.copy(extendedShapeId = spec.id) } }
                     )
                 }
             }

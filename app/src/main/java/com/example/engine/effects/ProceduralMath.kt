@@ -1,11 +1,16 @@
 package com.example.engine.effects
 
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Rect
+import com.example.engine.ExportBufferPool
 import com.example.engine.effects.ColorAndLightMath.clamp01
 import com.example.engine.effects.ColorAndLightMath.luma709
 import com.example.engine.effects.ColorAndLightMath.packArgb
 import com.example.engine.effects.ColorAndLightMath.smoothstep
-import com.example.engine.effects.DrawingAndEdgeMath.hash2D
+import com.example.engine.effects.DrawingAndEdgeMath.hash2D as edgeHash2D
 import com.example.model.EffectInstance
 import kotlin.math.PI
 import kotlin.math.abs
@@ -530,5 +535,76 @@ internal object ProceduralMath {
         out3[0] = x3 * persp
         out3[1] = y3 * persp
         out3[2] = z2
+    }
+
+    /** Exposes deterministic 2D hash in [0, 1] for Category 7 & Category 14 procedural passes. */
+    fun hash2D(ix: Int, iy: Int, seed: Int = 0): Float = edgeHash2D(ix, iy, seed)
+
+    /** Exposes 2D multi-octave fractional Brownian motion in [0, 1]. */
+    fun fbm2D(x: Float, y: Float, octaves: Int = 3, seed: Int = 0): Float =
+        DrawingAndEdgeMath.fbm2D(x, y, octaves, seed)
+
+    /**
+     * Executes a pooled procedural pixel pass on [src] with adaptive working resolution
+     * (`maxWorkDim` in preview, higher detail on export, compact during interactive drag),
+     * upscaling cleanly back to `src.width x src.height` with zero per-frame GC allocations.
+     */
+    fun runProcPass(
+        src: Bitmap,
+        ctx: EffectRenderContext,
+        maxWorkDim: Int = 240,
+        body: (w: Int, h: Int, srcPx: IntArray, dstPx: IntArray) -> Unit
+    ): Bitmap {
+        val fullW = src.width.coerceAtLeast(1)
+        val fullH = src.height.coerceAtLeast(1)
+        val maxDim = max(fullW, fullH)
+        val cap = when {
+            ctx.isExport -> (maxWorkDim * 2).coerceIn(240, 720)
+            ctx.interactiveFastPath -> (maxWorkDim * 0.72f).roundToInt().coerceAtLeast(96)
+            else -> maxWorkDim.coerceAtLeast(96)
+        }
+        val scale = if (maxDim > cap) cap.toFloat() / maxDim.toFloat() else 1f
+        val workW = (fullW * scale).roundToInt().coerceAtLeast(1)
+        val workH = (fullH * scale).roundToInt().coerceAtLeast(1)
+
+        var downBmp: Bitmap? = null
+        val workSrc: Bitmap = if (workW != fullW || workH != fullH) {
+            val scaled = ExportBufferPool.obtainBitmap(workW, workH, clearTransparent = false)
+            val c = Canvas(scaled)
+            val p = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+            c.drawBitmap(src, null, Rect(0, 0, workW, workH), p)
+            downBmp = scaled
+            scaled
+        } else {
+            src
+        }
+
+        val count = workW * workH
+        val srcPx = ExportBufferPool.obtainIntArray(count)
+        val dstPx = ExportBufferPool.obtainIntArray(count)
+        return try {
+            workSrc.getPixels(srcPx, 0, workW, 0, 0, workW, workH)
+            body(workW, workH, srcPx, dstPx)
+            if (workW == fullW && workH == fullH) {
+                val out = ExportBufferPool.obtainBitmap(fullW, fullH, clearTransparent = false)
+                out.setPixels(dstPx, 0, fullW, 0, 0, fullW, fullH)
+                out
+            } else {
+                val smallOut = ExportBufferPool.obtainBitmap(workW, workH, clearTransparent = false)
+                smallOut.setPixels(dstPx, 0, workW, 0, 0, workW, workH)
+                val out = ExportBufferPool.obtainBitmap(fullW, fullH, clearTransparent = false)
+                val c = Canvas(out)
+                val p = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+                c.drawBitmap(smallOut, null, Rect(0, 0, fullW, fullH), p)
+                ExportBufferPool.releaseBitmap(smallOut, protectedBitmap = out)
+                out
+            }
+        } finally {
+            ExportBufferPool.releaseIntArray(srcPx)
+            ExportBufferPool.releaseIntArray(dstPx)
+            if (downBmp != null) {
+                ExportBufferPool.releaseBitmap(downBmp, protectedBitmap = src)
+            }
+        }
     }
 }

@@ -8,11 +8,15 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.pager.HorizontalPager
-import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material.icons.outlined.*
@@ -39,7 +43,10 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.model.ExtendedShapeSpec
+import com.example.model.ExtendedVectorShapes
 import com.example.model.SavedElementItem
+import com.example.model.ShapeBrowserCategory
 import com.example.model.ShapePreset
 import com.example.ui.theme.*
 import kotlin.math.cos
@@ -86,6 +93,7 @@ fun AddLayerModalSheet(
     elements: List<SavedElementItem>,
     onDismiss: () -> Unit,
     onAddShape: (ShapePreset) -> Unit,
+    onAddExtendedShape: (String) -> Unit = {},
     onSelectDeviceMedia: (Uri, Boolean) -> Unit,
     onSelectDeviceAudio: (Uri) -> Unit,
     onPickImage: () -> Unit,
@@ -183,7 +191,7 @@ fun AddLayerModalSheet(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(332.dp)
+                    .height(388.dp)
             ) {
                 // Main Content Area (Left / Center)
                 Box(
@@ -194,8 +202,9 @@ fun AddLayerModalSheet(
                 ) {
                     when (activeCategory) {
                         AddLayerCategory.SHAPE -> {
-                            VectorShapesPagerGrid(
-                                onSelectShape = { preset -> onAddShape(preset) }
+                            VectorShapesBrowserGrid(
+                                onSelectPreset = { preset -> onAddShape(preset) },
+                                onSelectExtended = { shapeId -> onAddExtendedShape(shapeId) }
                             )
                         }
 
@@ -356,91 +365,242 @@ private fun SidebarActionButton(
     }
 }
 
+private sealed class ShapeBrowserEntry(val key: String, val label: String) {
+    class CorePreset(val preset: ShapePreset) : ShapeBrowserEntry("core_${preset.name}", preset.label)
+    class Extended(val spec: ExtendedShapeSpec) : ShapeBrowserEntry("ext_${spec.id}", spec.label)
+}
+
 /**
- * Swipeable multi-page 3-row x 7-column grid of crisp light-gray vector shapes with pagination dots.
+ * Upgraded "+ Add Layer -> Shape" Vector Library Browser:
+ * - Quick search bar across all 131 shapes (35 core + 96 extended vector pack)
+ * - 7 clean category filter chips (All, Basic, Tech & HUD, Arrows, UI & Icons, Badges & Panels, Frames & Tiles)
+ * - Crisp resolution-independent vector thumbnail previews on a dark matte grid
  */
 @Composable
-private fun VectorShapesPagerGrid(
-    onSelectShape: (ShapePreset) -> Unit
+private fun VectorShapesBrowserGrid(
+    onSelectPreset: (ShapePreset) -> Unit,
+    onSelectExtended: (String) -> Unit
 ) {
-    val pages = remember { ShapePreset.entries.chunked(21) }
-    val pagerState = rememberPagerState(pageCount = { pages.size })
+    var selectedCategory by remember { mutableStateOf(ShapeBrowserCategory.ALL) }
+    var searchQuery by remember { mutableStateOf("") }
+
+    val filteredEntries = remember(selectedCategory, searchQuery) {
+        val q = searchQuery.trim()
+        val list = ArrayList<ShapeBrowserEntry>(136)
+        // Extended 96-shape pack (first when viewing Tech & HUD / Frames & Tiles / Badges & Panels, and alongside core in All/Basic/Arrows/UI)
+        val extList = ExtendedVectorShapes.search(q, selectedCategory)
+        val coreList = ShapePreset.entries.filter { preset ->
+            val catOk = selectedCategory == ShapeBrowserCategory.ALL ||
+                ExtendedVectorShapes.categoryForPreset(preset) == selectedCategory
+            val qOk = q.isEmpty() || preset.label.contains(q, ignoreCase = true)
+            catOk && qOk
+        }
+        if (selectedCategory == ShapeBrowserCategory.ALL || selectedCategory == ShapeBrowserCategory.BASIC) {
+            coreList.forEach { list.add(ShapeBrowserEntry.CorePreset(it)) }
+            extList.forEach { list.add(ShapeBrowserEntry.Extended(it)) }
+        } else {
+            extList.forEach { list.add(ShapeBrowserEntry.Extended(it)) }
+            coreList.forEach { list.add(ShapeBrowserEntry.CorePreset(it)) }
+        }
+        list
+    }
 
     Column(
         modifier = Modifier.fillMaxSize(),
-        verticalArrangement = Arrangement.SpaceBetween
+        verticalArrangement = Arrangement.spacedBy(7.dp)
     ) {
-        HorizontalPager(
-            state = pagerState,
+        // 1. Compact Quick Search Bar
+        Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .weight(1f)
-                .testTag("shape_picker_pager")
-        ) { pageIdx ->
-            val pageItems = pages[pageIdx]
-            Column(
-                modifier = Modifier.fillMaxSize(),
-                verticalArrangement = Arrangement.SpaceEvenly
-            ) {
-                for (rowIdx in 0 until 3) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        for (colIdx in 0 until 7) {
-                            val itemIdx = rowIdx * 7 + colIdx
-                            val preset = pageItems.getOrNull(itemIdx)
-                            if (preset != null) {
-                                Box(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .aspectRatio(1f)
-                                        .heightIn(min = 42.dp)
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .background(AddSheetTileBg)
-                                        .clickable { onSelectShape(preset) }
-                                        .padding(6.dp)
-                                        .testTag("add_shape_${preset.name}"),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    VectorShapeGlyph(
-                                        preset = preset,
-                                        color = ShapeGlyphGray,
-                                        modifier = Modifier.fillMaxSize()
-                                    )
-                                }
-                            } else {
-                                Spacer(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .aspectRatio(1f)
-                                )
-                            }
-                        }
-                    }
+                .height(36.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(AddSheetTileBg)
+                .border(1.dp, StudioOutlineSubtle, RoundedCornerShape(10.dp))
+                .padding(horizontal = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Outlined.Search,
+                contentDescription = "Search shapes",
+                tint = StudioTextSecondary,
+                modifier = Modifier.size(16.dp)
+            )
+            Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                if (searchQuery.isEmpty()) {
+                    Text(
+                        text = "Search shapes (${filteredEntries.size})...",
+                        style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.5.sp),
+                        color = StudioTextSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                BasicTextField(
+                    value = searchQuery,
+                    onValueChange = { searchQuery = it },
+                    singleLine = true,
+                    textStyle = MaterialTheme.typography.bodySmall.copy(
+                        fontSize = 12.sp,
+                        color = StudioTextPrimary
+                    ),
+                    cursorBrush = SolidColor(EmeraldAccent),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("shape_browser_search")
+                )
+            }
+            if (searchQuery.isNotEmpty()) {
+                Icon(
+                    imageVector = Icons.Filled.Close,
+                    contentDescription = "Clear search",
+                    tint = StudioTextSecondary,
+                    modifier = Modifier
+                        .size(16.dp)
+                        .clickable { searchQuery = "" }
+                )
+            }
+        }
+
+        // 2. Category Filter Tabs
+        LazyRow(
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("shape_browser_category_row")
+        ) {
+            items(ShapeBrowserCategory.entries, key = { it.name }) { cat ->
+                val active = selectedCategory == cat
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(if (active) EmeraldAccentContainer else AddSheetTileBg)
+                        .border(
+                            1.dp,
+                            if (active) EmeraldAccent else StudioOutlineSubtle,
+                            RoundedCornerShape(8.dp)
+                        )
+                        .clickable { selectedCategory = cat }
+                        .padding(horizontal = 9.dp, vertical = 5.dp)
+                        .testTag("shape_cat_${cat.name}"),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = cat.label,
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontSize = 10.sp,
+                            fontWeight = if (active) FontWeight.Bold else FontWeight.Medium
+                        ),
+                        color = if (active) EmeraldAccent else StudioTextSecondary,
+                        maxLines = 1
+                    )
                 }
             }
         }
 
-        // Bottom Pagination Indicator Dots
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(top = 8.dp, bottom = 2.dp),
-            horizontalArrangement = Arrangement.Center,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            repeat(pages.size) { i ->
-                val isCurrent = pagerState.currentPage == i
-                Box(
-                    modifier = Modifier
-                        .padding(horizontal = 4.dp)
-                        .size(width = if (isCurrent) 18.dp else 7.dp, height = 7.dp)
-                        .clip(CircleShape)
-                        .background(if (isCurrent) EmeraldAccent else StudioOutline)
+        // 3. Dark Vector Thumbnail Grid
+        if (filteredEntries.isEmpty()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "No matching shapes found",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = StudioTextSecondary
                 )
             }
+        } else {
+            LazyVerticalGrid(
+                columns = GridCells.Fixed(4),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .testTag("shape_picker_grid")
+            ) {
+                items(filteredEntries, key = { it.key }) { entry ->
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(AddSheetTileBg)
+                            .border(1.dp, StudioOutlineSubtle.copy(alpha = 0.6f), RoundedCornerShape(10.dp))
+                            .clickable {
+                                when (entry) {
+                                    is ShapeBrowserEntry.CorePreset -> onSelectPreset(entry.preset)
+                                    is ShapeBrowserEntry.Extended -> onSelectExtended(entry.spec.id)
+                                }
+                            }
+                            .padding(horizontal = 4.dp, vertical = 6.dp)
+                            .testTag(
+                                when (entry) {
+                                    is ShapeBrowserEntry.CorePreset -> "add_shape_${entry.preset.name}"
+                                    is ShapeBrowserEntry.Extended -> "add_ext_shape_${entry.spec.id}"
+                                }
+                            )
+                    ) {
+                        Box(
+                            modifier = Modifier.size(34.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            when (entry) {
+                                is ShapeBrowserEntry.CorePreset -> {
+                                    VectorShapeGlyph(
+                                        preset = entry.preset,
+                                        color = ShapeGlyphGray,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                }
+                                is ShapeBrowserEntry.Extended -> {
+                                    ExtendedVectorShapeGlyph(
+                                        shapeId = entry.spec.id,
+                                        color = ShapeGlyphGray,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                }
+                            }
+                        }
+                        Spacer(Modifier.height(3.dp))
+                        Text(
+                            text = entry.label,
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontSize = 8.5.sp,
+                                lineHeight = 10.sp
+                            ),
+                            color = StudioTextSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            textAlign = TextAlign.Center
+                        )
+                    }
+                }
+            }
         }
+    }
+}
+
+/**
+ * Draws a crisp cached vector thumbnail for any of the 96 [ExtendedVectorShapes] directly on Canvas.
+ */
+@Composable
+fun ExtendedVectorShapeGlyph(
+    shapeId: String,
+    color: Color,
+    modifier: Modifier = Modifier
+) {
+    Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+        if (w < 1f || h < 1f) return@Canvas
+        val path = ExtendedVectorShapes.getCachedComposePath(shapeId, w, h, 0f)
+        drawPath(path = path, color = color, style = Fill)
     }
 }
 

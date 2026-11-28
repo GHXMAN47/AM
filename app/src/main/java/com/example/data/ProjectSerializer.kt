@@ -142,6 +142,7 @@ object ProjectSerializer {
         put("strokeShadowGlow", encodeStrokeShadowGlow(l.strokeShadowGlow))
         put("blendMode", l.blendMode.name)
         put("shapePreset", l.shapePreset.name)
+        if (l.extendedShapeId != null) put("extendedShapeId", l.extendedShapeId)
         put("cornerRadius", l.cornerRadius.toDouble())
         put("groupMaskMode", l.groupMaskMode.name)
         put("is3D", l.is3D)
@@ -509,6 +510,7 @@ object ProjectSerializer {
             strokeShadowGlow = decodeStrokeShadowGlow(o.optJSONObject("strokeShadowGlow")),
             blendMode = enumOrDefault(o.optString("blendMode"), LayerBlendMode.NORMAL),
             shapePreset = enumOrDefault(o.optString("shapePreset"), ShapePreset.ROUNDED_RECT),
+            extendedShapeId = o.optString("extendedShapeId", "").ifEmpty { null },
             cornerRadius = o.optDouble("cornerRadius", 28.0).toFloat(),
             vectorData = vd,
             textData = td,

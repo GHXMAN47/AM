@@ -609,6 +609,7 @@ fun EditorWorkspaceScreen(
             elements = state.elements,
             onDismiss = { viewModel.setShowAddLayerSheet(false) },
             onAddShape = { viewModel.addShapeLayer(it) },
+            onAddExtendedShape = { viewModel.addExtendedShapeLayer(it) },
             onSelectDeviceMedia = { uri, isVid ->
                 viewModel.setShowAddLayerSheet(false)
                 viewModel.addMediaLayer(uri, isVideo = isVid)

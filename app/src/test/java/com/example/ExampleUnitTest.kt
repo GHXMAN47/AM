@@ -514,9 +514,13 @@ class ExampleUnitTest {
 
   @Test
   fun twixtorTool_removedFromEffects_and_scalesDurationAndSmoothFlag() {
-    // 1. Completely removed from Effects catalog (id and name)
+    // 1. Legacy ae_twixtor stub remains removed from Effects catalog (only the dedicated Other Pro Twixtor AE spec may exist)
     assertNull(EffectCatalog.allEffects.firstOrNull { it.id == "ae_twixtor" })
-    assertNull(EffectCatalog.allEffects.firstOrNull { it.name.contains("Twixtor", ignoreCase = true) })
+    assertTrue(
+      EffectCatalog.allEffects
+        .filter { it.name.contains("Twixtor", ignoreCase = true) }
+        .all { it.id == EffectCatalog.ID_OTHER_TWIXTOR_AE }
+    )
 
     // 2. Smooth defaults to ON on MediaLayerData
     val defaultMd = com.example.model.MediaLayerData()
@@ -2842,18 +2846,20 @@ class ExampleUnitTest {
     assertEquals(42, registry.byCategory(com.example.model.EffectCategory.BLUR).size)
     assertEquals(81, registry.byCategory(com.example.model.EffectCategory.DISTORTION_WARP).size)
     assertEquals(116, registry.byCategory(com.example.model.EffectCategory.PROCEDURAL).size)
+    assertEquals(66, registry.byCategory(com.example.model.EffectCategory.THREE_D).size)
     assertEquals(17, registry.byCategory(com.example.model.EffectCategory.MOVE_TRANSFORM).size)
     assertEquals(8, registry.byCategory(com.example.model.EffectCategory.REPEAT).size)
     assertEquals(32, registry.byCategory(com.example.model.EffectCategory.MATTE_MASK_KEY).size)
     assertEquals(9, registry.byCategory(com.example.model.EffectCategory.OPACITY_VISIBILITY).size)
     assertEquals(15, registry.byCategory(com.example.model.EffectCategory.TEXT).size)
-    assertEquals(590, registry.allEffects.size)
+    assertEquals(76, registry.byCategory(com.example.model.EffectCategory.OTHER).size)
+    assertEquals(732, registry.allEffects.size)
 
     // Integrity check: every registered effect MUST have an active renderer and valid defaults (zero stubs)
     val report = com.example.engine.effects.EffectPipelineDispatcher.verifyRegistryIntegrity()
     assertTrue("Registry integrity failed: ${report.errors}", report.isValid)
     assertEquals(14, report.totalModules)
-    assertEquals(590, report.totalEffects)
+    assertEquals(732, report.totalEffects)
   }
 
   @Test
@@ -3208,6 +3214,85 @@ class ExampleUnitTest {
     assertTrue(registry.searchGlobal("dust wipe").any { it.id == EffectCatalog.ID_MMK_DUST_WIPE })
     assertTrue(registry.searchGlobal("timecode").any { it.id == EffectCatalog.ID_TXT_STD_TIMECODE })
     assertTrue(registry.searchGlobal("text animator").any { it.id == EffectCatalog.ID_TXT_ANIMATOR })
+  }
+
+  @Test
+  fun batch16_threeD66Effects_verifiedSpecsDefaultsAndGlobalSearch() {
+    val registry = com.example.model.effects.EffectRegistry
+    assertEquals(46, com.example.model.effects.ThreeDProEffects.specs.size)
+    assertEquals(20, com.example.model.effects.ThreeDStandardEffects.specs.size)
+    assertEquals(66, registry.byCategory(com.example.model.EffectCategory.THREE_D).size)
+    assertNull(com.example.model.effects.ThreeDEffectsModule.upcomingBatchNote)
+
+    // Exact verified 3D City defaults & 3 groups
+    val citySpec = registry.findById(EffectCatalog.ID_3D_CITY)!!
+    assertEquals(listOf("Time", "Camera", "Layer in Scene"), citySpec.groups.map { it.title })
+    val cityInst = citySpec.createInstance()
+    assertEquals(0.0f, cityInst.eval("time", 0L), 1e-4f)
+    assertEquals(13.0f, cityInst.eval("camX", 0L), 1e-4f)
+    assertEquals(2.0f, cityInst.eval("camY", 0L), 1e-4f)
+    assertEquals(-3.5f, cityInst.eval("camZ", 0L), 1e-4f)
+    assertFalse(cityInst.evalBool("autoRotate360", 0L))
+    assertEquals(30.0f, cityInst.eval("rotateSpeed", 0L), 1e-4f)
+    assertTrue(cityInst.evalBool("placeLayer", 0L))
+    assertEquals(0.02f, cityInst.eval("objPosY", 0L), 1e-4f)
+    assertEquals(0.64f, cityInst.eval("objWidth", 0L), 1e-4f)
+    assertEquals(0.36f, cityInst.eval("objHeight", 0L), 1e-4f)
+    assertEquals(100.0f, cityInst.eval("objOpacity", 0L), 1e-4f)
+
+    // Specialized Standard 3D exact defaults
+    val flipInst = registry.findById(EffectCatalog.ID_3D_STD_FLIP_LAYER)!!.createInstance()
+    assertTrue(flipInst.evalBool("perspective", 0L))
+    assertEquals(30.0f, flipInst.eval("shading", 0L), 1e-4f)
+
+    val curlInst = registry.findById(EffectCatalog.ID_3D_STD_PAGE_CURL)!!.createInstance()
+    assertEquals(45.0f, curlInst.eval("angle", 0L), 1e-4f)
+    assertEquals(0.20f, curlInst.eval("radius", 0L), 1e-4f)
+    assertEquals(85.0f, curlInst.eval("backsideOpacity", 0L), 1e-4f)
+
+    val extrudeInst = registry.findById(EffectCatalog.ID_3D_STD_RASTER_EXTRUDE)!!.createInstance()
+    assertEquals(20.0f, extrudeInst.eval("depth", 0L), 1e-4f)
+    assertEquals(16.0f, extrudeInst.eval("quality", 0L), 1e-4f)
+
+    val spherizeInst = registry.findById(EffectCatalog.ID_3D_STD_SPHERIZE)!!.createInstance()
+    assertEquals(0.50f, spherizeInst.eval("strength", 0L), 1e-4f)
+    assertEquals(25.0f, spherizeInst.eval("lighting", 0L), 1e-4f)
+
+    val tunnelInst = registry.findById(EffectCatalog.ID_3D_STD_TUNNEL)!!.createInstance()
+    assertEquals(2.0f, tunnelInst.eval("tileRepeat", 0L), 1e-4f)
+    assertEquals(40.0f, tunnelInst.eval("fogStrength", 0L), 1e-4f)
+
+    // Global instant search hits across 3D Pro & Standard
+    assertTrue(registry.searchGlobal("3d city").any { it.id == EffectCatalog.ID_3D_CITY })
+    assertTrue(registry.searchGlobal("anvil").any { it.id == EffectCatalog.ID_3D_ANVIL })
+    assertTrue(registry.searchGlobal("page curl").any { it.id == EffectCatalog.ID_3D_STD_PAGE_CURL })
+    assertTrue(registry.searchGlobal("raster extrude").any { it.id == EffectCatalog.ID_3D_STD_RASTER_EXTRUDE })
+    assertTrue(registry.searchGlobal("three-axis cross").any { it.id == EffectCatalog.ID_3D_STD_THREE_AXIS_CROSS })
+  }
+
+  @Test
+  fun extendedVectorShapes96Pack_uniqueIdsCategoriesSearchAndSerialization() {
+    val all = com.example.model.ExtendedVectorShapes.allShapes
+    assertEquals(96, all.size)
+    assertEquals(96, all.map { it.id }.toSet().size)
+
+    // Verify exact group counts (12 + 16 + 13 + 8 + 16 + 16 + 15 = 96)
+    assertEquals(12, all.count { it.group == "Geometric & Classic" })
+    assertEquals(16, all.count { it.group == "Tech & HUD Panels" })
+    assertEquals(13, all.count { it.group == "Corner Tiles & Frames" })
+    assertEquals(8, all.count { it.group == "Brutal & Editorial Panels" })
+    assertEquals(16, all.count { it.group == "Arrows & Chevrons" })
+    assertEquals(16, all.count { it.group == "Symbols, Badges & Nature" })
+    assertEquals(15, all.count { it.group == "UI, Icons & Reticles" })
+
+    // Verify all 7 browser categories return shapes and search works cleanly
+    for (cat in com.example.model.ShapeBrowserCategory.entries) {
+      assertTrue("Category ${cat.label} must contain shapes", com.example.model.ExtendedVectorShapes.byCategory(cat).isNotEmpty())
+    }
+    assertTrue(com.example.model.ExtendedVectorShapes.search("tech panel").size == 14)
+    assertTrue(com.example.model.ExtendedVectorShapes.search("crosshair").any { it.id == "crosshair_plus" })
+    assertTrue(com.example.model.ExtendedVectorShapes.search("simcard").size == 2)
+    assertTrue(com.example.model.ExtendedVectorShapes.search("notch nav bar").any { it.id == "notch_nav_bar" })
   }
 }
 

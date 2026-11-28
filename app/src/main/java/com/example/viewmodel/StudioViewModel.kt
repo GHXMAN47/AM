@@ -1331,6 +1331,22 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             startTimeMs = start,
             endTimeMs = start + 4000L,
             shapePreset = preset,
+            extendedShapeId = null,
+            fillStyle = FillStyle(primaryColor = AnimatedColorProperty(0xFF8B5CF6))
+        )
+        insertLayer(layer)
+    }
+
+    fun addExtendedShapeLayer(shapeId: String) {
+        val spec = com.example.model.ExtendedVectorShapes.findById(shapeId) ?: return
+        val start = _uiState.value.playheadMs.coerceAtLeast(0L)
+        val layer = LayerNode(
+            name = spec.label,
+            type = LayerType.SHAPE,
+            startTimeMs = start,
+            endTimeMs = start + 4000L,
+            shapePreset = ShapePreset.RECTANGLE,
+            extendedShapeId = spec.id,
             fillStyle = FillStyle(primaryColor = AnimatedColorProperty(0xFF8B5CF6))
         )
         insertLayer(layer)
