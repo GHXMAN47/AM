@@ -16,6 +16,7 @@ import android.provider.OpenableColumns
 import android.util.LruCache
 import com.example.engine.SequentialVideoDecoder
 import com.example.engine.TwixtorOpticalFlow
+import com.example.model.TwixtorInterpMode
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
 import kotlin.math.floor
@@ -231,11 +232,12 @@ class MediaCache(private val context: Context) {
         maxDim: Int,
         isExport: Boolean,
         frameInterp: Int = 2,
-        motionSensitivity: Float = 0.80f,
+        motionSensitivity: Float = 0.70f,
         contrastEdgePrep: Boolean = false,
         motionBlurEnabled: Boolean = true,
-        motionBlurAmount: Float = 0.50f,
-        speedRatio: Float = 0.50f
+        motionBlurAmount: Float = 0.35f,
+        speedRatio: Float = 0.50f,
+        interpMode: TwixtorInterpMode = TwixtorInterpMode.OPTICAL_FLOW
     ): Bitmap? {
         if (uriString.isBlank()) return null
         val clampedMax = maxDim.coerceIn(240, if (isExport) 3840 else 1920)
@@ -276,12 +278,13 @@ class MediaCache(private val context: Context) {
                         fallbackFrameDurUs = decoder.frameDurationUs
                     )
 
-                    if (alpha <= 0.0005f && !motionBlurEnabled) {
+                    val needBlurPass = motionBlurEnabled && motionBlurAmount > 0.02f && interpMode != TwixtorInterpMode.FRAME_BLEND
+                    if (alpha <= 0.0005f && !needBlurPass) {
                         return@withBracketingSlots SequentialVideoDecoder.copyPixelsToPooledBitmap(
                             slotA.pixels, slotA.width, slotA.height
                         )
                     }
-                    if (alpha >= 0.9995f && !motionBlurEnabled) {
+                    if (alpha >= 0.9995f && !needBlurPass) {
                         return@withBracketingSlots SequentialVideoDecoder.copyPixelsToPooledBitmap(
                             validB.pixels, validB.width, validB.height
                         )
@@ -300,7 +303,8 @@ class MediaCache(private val context: Context) {
                         motionBlurEnabled = motionBlurEnabled,
                         motionBlurAmount = motionBlurAmount,
                         speedRatio = speedRatio,
-                        isProxyPreview = !isExport
+                        isProxyPreview = !isExport,
+                        interpMode = interpMode
                     )
                 }
             }.getOrNull()
@@ -359,7 +363,8 @@ class MediaCache(private val context: Context) {
                     motionBlurEnabled = motionBlurEnabled,
                     motionBlurAmount = motionBlurAmount,
                     speedRatio = speedRatio,
-                    fastDraft = !isExport
+                    fastDraft = !isExport,
+                    interpMode = interpMode
                 )
             }.getOrNull()
             return out ?: bmpA

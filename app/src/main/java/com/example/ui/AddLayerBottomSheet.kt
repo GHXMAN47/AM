@@ -111,10 +111,12 @@ fun AddLayerModalSheet(
     onInsertElement: (SavedElementItem) -> Unit,
     onInsertTemplate: (Int) -> Unit = {},
     onUseCloudVaultClip: (File, CloudClipItem) -> Unit = { _, _ -> },
-    onShowCloudMessage: (String) -> Unit = {}
+    onShowCloudMessage: (String) -> Unit = {},
+    onInsertBuiltInSfx: (com.example.engine.BuiltInSfxItem, File) -> Unit = { _, _ -> }
 ) {
     var activeCategory by remember { mutableStateOf(AddLayerCategory.SHAPE) }
     var mediaSourceCloudVault by remember { mutableStateOf(false) }
+    var audioSourceBuiltInSfx by remember { mutableStateOf(false) }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     ModalBottomSheet(
@@ -301,10 +303,85 @@ fun AddLayerModalSheet(
                         }
 
                         AddLayerCategory.AUDIO -> {
-                            InAppAudioBrowser(
-                                onSelectAudio = { uri -> onSelectDeviceAudio(uri) },
-                                onFallbackBrowseFiles = onPickAudio
-                            )
+                            Column(
+                                modifier = Modifier.fillMaxSize(),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                // Device Audio | Built-in SFX segmented pill switcher
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(34.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(AddSheetSidebarBg)
+                                        .border(1.dp, StudioOutlineSubtle, RoundedCornerShape(10.dp))
+                                        .padding(3.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .fillMaxHeight()
+                                            .clip(RoundedCornerShape(7.dp))
+                                            .background(if (!audioSourceBuiltInSfx) EmeraldAccentContainer else Color.Transparent)
+                                            .clickable { audioSourceBuiltInSfx = false }
+                                            .testTag("add_audio_tab_device"),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = "Device Audio",
+                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                fontWeight = if (!audioSourceBuiltInSfx) FontWeight.Bold else FontWeight.Medium
+                                            ),
+                                            color = if (!audioSourceBuiltInSfx) EmeraldAccent else StudioTextSecondary
+                                        )
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .fillMaxHeight()
+                                            .clip(RoundedCornerShape(7.dp))
+                                            .background(if (audioSourceBuiltInSfx) EmeraldAccentContainer else Color.Transparent)
+                                            .clickable { audioSourceBuiltInSfx = true }
+                                            .testTag("add_audio_tab_sfx"),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Outlined.GraphicEq,
+                                                contentDescription = null,
+                                                tint = if (audioSourceBuiltInSfx) EmeraldAccent else StudioTextSecondary,
+                                                modifier = Modifier.size(13.dp)
+                                            )
+                                            Text(
+                                                text = "SFX Library",
+                                                style = MaterialTheme.typography.labelSmall.copy(
+                                                    fontWeight = if (audioSourceBuiltInSfx) FontWeight.Bold else FontWeight.Medium
+                                                ),
+                                                color = if (audioSourceBuiltInSfx) EmeraldAccent else StudioTextSecondary
+                                            )
+                                        }
+                                    }
+                                }
+
+                                Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                                    if (audioSourceBuiltInSfx) {
+                                        BuiltInSfxBrowserPanel(
+                                            onInsertSfx = { item, wavFile ->
+                                                onInsertBuiltInSfx(item, wavFile)
+                                            }
+                                        )
+                                    } else {
+                                        InAppAudioBrowser(
+                                            onSelectAudio = { uri -> onSelectDeviceAudio(uri) },
+                                            onFallbackBrowseFiles = onPickAudio
+                                        )
+                                    }
+                                }
+                            }
                         }
 
                         AddLayerCategory.OBJECT_ELEMENT -> {

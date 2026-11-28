@@ -1,6 +1,8 @@
 package com.example.engine.effects
 
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Paint
 import com.example.engine.ExportBufferPool
 import com.example.engine.effects.ColorAndLightMath.clamp01
 import com.example.engine.effects.ColorAndLightMath.clamp255
@@ -136,10 +138,36 @@ object BlurStandardRenderer {
         return ExportBufferPool.obtainBitmap(w, h).apply { setPixels(outPx, 0, w, 0, 0, w, h) }
     }
 
-    // 3. Directional Blur
+    // 3. Directional Blur (with clean 12-pass ±60dp 90° vertical motion streak for One-Word Vertical Blur Hue)
     private fun renderDirectionalBlur(src: Bitmap, fx: EffectInstance, ctx: EffectRenderContext): Bitmap {
         val t = ctx.timeMs
         val strength = p(fx, "strength", t, 0.15f).coerceIn(0f, 3f)
+        if (fx.extraData["presetProfile"] == "one_word_vertical_blur_hue") {
+            if (strength < 0.005f) return src
+            val maxSpanPx = (60f * strength * ctx.scaleToProject).coerceIn(0f, src.height * 0.48f)
+            if (maxSpanPx < 0.6f) return src
+
+            // 12 vertically offset alpha-blended passes spanning [-maxSpanPx, +maxSpanPx]
+            val passCount = 12
+            val out = ExportBufferPool.obtainBitmap(src.width, src.height, clearTransparent = true)
+            val canvas = Canvas(out)
+            val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+            for (k in 0 until passCount) {
+                val u = (k.toFloat() / (passCount - 1f)) * 2f - 1f // -1f .. +1f
+                val offsetY = u * maxSpanPx
+                // Center-weighted smooth vertical streak alpha profile (clean, luminous, zero dark fringing)
+                val centerWeight = 1f - 0.58f * abs(u)
+                val passAlpha = (255f * (0.24f * centerWeight)).roundToInt().coerceIn(14, 110)
+                paint.alpha = passAlpha
+                canvas.drawBitmap(src, 0f, offsetY, paint)
+            }
+            // Crisp core anchor pass at subtle weight when strength is moderate so letters resolve sharply
+            val coreWeight = ((1f - strength) * 0.65f + 0.18f).coerceIn(0.18f, 0.85f)
+            paint.alpha = (255f * coreWeight).roundToInt().coerceIn(24, 230)
+            canvas.drawBitmap(src, 0f, 0f, paint)
+            return out
+        }
+
         val ang = degToRad(p(fx, "angle", t, 0f))
         val dist = strength * min(src.width, src.height) * 0.22f
         if (dist < 0.4f) return src

@@ -305,6 +305,16 @@ data class LightLayerData(
     val falloffDistance: Float = 1600f
 )
 
+enum class TwixtorInterpMode(
+    val label: String,
+    val shortLabel: String,
+    val code: Int
+) {
+    OPTICAL_FLOW("Optical Flow (Twixtor)", "Optical Flow", 2),
+    MOTION_WEIGHTED("Motion Weighted", "Motion Wtd", 3),
+    FRAME_BLEND("Frame Blend", "Frame Blend", 1)
+}
+
 data class MediaLayerData(
     val uriString: String = "",
     val displayName: String = "",
@@ -312,18 +322,20 @@ data class MediaLayerData(
     val mediaDurationMs: Long = 5000L,
     val volume: Float = 1f,
     val waveformSamples: List<Float> = emptyList(),
-    // Video Speed, Twixtor Optical-Flow Smoothness, AE Directional Motion Blur, Velocity Ramp, Time Remapping, Reverse & Freeze Frame
-    val speed: Float = 1f, // 0.1f..4.0f (or up to 10.0f) constant clip speed
-    val twixtorSmooth: Boolean = true, // ON = bidirectional pyramid optical-flow interpolation, OFF = raw frame-nearest timing
+    // Video Speed, Twixtor Pro Optical-Flow Smoothness, Interp Mode, Sensitivity, Directional Motion Blur, Velocity Ramp, Time Remapping, Reverse & Freeze Frame
+    val speed: Float = 1f, // 0.05f..4.0f (or up to 10.0f) constant clip speed
+    val twixtorSmooth: Boolean = true, // ON = bidirectional optical-flow interpolation, OFF = raw frame-nearest timing
+    val twixtorInterpMode: TwixtorInterpMode = TwixtorInterpMode.OPTICAL_FLOW,
+    val twixtorMotionSensitivity: Float = 0.70f, // 0.0f..1.0f (0%..100%, default 70%) optical-flow warp responsiveness
     val twixtorMotionBlur: Boolean = true, // ON = AE-style directional motion blur along optical-flow vectors
-    val twixtorMotionBlurAmount: Float = 0.50f, // 0.0f..1.0f directional motion blur intensity
+    val twixtorMotionBlurAmount: Float = 0.35f, // 0.0f..1.0f (default 0.35) directional motion blur compensation
     val reverse: Boolean = false,
     val muteAudio: Boolean = false,
     val preservePitch: Boolean = true,
     val audioFadeInMs: Long = 0L,
     val audioFadeOutMs: Long = 0L,
     val useVelocityCurve: Boolean = false,
-    val velocityCurve: AnimatedProperty = AnimatedProperty(100f), // 10%..1000% speed ramp curve
+    val velocityCurve: AnimatedProperty = AnimatedProperty(100f), // 5%..400% (up to 1000%) speed ramp curve
     val timeRemapEnabled: Boolean = false,
     val timeRemapMs: AnimatedProperty = AnimatedProperty(0f), // Keyframeable source timestamp in ms
     val freezeFrameTimeMs: Long? = null, // When non-null, holds this exact source timestamp as still freeze frame
@@ -336,7 +348,9 @@ data class MediaLayerData(
     val cropBottom: Float = 0f, // 0f..0.45f
     // Offline AI Tools Suite (Phase 1: AI Auto Cutout & Topaz AI Enhancer)
     val aiCutout: AiCutoutConfig = AiCutoutConfig(),
-    val topazAi: TopazAiConfig = TopazAiConfig()
+    val topazAi: TopazAiConfig = TopazAiConfig(),
+    // Non-destructive per-layer Audio DSP FX (Noise Gate, Filters, 3-Band EQ, Bass Boost, Reverb/Echo, Pitch, Limiter)
+    val audioFx: com.example.engine.AudioFxConfig = com.example.engine.AudioFxConfig()
 )
 
 data class Bookmark(
@@ -425,7 +439,9 @@ data class Project(
     val layers: List<LayerNode> = emptyList(),
     val createdAt: Long = System.currentTimeMillis(),
     val updatedAt: Long = System.currentTimeMillis(),
-    val thumbnailPath: String? = null
+    val thumbnailPath: String? = null,
+    val ownerAccountId: String? = null,
+    val ownerUsername: String? = null
 ) {
     val width: Int get() = aspectRatio.resolveDimensions(resolution).first
     val height: Int get() = aspectRatio.resolveDimensions(resolution).second

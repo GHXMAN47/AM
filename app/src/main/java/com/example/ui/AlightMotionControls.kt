@@ -429,6 +429,7 @@ fun AlightMotionLayerActionGrid(
 
     val contextLabel = when (layer.type) {
         LayerType.VIDEO -> "Speed &\nEdit"
+        LayerType.AUDIO -> "Audio\nFX"
         LayerType.CAMERA -> "3D\nCamera"
         LayerType.LIGHT -> "3D\nLight"
         LayerType.NULL_ADJUSTMENT -> "3D Null\nRig"
@@ -439,6 +440,7 @@ fun AlightMotionLayerActionGrid(
     }
     val contextIcon = when (layer.type) {
         LayerType.VIDEO -> Icons.Outlined.Speed
+        LayerType.AUDIO -> Icons.Outlined.GraphicEq
         LayerType.CAMERA -> Icons.Outlined.Videocam
         LayerType.LIGHT -> Icons.Outlined.WbSunny
         LayerType.NULL_ADJUSTMENT -> Icons.Outlined.ControlCamera
@@ -499,6 +501,16 @@ fun AlightMotionLayerActionGrid(
                         active = layer.is3D,
                         onClick = { viewModel.toggleLayer3D(layer.id) },
                         testTag = "am_grid_toggle_3d"
+                    )
+                }
+                if (layer.type == LayerType.AUDIO || layer.type == LayerType.VIDEO) {
+                    val audioFxOn = layer.mediaData?.audioFx?.hasActiveDsp() == true
+                    AmCompactPillToggle(
+                        label = "Audio FX",
+                        icon = Icons.Outlined.GraphicEq,
+                        active = audioFxOn,
+                        onClick = { viewModel.setInspectorTab(InspectorTab.AUDIO_FX) },
+                        testTag = "am_grid_open_audio_fx"
                     )
                 }
                 if (layer.type != LayerType.AUDIO && layer.type != LayerType.LIGHT && layer.type != LayerType.NULL_ADJUSTMENT) {
@@ -611,10 +623,10 @@ fun AlightMotionLayerActionGrid(
                 label = contextLabel,
                 icon = contextIcon,
                 onClick = {
-                    if (layer.type == LayerType.GROUP && state.editingGroupId == null) {
-                        viewModel.enterEditGroup(layer.id)
-                    } else {
-                        viewModel.setInspectorTab(InspectorTab.CONTENT)
+                    when {
+                        layer.type == LayerType.GROUP && state.editingGroupId == null -> viewModel.enterEditGroup(layer.id)
+                        layer.type == LayerType.AUDIO -> viewModel.setInspectorTab(InspectorTab.AUDIO_FX)
+                        else -> viewModel.setInspectorTab(InspectorTab.CONTENT)
                     }
                 },
                 modifier = Modifier.weight(1f).testTag("inspector_tab_CONTENT")

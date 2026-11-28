@@ -68,6 +68,7 @@ private val HOME_SECTIONS: List<HomeSectionSpec> = listOf(
 fun DarkStudioTopBar(
     darkVariant: Int,
     isCloudVaultActive: Boolean = false,
+    signedInUsername: String? = null,
     onOpenDrawer: () -> Unit,
     onToggleTheme: () -> Unit,
     onOpenFeedback: () -> Unit,
@@ -125,14 +126,14 @@ fun DarkStudioTopBar(
                     IconButton(
                         onClick = onOpenFeedback,
                         modifier = Modifier
-                            .size(40.dp)
+                            .size(48.dp)
                             .testTag("top_bar_feedback")
                     ) {
                         Icon(
                             imageVector = Icons.Outlined.Feedback,
                             contentDescription = "Send feedback",
-                            tint = StudioTextSecondary,
-                            modifier = Modifier.size(19.dp)
+                            tint = StudioTextPrimary,
+                            modifier = Modifier.size(20.dp)
                         )
                     }
                 }
@@ -221,23 +222,33 @@ fun DarkStudioTopBar(
                     IconButton(
                         onClick = onOpenProfile,
                         modifier = Modifier
-                            .size(42.dp)
+                            .size(48.dp)
                             .testTag("top_bar_profile")
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(28.dp)
+                                .size(30.dp)
                                 .clip(CircleShape)
-                                .background(EmeraldAccentContainer)
-                                .border(1.dp, EmeraldAccent.copy(alpha = 0.6f), CircleShape),
+                                .background(
+                                    if (!signedInUsername.isNullOrBlank()) EmeraldAccent else EmeraldAccentContainer
+                                )
+                                .border(1.dp, EmeraldAccent.copy(alpha = 0.75f), CircleShape),
                             contentAlignment = Alignment.Center
                         ) {
-                            Icon(
-                                imageVector = Icons.Filled.Person,
-                                contentDescription = "Workspace profile",
-                                tint = EmeraldAccent,
-                                modifier = Modifier.size(16.dp)
-                            )
+                            if (!signedInUsername.isNullOrBlank()) {
+                                Text(
+                                    text = signedInUsername.take(1).uppercase(),
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.ExtraBold),
+                                    color = StudioBackground
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Filled.Person,
+                                    contentDescription = "Account and profile",
+                                    tint = EmeraldAccent,
+                                    modifier = Modifier.size(17.dp)
+                                )
+                            }
                         }
                     }
                 }

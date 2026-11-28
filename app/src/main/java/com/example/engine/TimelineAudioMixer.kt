@@ -7,6 +7,7 @@ import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMuxer
 import android.net.Uri
+import com.example.model.AnimatedProperty
 import com.example.model.LayerNode
 import com.example.model.LayerType
 import com.example.model.Project
@@ -49,7 +50,11 @@ object TimelineAudioMixer {
         val volume: Float,
         val fadeInMs: Long,
         val fadeOutMs: Long,
-        val speed: Float
+        val speed: Float,
+        val audioFx: AudioFxConfig = AudioFxConfig(),
+        val useVelocityCurve: Boolean = false,
+        val velocityCurve: AnimatedProperty = AnimatedProperty(100f),
+        val curveBaseStartMs: Long = startTimeMs
     )
 
     data class MixedPcmBuffer(
@@ -87,7 +92,11 @@ object TimelineAudioMixer {
                         volume = md.volume.coerceIn(0f, 2f),
                         fadeInMs = md.audioFadeInMs.coerceAtLeast(0L),
                         fadeOutMs = md.audioFadeOutMs.coerceAtLeast(0L),
-                        speed = md.speed.coerceIn(0.25f, 4.0f)
+                        speed = md.speed.coerceIn(0.05f, 4.0f),
+                        audioFx = md.audioFx,
+                        useVelocityCurve = md.useVelocityCurve && md.velocityCurve.isAnimated,
+                        velocityCurve = md.velocityCurve,
+                        curveBaseStartMs = node.startTimeMs.coerceAtLeast(0L)
                     )
                 }
                 if (node.children.isNotEmpty()) {
@@ -195,6 +204,62 @@ object TimelineAudioMixer {
             durationMs = durMs,
             hasNonSilentAudio = anyNonSilent
         )
+    }
+
+    /**
+     * Renders a single timeline layer (Audio or Video) with its full [AudioFxConfig] DSP chain,
+     * speed, trim, volume, and fades into a cached 44.1kHz stereo WAV file for live timeline preview parity.
+     */
+    suspend fun renderSingleLayerProcessedWav(
+        context: Context,
+        layer: LayerNode,
+        outFile: File,
+        sampleRate: Int = DEFAULT_SAMPLE_RATE
+    ): Boolean = withContext(Dispatchers.Default) {
+        val md = layer.mediaData ?: return@withContext false
+        if (md.uriString.isBlank() || md.muteAudio) return@withContext false
+        val safeRate = sampleRate.coerceIn(22_050, 48_000)
+        val clipDurMs = (layer.endTimeMs - layer.startTimeMs).coerceIn(200L, 180_000L)
+        val totalFrames = ((clipDurMs / 1000.0) * safeRate).roundToInt().coerceAtLeast(1)
+        val trackBuf = FloatArray(totalFrames * CHANNELS)
+        val src = AudioTrackSource(
+            layerId = layer.id,
+            uriString = md.uriString,
+            startTimeMs = 0L,
+            endTimeMs = clipDurMs,
+            trimOffsetMs = md.mediaTrimOffsetMs.coerceAtLeast(0L),
+            volume = md.volume.coerceIn(0f, 2f),
+            fadeInMs = md.audioFadeInMs.coerceAtLeast(0L),
+            fadeOutMs = md.audioFadeOutMs.coerceAtLeast(0L),
+            speed = md.speed.coerceIn(0.05f, 4.0f),
+            audioFx = md.audioFx,
+            useVelocityCurve = md.useVelocityCurve && md.velocityCurve.isAnimated,
+            velocityCurve = md.velocityCurve,
+            curveBaseStartMs = layer.startTimeMs.coerceAtLeast(0L)
+        )
+        val decoded = decodeAndMixSourceIntoBuffer(
+            context = context,
+            source = src,
+            targetSampleRate = safeRate,
+            totalFrames = totalFrames,
+            floatAcc = trackBuf,
+            shortAcc = null
+        )
+        if (!decoded) return@withContext false
+        val pcm16 = ShortArray(trackBuf.size) { i -> floatToPcm16SoftLimit(trackBuf[i]) }
+        val tmp = File(outFile.parentFile, "${outFile.name}.tmp")
+        return@withContext try {
+            BuiltInSfxLibrary.writeStereoWavFile(tmp, pcm16, safeRate)
+            if (outFile.exists()) outFile.delete()
+            if (!tmp.renameTo(outFile)) {
+                tmp.copyTo(outFile, overwrite = true)
+                tmp.delete()
+            }
+            outFile.exists() && outFile.length() > 44L
+        } catch (_: Throwable) {
+            runCatching { tmp.delete() }
+            false
+        }
     }
 
     /**
@@ -501,8 +566,23 @@ object TimelineAudioMixer {
             val clipLenFrames = (clipEndFrame - clipStartFrame).coerceAtLeast(1)
             val fadeInFrames = ((source.fadeInMs / 1000.0) * targetSampleRate).roundToInt().coerceAtLeast(0)
             val fadeOutFrames = ((source.fadeOutMs / 1000.0) * targetSampleRate).roundToInt().coerceAtLeast(0)
-            val sourceDurationNeededUs = (((source.endTimeMs - source.startTimeMs) * source.speed.toDouble()) + 350.0).roundToLong() * 1000L
+            val clipSpanMs = (source.endTimeMs - source.startTimeMs).coerceAtLeast(1L)
+            val sourceDurationNeededUs = if (source.useVelocityCurve && source.velocityCurve.isAnimated) {
+                (TwixtorVideoEngine.integrateSpeedProperty(
+                    source.velocityCurve,
+                    source.curveBaseStartMs,
+                    source.curveBaseStartMs + clipSpanMs
+                ) + 450.0).roundToLong() * 1000L
+            } else {
+                ((clipSpanMs * source.speed.toDouble()) + 350.0).roundToLong() * 1000L
+            }
             val maxNeededSourcePtsUs = trimUs + sourceDurationNeededUs
+
+            // When per-track Audio DSP FX are active (and clip fits reasonably in RAM <= 90s),
+            // decode into a dedicated clip buffer so Noise Gate, Filters, EQ, Reverb/Echo, Pitch Shift & Limiter
+            // process the clean isolated track before summing into the master mix!
+            val applyTrackDsp = source.audioFx.hasActiveDsp() && clipLenFrames <= targetSampleRate * 90
+            val trackFloatBuf = if (applyTrackDsp) FloatArray(clipLenFrames * CHANNELS) else null
 
             // Fractional timeline write cursor advancing seamlessly across decoded PCM buffers
             var timelineWriteFramePos = clipStartFrame.toDouble()
@@ -570,51 +650,119 @@ object TimelineAudioMixer {
                                             val pcmShorts = ShortArray(shortCount)
                                             dup.asShortBuffer().get(pcmShorts)
 
-                                            // Ratio: how many source frames per 1 output frame
-                                            val srcStepPerOutFrame = (srcSampleRate.toDouble() / targetSampleRate.toDouble()) * source.speed.toDouble()
-                                            val outFramesForChunk = ceil(availSrcFrames / srcStepPerOutFrame).toInt().coerceAtLeast(1)
+                                            val rateRatio = srcSampleRate.toDouble() / targetSampleRate.toDouble()
+                                            if (source.useVelocityCurve && source.velocityCurve.isAnimated) {
+                                                // Continuous sample-accurate velocity integration: sourceTime = integral(speed(t) dt)
+                                                var srcPos = skipSrcFrames.toDouble()
+                                                var outCursor = timelineWriteFramePos
+                                                while (srcPos < srcFrames && outCursor < clipEndFrame) {
+                                                    val dstFrame = outCursor.toInt()
+                                                    if (dstFrame >= clipEndFrame) break
+                                                    if (dstFrame in 0 until totalFrames) {
+                                                        val f0 = srcPos.toInt().coerceIn(0, srcFrames - 1)
+                                                        val f1 = min(f0 + 1, srcFrames - 1)
+                                                        val frac = (srcPos - f0).toFloat().coerceIn(0f, 1f)
 
-                                            for (of in 0 until outFramesForChunk) {
-                                                val dstFrame = (timelineWriteFramePos + of).toInt()
-                                                if (dstFrame >= clipEndFrame) break
-                                                if (dstFrame < 0 || dstFrame >= totalFrames) continue
+                                                        val l0 = pcmShorts[f0 * srcChannels] / 32768f
+                                                        val r0 = if (srcChannels >= 2) pcmShorts[f0 * srcChannels + 1] / 32768f else l0
+                                                        val l1 = pcmShorts[f1 * srcChannels] / 32768f
+                                                        val r1 = if (srcChannels >= 2) pcmShorts[f1 * srcChannels + 1] / 32768f else l1
 
-                                                val srcPos = skipSrcFrames + of * srcStepPerOutFrame
-                                                val f0 = srcPos.toInt().coerceIn(0, srcFrames - 1)
-                                                val f1 = min(f0 + 1, srcFrames - 1)
-                                                val frac = (srcPos - f0).toFloat().coerceIn(0f, 1f)
+                                                        val sampleL = l0 + (l1 - l0) * frac
+                                                        val sampleR = r0 + (r1 - r0) * frac
 
-                                                val l0 = pcmShorts[f0 * srcChannels] / 32768f
-                                                val r0 = if (srcChannels >= 2) pcmShorts[f0 * srcChannels + 1] / 32768f else l0
-                                                val l1 = pcmShorts[f1 * srcChannels] / 32768f
-                                                val r1 = if (srcChannels >= 2) pcmShorts[f1 * srcChannels + 1] / 32768f else l1
-
-                                                val sampleL = l0 + (l1 - l0) * frac
-                                                val sampleR = r0 + (r1 - r0) * frac
-
-                                                val localFrame = dstFrame - clipStartFrame
-                                                val env = computeEnvelopeGain(
-                                                    localFrame = localFrame,
-                                                    clipLenFrames = clipLenFrames,
-                                                    fadeInFrames = fadeInFrames,
-                                                    fadeOutFrames = fadeOutFrames
-                                                )
-                                                val gain = source.volume * env
-                                                val outIdxStereo = dstFrame * CHANNELS
-                                                if (floatAcc != null) {
-                                                    floatAcc[outIdxStereo] += sampleL * gain
-                                                    floatAcc[outIdxStereo + 1] += sampleR * gain
-                                                } else if (shortAcc != null) {
-                                                    val curL = shortAcc[outIdxStereo] / 32768f
-                                                    val curR = shortAcc[outIdxStereo + 1] / 32768f
-                                                    shortAcc[outIdxStereo] = floatToPcm16SoftLimit(curL + sampleL * gain)
-                                                    shortAcc[outIdxStereo + 1] = floatToPcm16SoftLimit(curR + sampleR * gain)
+                                                        val localFrame = dstFrame - clipStartFrame
+                                                        if (trackFloatBuf != null) {
+                                                            if (localFrame in 0 until clipLenFrames) {
+                                                                val ti = localFrame * CHANNELS
+                                                                trackFloatBuf[ti] = sampleL
+                                                                trackFloatBuf[ti + 1] = sampleR
+                                                            }
+                                                        } else {
+                                                            val env = computeEnvelopeGain(
+                                                                localFrame = localFrame,
+                                                                clipLenFrames = clipLenFrames,
+                                                                fadeInFrames = fadeInFrames,
+                                                                fadeOutFrames = fadeOutFrames
+                                                            )
+                                                            val gain = source.volume * env
+                                                            val outIdxStereo = dstFrame * CHANNELS
+                                                            if (floatAcc != null) {
+                                                                floatAcc[outIdxStereo] += sampleL * gain
+                                                                floatAcc[outIdxStereo + 1] += sampleR * gain
+                                                            } else if (shortAcc != null) {
+                                                                val curL = shortAcc[outIdxStereo] / 32768f
+                                                                val curR = shortAcc[outIdxStereo + 1] / 32768f
+                                                                shortAcc[outIdxStereo] = floatToPcm16SoftLimit(curL + sampleL * gain)
+                                                                shortAcc[outIdxStereo + 1] = floatToPcm16SoftLimit(curR + sampleR * gain)
+                                                            }
+                                                        }
+                                                        if (!decodedAny && (abs(sampleL) > 0.0005f || abs(sampleR) > 0.0005f)) {
+                                                            decodedAny = true
+                                                        }
+                                                    }
+                                                    val localTimeMs = ((outCursor - clipStartFrame) * 1000.0) / targetSampleRate.toDouble()
+                                                    val instSpeed = (source.velocityCurve.evaluateAtMs(source.curveBaseStartMs + localTimeMs) / 100.0)
+                                                        .coerceIn(0.05, 4.0)
+                                                    srcPos += rateRatio * instSpeed
+                                                    outCursor += 1.0
                                                 }
-                                                if (!decodedAny && (abs(sampleL) > 0.0005f || abs(sampleR) > 0.0005f)) {
-                                                    decodedAny = true
+                                                timelineWriteFramePos = outCursor
+                                            } else {
+                                                // Ratio: how many source frames per 1 output frame
+                                                val srcStepPerOutFrame = rateRatio * source.speed.toDouble().coerceIn(0.05, 4.0)
+                                                val outFramesForChunk = ceil(availSrcFrames / srcStepPerOutFrame).toInt().coerceAtLeast(1)
+
+                                                for (of in 0 until outFramesForChunk) {
+                                                    val dstFrame = (timelineWriteFramePos + of).toInt()
+                                                    if (dstFrame >= clipEndFrame) break
+                                                    if (dstFrame < 0 || dstFrame >= totalFrames) continue
+
+                                                    val srcPos = skipSrcFrames + of * srcStepPerOutFrame
+                                                    val f0 = srcPos.toInt().coerceIn(0, srcFrames - 1)
+                                                    val f1 = min(f0 + 1, srcFrames - 1)
+                                                    val frac = (srcPos - f0).toFloat().coerceIn(0f, 1f)
+
+                                                    val l0 = pcmShorts[f0 * srcChannels] / 32768f
+                                                    val r0 = if (srcChannels >= 2) pcmShorts[f0 * srcChannels + 1] / 32768f else l0
+                                                    val l1 = pcmShorts[f1 * srcChannels] / 32768f
+                                                    val r1 = if (srcChannels >= 2) pcmShorts[f1 * srcChannels + 1] / 32768f else l1
+
+                                                    val sampleL = l0 + (l1 - l0) * frac
+                                                    val sampleR = r0 + (r1 - r0) * frac
+
+                                                    val localFrame = dstFrame - clipStartFrame
+                                                    if (trackFloatBuf != null) {
+                                                        if (localFrame in 0 until clipLenFrames) {
+                                                            val ti = localFrame * CHANNELS
+                                                            trackFloatBuf[ti] = sampleL
+                                                            trackFloatBuf[ti + 1] = sampleR
+                                                        }
+                                                    } else {
+                                                        val env = computeEnvelopeGain(
+                                                            localFrame = localFrame,
+                                                            clipLenFrames = clipLenFrames,
+                                                            fadeInFrames = fadeInFrames,
+                                                            fadeOutFrames = fadeOutFrames
+                                                        )
+                                                        val gain = source.volume * env
+                                                        val outIdxStereo = dstFrame * CHANNELS
+                                                        if (floatAcc != null) {
+                                                            floatAcc[outIdxStereo] += sampleL * gain
+                                                            floatAcc[outIdxStereo + 1] += sampleR * gain
+                                                        } else if (shortAcc != null) {
+                                                            val curL = shortAcc[outIdxStereo] / 32768f
+                                                            val curR = shortAcc[outIdxStereo + 1] / 32768f
+                                                            shortAcc[outIdxStereo] = floatToPcm16SoftLimit(curL + sampleL * gain)
+                                                            shortAcc[outIdxStereo + 1] = floatToPcm16SoftLimit(curR + sampleR * gain)
+                                                        }
+                                                    }
+                                                    if (!decodedAny && (abs(sampleL) > 0.0005f || abs(sampleR) > 0.0005f)) {
+                                                        decodedAny = true
+                                                    }
                                                 }
+                                                timelineWriteFramePos += availSrcFrames / srcStepPerOutFrame
                                             }
-                                            timelineWriteFramePos += availSrcFrames / srcStepPerOutFrame
                                         }
                                     }
                                     srcCursorUs = pktEndUs
@@ -626,6 +774,40 @@ object TimelineAudioMixer {
                         }
                         decoder.releaseOutputBuffer(outIdx, false)
                         if (isEos) outputEos = true
+                    }
+                }
+            }
+
+            // Apply full per-track Audio DSP FX chain and sum into master mix with fade envelope + volume
+            if (trackFloatBuf != null && decodedAny) {
+                AudioDspEffects.processStereoFloatInPlace(
+                    interleaved = trackFloatBuf,
+                    frameCount = clipLenFrames,
+                    sampleRate = targetSampleRate,
+                    config = source.audioFx
+                )
+                for (lf in 0 until clipLenFrames) {
+                    val dstFrame = clipStartFrame + lf
+                    if (dstFrame < 0 || dstFrame >= totalFrames) continue
+                    val env = computeEnvelopeGain(
+                        localFrame = lf,
+                        clipLenFrames = clipLenFrames,
+                        fadeInFrames = fadeInFrames,
+                        fadeOutFrames = fadeOutFrames
+                    )
+                    val gain = source.volume * env
+                    val ti = lf * CHANNELS
+                    val oi = dstFrame * CHANNELS
+                    val procL = trackFloatBuf[ti] * gain
+                    val procR = trackFloatBuf[ti + 1] * gain
+                    if (floatAcc != null) {
+                        floatAcc[oi] += procL
+                        floatAcc[oi + 1] += procR
+                    } else if (shortAcc != null) {
+                        val curL = shortAcc[oi] / 32768f
+                        val curR = shortAcc[oi + 1] / 32768f
+                        shortAcc[oi] = floatToPcm16SoftLimit(curL + procL)
+                        shortAcc[oi + 1] = floatToPcm16SoftLimit(curR + procR)
                     }
                 }
             }

@@ -305,6 +305,12 @@ object ExportStateHash {
         layer.mediaData?.let { md ->
             hasher.putString(md.uriString)
                 .putFloat(md.speed)
+                .putBool(md.twixtorSmooth)
+                .putInt(md.twixtorInterpMode.ordinal)
+                .putFloat(md.twixtorMotionSensitivity)
+                .putBool(md.twixtorMotionBlur)
+                .putFloat(md.twixtorMotionBlurAmount)
+                .putBool(md.useVelocityCurve)
                 .putLong(md.mediaTrimOffsetMs)
                 .putBool(md.aiCutout.enabled)
                 .putBool(md.topazAi.enabled)
@@ -358,8 +364,10 @@ object ExportStateHash {
                     hasher.putString(ek).putString(fx.extraData[ek].orEmpty())
                 }
             }
-            // Time-dependent effects (Shake, Twitch, Echo, Time Slice, Time Warp RGB, Wide Time, etc.)
-            if (EffectCatalog.isTimeDependent(fx.definitionId)) {
+            // Time-dependent effects (Shake, Twitch, Echo, Time Slice, Time Warp RGB, Wide Time, Animated Mesh Wave, etc.)
+            if (EffectCatalog.isTimeDependent(fx.definitionId) ||
+                fx.extraData["presetProfile"] == "turbulent_displace_mesh_wave"
+            ) {
                 hasher.putLong(effTimeMs)
             }
             // Text Explosion after-blast flicker depends on wall time ONLY when progress > flickerStart and flicker enabled!

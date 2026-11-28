@@ -77,6 +77,8 @@ object ProjectSerializer {
         put("createdAt", p.createdAt)
         put("updatedAt", p.updatedAt)
         if (!p.thumbnailPath.isNullOrBlank()) put("thumbnailPath", p.thumbnailPath)
+        if (!p.ownerAccountId.isNullOrBlank()) put("ownerAccountId", p.ownerAccountId)
+        if (!p.ownerUsername.isNullOrBlank()) put("ownerUsername", p.ownerUsername)
         put("bookmarks", JSONArray().apply {
             p.bookmarks.forEach { b ->
                 put(JSONObject().apply {
@@ -122,7 +124,9 @@ object ProjectSerializer {
             layers = layers,
             createdAt = o.optLong("createdAt", System.currentTimeMillis()),
             updatedAt = o.optLong("updatedAt", System.currentTimeMillis()),
-            thumbnailPath = o.optString("thumbnailPath", "").ifBlank { null }
+            thumbnailPath = o.optString("thumbnailPath", "").ifBlank { null },
+            ownerAccountId = o.optString("ownerAccountId", "").ifBlank { null },
+            ownerUsername = o.optString("ownerUsername", "").ifBlank { null }
         )
     }
 
@@ -240,6 +244,8 @@ object ProjectSerializer {
                 })
                 put("speed", md.speed.toDouble())
                 put("twixtorSmooth", md.twixtorSmooth)
+                put("twixtorInterpMode", md.twixtorInterpMode.name)
+                put("twixtorMotionSensitivity", md.twixtorMotionSensitivity.toDouble())
                 put("twixtorMotionBlur", md.twixtorMotionBlur)
                 put("twixtorMotionBlurAmount", md.twixtorMotionBlurAmount.toDouble())
                 put("reverse", md.reverse)
@@ -281,6 +287,28 @@ object ProjectSerializer {
                     put("stabilizationEnabled", md.topazAi.stabilizationEnabled)
                     put("stabilizationSmoothness", md.topazAi.stabilizationSmoothness.toDouble())
                     put("stabilizationAutoCrop", md.topazAi.stabilizationAutoCrop)
+                })
+                put("audioFx", JSONObject().apply {
+                    val fx = md.audioFx
+                    put("noiseGateEnabled", fx.noiseGateEnabled)
+                    put("noiseGateThresholdDb", fx.noiseGateThresholdDb.toDouble())
+                    put("noiseGateAttackMs", fx.noiseGateAttackMs.toDouble())
+                    put("noiseGateReleaseMs", fx.noiseGateReleaseMs.toDouble())
+                    put("filterType", fx.filterType.name)
+                    put("filterCutoffHz", fx.filterCutoffHz.toDouble())
+                    put("filterResonance", fx.filterResonance.toDouble())
+                    put("eqEnabled", fx.eqEnabled)
+                    put("eqBassDb", fx.eqBassDb.toDouble())
+                    put("eqMidDb", fx.eqMidDb.toDouble())
+                    put("eqTrebleDb", fx.eqTrebleDb.toDouble())
+                    put("bassBoostDb", fx.bassBoostDb.toDouble())
+                    put("reverbEnabled", fx.reverbEnabled)
+                    put("reverbRoomSize", fx.reverbRoomSize.toDouble())
+                    put("reverbWetDry", fx.reverbWetDry.toDouble())
+                    put("echoDelayMs", fx.echoDelayMs.toDouble())
+                    put("pitchSemitones", fx.pitchSemitones.toDouble())
+                    put("volumeGainDb", fx.volumeGainDb.toDouble())
+                    put("limiterEnabled", fx.limiterEnabled)
                 })
             })
         }
@@ -400,10 +428,12 @@ object ProjectSerializer {
                 mediaDurationMs = m.optLong("mediaDurationMs", 5000L),
                 volume = m.optDouble("volume", 1.0).toFloat(),
                 waveformSamples = (0 until wf.length()).map { wf.optDouble(it, 0.3).toFloat() },
-                speed = m.optDouble("speed", 1.0).toFloat().coerceIn(0.1f, 10f),
+                speed = m.optDouble("speed", 1.0).toFloat().coerceIn(0.05f, 10f),
                 twixtorSmooth = m.optBoolean("twixtorSmooth", true),
+                twixtorInterpMode = enumOrDefault(m.optString("twixtorInterpMode"), TwixtorInterpMode.OPTICAL_FLOW),
+                twixtorMotionSensitivity = m.optDouble("twixtorMotionSensitivity", 0.70).toFloat().coerceIn(0f, 1f),
                 twixtorMotionBlur = m.optBoolean("twixtorMotionBlur", true),
-                twixtorMotionBlurAmount = m.optDouble("twixtorMotionBlurAmount", 0.50).toFloat().coerceIn(0f, 1f),
+                twixtorMotionBlurAmount = m.optDouble("twixtorMotionBlurAmount", 0.35).toFloat().coerceIn(0f, 1f),
                 reverse = m.optBoolean("reverse", false),
                 muteAudio = m.optBoolean("muteAudio", false),
                 preservePitch = m.optBoolean("preservePitch", true),
@@ -447,7 +477,30 @@ object ProjectSerializer {
                         stabilizationSmoothness = ta.optDouble("stabilizationSmoothness", 0.65).toFloat().coerceIn(0f, 1f),
                         stabilizationAutoCrop = ta.optBoolean("stabilizationAutoCrop", true)
                     )
-                } ?: TopazAiConfig()
+                } ?: TopazAiConfig(),
+                audioFx = m.optJSONObject("audioFx")?.let { afx ->
+                    com.example.engine.AudioFxConfig(
+                        noiseGateEnabled = afx.optBoolean("noiseGateEnabled", false),
+                        noiseGateThresholdDb = afx.optDouble("noiseGateThresholdDb", -42.0).toFloat().coerceIn(-80f, 0f),
+                        noiseGateAttackMs = afx.optDouble("noiseGateAttackMs", 10.0).toFloat().coerceIn(1f, 100f),
+                        noiseGateReleaseMs = afx.optDouble("noiseGateReleaseMs", 120.0).toFloat().coerceIn(10f, 1000f),
+                        filterType = enumOrDefault(afx.optString("filterType"), com.example.engine.AudioFilterType.NONE),
+                        filterCutoffHz = afx.optDouble("filterCutoffHz", 1800.0).toFloat().coerceIn(80f, 16000f),
+                        filterResonance = afx.optDouble("filterResonance", 0.85).toFloat().coerceIn(0.5f, 8.0f),
+                        eqEnabled = afx.optBoolean("eqEnabled", false),
+                        eqBassDb = afx.optDouble("eqBassDb", 0.0).toFloat().coerceIn(-12f, 12f),
+                        eqMidDb = afx.optDouble("eqMidDb", 0.0).toFloat().coerceIn(-12f, 12f),
+                        eqTrebleDb = afx.optDouble("eqTrebleDb", 0.0).toFloat().coerceIn(-12f, 12f),
+                        bassBoostDb = afx.optDouble("bassBoostDb", 0.0).toFloat().coerceIn(0f, 12f),
+                        reverbEnabled = afx.optBoolean("reverbEnabled", false),
+                        reverbRoomSize = afx.optDouble("reverbRoomSize", 0.45).toFloat().coerceIn(0f, 1f),
+                        reverbWetDry = afx.optDouble("reverbWetDry", 0.30).toFloat().coerceIn(0f, 1f),
+                        echoDelayMs = afx.optDouble("echoDelayMs", 180.0).toFloat().coerceIn(20f, 800f),
+                        pitchSemitones = afx.optDouble("pitchSemitones", 0.0).toFloat().coerceIn(-12f, 12f),
+                        volumeGainDb = afx.optDouble("volumeGainDb", 0.0).toFloat().coerceIn(-24f, 18f),
+                        limiterEnabled = afx.optBoolean("limiterEnabled", true)
+                    )
+                } ?: com.example.engine.AudioFxConfig()
             )
         }
         val childrenArr = o.optJSONArray("children") ?: JSONArray()

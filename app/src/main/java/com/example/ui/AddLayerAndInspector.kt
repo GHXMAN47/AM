@@ -130,9 +130,11 @@ fun DockedLayerInspector(
         InspectorTab.BORDER_SHADOW -> "Border & Shadow"
         InspectorTab.BLENDING -> "Blending & Opacity"
         InspectorTab.TEXT_ANIMATOR -> "Text Animator"
+        InspectorTab.AUDIO_FX -> "Audio FX"
         InspectorTab.CONTENT -> when (layer.type) {
             LayerType.TEXT -> "Edit Text"
             LayerType.VIDEO -> "Speed & Edit"
+            LayerType.AUDIO -> "Audio FX"
             LayerType.CAMERA -> "3D Camera"
             LayerType.LIGHT -> "3D Light"
             LayerType.NULL_ADJUSTMENT -> "3D Null Rig"
@@ -204,6 +206,7 @@ fun DockedLayerInspector(
                     playheadMs = state.playheadMs,
                     viewModel = viewModel
                 )
+                InspectorTab.AUDIO_FX -> AudioFxInspectorPanel(layer, viewModel)
                 InspectorTab.CONTENT -> ContextContentSection(layer, state, viewModel, onPickFont, onReplaceVideo, onReplaceImage)
                 else -> Unit
             }
@@ -2823,6 +2826,10 @@ private fun ContextContentSection(
             }
         }
 
+        LayerType.AUDIO -> {
+            AudioFxInspectorPanel(layer = layer, viewModel = viewModel)
+        }
+
         else -> {
             Text(
                 "Layer \"${layer.name}\" (${layer.type.label}) · Duration: ${(layer.endTimeMs - layer.startTimeMs) / 1000f}s",
@@ -2831,14 +2838,6 @@ private fun ContextContentSection(
             )
             layer.mediaData?.let { md ->
                 Text("Source: ${md.displayName}", style = MaterialTheme.typography.labelSmall, color = EmeraldAccent)
-                if (layer.type == LayerType.AUDIO) {
-                    Text("Volume: ${(md.volume * 100).toInt()}%", style = StudioTimecodeStyle.copy(fontSize = 10.sp), color = StudioTextSecondary)
-                    ProPrecisionSlider(
-                        value = md.volume,
-                        onValueChange = { v -> viewModel.updateSelectedLayer(false) { it.copy(mediaData = (it.mediaData ?: md).copy(volume = v)) } },
-                        valueRange = 0f..2f
-                    )
-                }
             }
         }
     }

@@ -652,7 +652,10 @@ fun EditorWorkspaceScreen(
                 viewModel.setShowAddLayerSheet(false)
                 viewModel.addCloudVaultClipToTimeline(localFile, clip)
             },
-            onShowCloudMessage = { msg -> viewModel.showSnackbar(msg) }
+            onShowCloudMessage = { msg -> viewModel.showSnackbar(msg) },
+            onInsertBuiltInSfx = { item, wavFile ->
+                viewModel.addBuiltInSfxLayer(item, wavFile)
+            }
         )
     }
 
@@ -738,11 +741,11 @@ fun EditorWorkspaceScreen(
             onApplyReverseKf = { scope, rangeOnly, rStart, rEnd ->
                 viewModel.reverseSelectedKeyframes(scope, rangeOnly, rStart, rEnd)
             },
-            onApplyTwixtor = { speed, smooth, motionBlur, motionBlurAmount, useRamp, curve ->
-                viewModel.applyTwixtorSettings(speed, smooth, motionBlur, motionBlurAmount, useRamp, curve)
+            onApplyTwixtor = { speed, smooth, motionBlur, motionBlurAmount, useRamp, curve, interpMode, sensitivity ->
+                viewModel.applyTwixtorSettings(speed, smooth, motionBlur, motionBlurAmount, useRamp, curve, interpMode, sensitivity)
             },
-            onRenderTwixtorToCloud = { speed, smooth, motionBlur, motionBlurAmount, useRamp, curve ->
-                viewModel.renderTwixtorClipToCloud(speed, smooth, motionBlur, motionBlurAmount, useRamp, curve)
+            onRenderTwixtorToCloud = { speed, smooth, motionBlur, motionBlurAmount, useRamp, curve, interpMode, sensitivity ->
+                viewModel.renderTwixtorClipToCloud(speed, smooth, motionBlur, motionBlurAmount, useRamp, curve, interpMode, sensitivity)
             },
             topazSplitCompareEnabled = state.topazSplitCompareEnabled,
             onToggleTopazSplitCompare = { viewModel.setTopazSplitCompare(it) },

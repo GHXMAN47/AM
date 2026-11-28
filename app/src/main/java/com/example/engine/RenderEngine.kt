@@ -213,7 +213,8 @@ class RenderEngine(
             fx.enabled && (
                 fx.params.values.any { it.keyframes.isNotEmpty() } ||
                     fx.definitionId in TIME_DEPENDENT_EFFECT_IDS ||
-                    EffectCatalog.isTimeDependent(fx.definitionId)
+                    EffectCatalog.isTimeDependent(fx.definitionId) ||
+                    fx.extraData["presetProfile"] == "turbulent_displace_mesh_wave"
                 )
         }
         val hasTimeDep3D = layer.is3D && (
@@ -2686,9 +2687,11 @@ class RenderEngine(
                     EffectCatalog.ID_BLUR_DEEPGLOW_SOFTBLOOM,
                     EffectCatalog.ID_BLUR_CHROMATIC_GLOW,
                     EffectCatalog.ID_BLUR_GLOW_PRO -> 108f
+                    EffectCatalog.ID_BLUR_DIRECTIONAL_BLUR ->
+                        if (batch6ExpandFx.extraData["presetProfile"] == "one_word_vertical_blur_hue") 96f else 64f
                     else -> 64f
                 }
-                pad += (basePad * scale).coerceIn(28f, 148f)
+                pad += (basePad * scale).coerceIn(28f, 160f)
             }
         }
         val batch78ExpandFx = layer.effects.firstOrNull {
@@ -2707,6 +2710,7 @@ class RenderEngine(
                 EffectCatalog.ID_DW_SCATTERIZE_AE,
                 EffectCatalog.ID_DW_SHATTER_BREAK,
                 EffectCatalog.ID_DW_SHOCKWAVE,
+                EffectCatalog.ID_DW_TURBULENT_DISPLACE,
                 EffectCatalog.ID_DW_TURBULENT_DISPLACE_AE,
                 EffectCatalog.ID_DW_TWITCH_AE,
                 EffectCatalog.ID_DW_WARP_STYLES,

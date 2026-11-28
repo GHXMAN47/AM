@@ -1,6 +1,7 @@
 package com.example.engine
 
 import android.graphics.Bitmap
+import com.example.model.TwixtorInterpMode
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
@@ -87,6 +88,8 @@ object TwixtorOpticalFlow {
     private var scratchMidFillVx: FloatArray? = null
     private var scratchMidFillVy: FloatArray? = null
     private var scratchMidFillValid: ByteArray? = null
+    private var scratchMidVisA: FloatArray? = null
+    private var scratchMidVisB: FloatArray? = null
 
     private val scratchMedianWin = FloatArray(9)
     private val scratchPredDx = IntArray(8)
@@ -191,6 +194,23 @@ object TwixtorOpticalFlow {
             scratchMidFillVx = null
             scratchMidFillVy = null
             scratchMidFillValid = null
+            scratchMidVisA = null
+            scratchMidVisB = null
+        }
+    }
+
+    /**
+     * Velocity-responsive directional motion blur multiplier:
+     * - Ultra slow-motion holds (5%–35%): subtle filmic smoothing (~0.57–0.71) so frames stay razor crisp.
+     * - Fast speed-ramp bursts (150%–400%): strong directional streak along optical-flow vectors (1.4x–2.8x)
+     *   matching authentic After Effects Twixtor Pro fast-to-slow transitions.
+     */
+    fun computeVelocityBlurMultiplier(speedRatio: Float): Float {
+        val s = speedRatio.coerceIn(0.05f, 4.0f)
+        return if (s > 1.05f) {
+            1.0f + ((s - 1.0f) * 0.72f).coerceAtMost(1.85f)
+        } else {
+            0.52f + s * 0.45f
         }
     }
 
@@ -206,16 +226,24 @@ object TwixtorOpticalFlow {
         h: Int,
         alpha: Float,
         pairCacheKey: String?,
-        motionSensitivity: Float = 0.80f,
+        motionSensitivity: Float = 0.70f,
         contrastEdgePrep: Boolean = false,
         motionBlurEnabled: Boolean = true,
-        motionBlurAmount: Float = 0.50f,
+        motionBlurAmount: Float = 0.35f,
         speedRatio: Float = 0.50f,
-        isProxyPreview: Boolean = false
+        isProxyPreview: Boolean = false,
+        interpMode: TwixtorInterpMode = TwixtorInterpMode.OPTICAL_FLOW
     ) {
         val clampedAlpha = alpha.coerceIn(0f, 1f)
+        val clampedSens = motionSensitivity.coerceIn(0f, 1f)
         synchronized(bufferLock) {
-            val fullKey = if (pairCacheKey != null) "$pairCacheKey:${w}x${h}:${if (isProxyPreview) 1 else 0}" else null
+            if (interpMode == TwixtorInterpMode.FRAME_BLEND) {
+                blendFramesLinearLocked(pxA, pxB, outPx, w * h, clampedAlpha)
+                return
+            }
+
+            val sensBucket = (clampedSens * 20f).roundToInt()
+            val fullKey = if (pairCacheKey != null) "$pairCacheKey:${w}x${h}:${if (isProxyPreview) 1 else 0}:s$sensBucket" else null
             val cachedFlow = if (fullKey != null) {
                 synchronized(flowCacheLock) { flowCache.get(fullKey) }
             } else null
@@ -225,7 +253,7 @@ object TwixtorOpticalFlow {
                 pxB = pxB,
                 w = w,
                 h = h,
-                motionSensitivity = motionSensitivity.coerceIn(0.1f, 1.0f),
+                motionSensitivity = clampedSens.coerceIn(0.05f, 1.0f),
                 contrastEdgePrep = contrastEdgePrep,
                 isProxyPreview = isProxyPreview
             ).also { computed ->
@@ -242,6 +270,8 @@ object TwixtorOpticalFlow {
                 h = h,
                 alpha = clampedAlpha,
                 flow = resolvedFlow,
+                interpMode = interpMode,
+                motionSensitivity = clampedSens,
                 motionBlurEnabled = motionBlurEnabled,
                 motionBlurAmount = motionBlurAmount.coerceIn(0f, 1f),
                 speedRatio = speedRatio,
@@ -254,6 +284,10 @@ object TwixtorOpticalFlow {
      * Zero-copy optical-flow synthesis consuming pre-decoded ARGB [IntArray] pixel buffers directly
      * from [SequentialVideoDecoder]'s sliding frame buffer.
      *
+     * Automatically accelerates bidirectional warping, occlusion-aware blending, and 7-tap directional
+     * velocity motion blur on OpenGL ES 2.0 via [TwixtorOpticalFlowGpuPipeline] when an active EGL
+     * context is present (MP4 export), falling back seamlessly to pooled CPU parity off-EGL.
+     *
      * Returns an opaque ARGB_8888 Bitmap obtained from [obtainPooledBitmap] — caller should return
      * it via [recycleOrPoolBitmap] when done drawing to prevent OOM and GC churn.
      */
@@ -264,15 +298,82 @@ object TwixtorOpticalFlow {
         h: Int,
         alpha: Float,
         pairCacheKey: String?,
-        motionSensitivity: Float = 0.80f,
+        motionSensitivity: Float = 0.70f,
         contrastEdgePrep: Boolean = false,
         motionBlurEnabled: Boolean = true,
-        motionBlurAmount: Float = 0.50f,
+        motionBlurAmount: Float = 0.35f,
         speedRatio: Float = 0.50f,
-        isProxyPreview: Boolean = false
+        isProxyPreview: Boolean = false,
+        interpMode: TwixtorInterpMode = TwixtorInterpMode.OPTICAL_FLOW
     ): Bitmap {
         val count = w * h
+        val clampedAlpha = alpha.coerceIn(0f, 1f)
+        val clampedSens = motionSensitivity.coerceIn(0f, 1f)
         synchronized(bufferLock) {
+            // Fast OpenGL ES 2.0 GPU shader path during EGL Hardware MP4 Export (zero per-frame Bitmap allocations)
+            if (TwixtorOpticalFlowGpuPipeline.isActiveOnCurrentThread() && w >= 4 && h >= 4) {
+                if (interpMode == TwixtorInterpMode.FRAME_BLEND) {
+                    val dummy = FloatArray(4)
+                    val gpuBlend = TwixtorOpticalFlowGpuPipeline.warpAndBlendOnGpu(
+                        pxA = pxA, pxB = pxB, w = w, h = h,
+                        midVx = dummy, midVy = dummy, midVisA = dummy, midVisB = dummy,
+                        qw = 2, qh = 2, alpha = clampedAlpha, pairCacheKey = pairCacheKey,
+                        interpMode = TwixtorInterpMode.FRAME_BLEND,
+                        motionSensitivity = clampedSens,
+                        motionBlurEnabled = false,
+                        motionBlurAmount = 0f,
+                        speedRatio = speedRatio
+                    )
+                    if (gpuBlend != null) return gpuBlend
+                } else {
+                    val sensBucket = (clampedSens * 20f).roundToInt()
+                    val fullKey = if (pairCacheKey != null) "$pairCacheKey:${w}x${h}:${if (isProxyPreview) 1 else 0}:s$sensBucket" else null
+                    val cachedFlow = if (fullKey != null) {
+                        synchronized(flowCacheLock) { flowCache.get(fullKey) }
+                    } else null
+
+                    val resolvedFlow = cachedFlow ?: computeMultiScaleBlockFlowLocked(
+                        pxA = pxA, pxB = pxB, w = w, h = h,
+                        motionSensitivity = clampedSens.coerceIn(0.05f, 1.0f),
+                        contrastEdgePrep = contrastEdgePrep,
+                        isProxyPreview = isProxyPreview
+                    ).also { computed ->
+                        if (fullKey != null) {
+                            synchronized(flowCacheLock) { flowCache.put(fullKey, computed) }
+                        }
+                    }
+
+                    val qw = resolvedFlow.qw
+                    val qh = resolvedFlow.qh
+                    val qCount = qw * qh
+                    val midVx = obtainFloatArray(scratchMidVx, qCount).also { scratchMidVx = it }
+                    val midVy = obtainFloatArray(scratchMidVy, qCount).also { scratchMidVy = it }
+                    val midVisA = obtainFloatArray(scratchMidVisA, qCount).also { scratchMidVisA = it }
+                    val midVisB = obtainFloatArray(scratchMidVisB, qCount).also { scratchMidVisB = it }
+
+                    projectIntermediateFlowLocked(
+                        flow = resolvedFlow,
+                        alpha = clampedAlpha,
+                        midVx = midVx,
+                        midVy = midVy,
+                        midVisA = midVisA,
+                        midVisB = midVisB
+                    )
+
+                    val gpuWarped = TwixtorOpticalFlowGpuPipeline.warpAndBlendOnGpu(
+                        pxA = pxA, pxB = pxB, w = w, h = h,
+                        midVx = midVx, midVy = midVy, midVisA = midVisA, midVisB = midVisB,
+                        qw = qw, qh = qh, alpha = clampedAlpha, pairCacheKey = pairCacheKey,
+                        interpMode = interpMode,
+                        motionSensitivity = clampedSens,
+                        motionBlurEnabled = motionBlurEnabled,
+                        motionBlurAmount = motionBlurAmount.coerceIn(0f, 1f),
+                        speedRatio = speedRatio
+                    )
+                    if (gpuWarped != null) return gpuWarped
+                }
+            }
+
             val outPx = obtainIntArray(poolOutPx, count).also { poolOutPx = it }
             synthesizePixelsInto(
                 pxA = pxA,
@@ -280,14 +381,15 @@ object TwixtorOpticalFlow {
                 outPx = outPx,
                 w = w,
                 h = h,
-                alpha = alpha,
+                alpha = clampedAlpha,
                 pairCacheKey = pairCacheKey,
-                motionSensitivity = motionSensitivity,
+                motionSensitivity = clampedSens,
                 contrastEdgePrep = contrastEdgePrep,
                 motionBlurEnabled = motionBlurEnabled,
                 motionBlurAmount = motionBlurAmount,
                 speedRatio = speedRatio,
-                isProxyPreview = isProxyPreview
+                isProxyPreview = isProxyPreview,
+                interpMode = interpMode
             )
             return obtainPooledBitmap(w, h).apply {
                 setPixels(outPx, 0, w, 0, 0, w, h)
@@ -305,12 +407,13 @@ object TwixtorOpticalFlow {
         bmpB: Bitmap,
         alpha: Float,
         pairCacheKey: String?,
-        motionSensitivity: Float = 0.80f,
+        motionSensitivity: Float = 0.70f,
         contrastEdgePrep: Boolean = false,
         motionBlurEnabled: Boolean = true,
-        motionBlurAmount: Float = 0.50f,
+        motionBlurAmount: Float = 0.35f,
         speedRatio: Float = 0.50f,
-        fastDraft: Boolean = false
+        fastDraft: Boolean = false,
+        interpMode: TwixtorInterpMode = TwixtorInterpMode.OPTICAL_FLOW
     ): Bitmap {
         val w = bmpA.width
         val h = bmpA.height
@@ -333,8 +436,29 @@ object TwixtorOpticalFlow {
                 motionBlurEnabled = motionBlurEnabled,
                 motionBlurAmount = motionBlurAmount,
                 speedRatio = speedRatio,
-                isProxyPreview = fastDraft
+                isProxyPreview = fastDraft,
+                interpMode = interpMode
             )
+        }
+    }
+
+    private fun blendFramesLinearLocked(
+        pxA: IntArray,
+        pxB: IntArray,
+        outPx: IntArray,
+        count: Int,
+        alpha: Float
+    ) {
+        val wB = (alpha.coerceIn(0f, 1f) * 256f + 0.5f).toInt().coerceIn(0, 256)
+        val wA = 256 - wB
+        val limit = min(count, min(pxA.size, min(pxB.size, outPx.size)))
+        for (i in 0 until limit) {
+            val cA = pxA[i]
+            val cB = pxB[i]
+            val r = (((cA ushr 16) and 0xFF) * wA + ((cB ushr 16) and 0xFF) * wB) ushr 8
+            val g = (((cA ushr 8) and 0xFF) * wA + ((cB ushr 8) and 0xFF) * wB) ushr 8
+            val b = ((cA and 0xFF) * wA + (cB and 0xFF) * wB) ushr 8
+            outPx[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
         }
     }
 
@@ -1006,21 +1130,16 @@ object TwixtorOpticalFlow {
 
     /**
      * Projects cached bidirectional 4x4 dense flow fields (A->B and B->A) forward/backward to exact
-     * intermediate time [alpha] in [0, 1], then performs bidirectional bilinear pixel warping
-     * with combined geometric + photometric occlusion-aware de-ghosting and directional blur.
+     * intermediate time [alpha] in [0, 1], outputting smooth intermediate motion vectors and
+     * per-cell visibility confidence maps for both GPU shader upload and CPU parity warping.
      */
-    private fun warpBidirectionalLocked(
-        pxA: IntArray,
-        pxB: IntArray,
-        outPx: IntArray,
-        w: Int,
-        h: Int,
-        alpha: Float,
+    private fun projectIntermediateFlowLocked(
         flow: FlowFieldEntry,
-        motionBlurEnabled: Boolean,
-        motionBlurAmount: Float,
-        speedRatio: Float,
-        isProxyPreview: Boolean
+        alpha: Float,
+        midVx: FloatArray,
+        midVy: FloatArray,
+        midVisA: FloatArray?,
+        midVisB: FloatArray?
     ) {
         val invAlpha = 1f - alpha
         val qw = flow.qw
@@ -1036,12 +1155,9 @@ object TwixtorOpticalFlow {
         val confFArr = flow.confF
         val confBArr = flow.confB
 
-        // 1. Project A->B forward by alpha and B->A backward by (1 - alpha) onto intermediate time t = alpha
         val sumVx = obtainFloatArray(scratchMidSumVx, qCount).also { scratchMidSumVx = it }
         val sumVy = obtainFloatArray(scratchMidSumVy, qCount).also { scratchMidSumVy = it }
         val sumW = obtainFloatArray(scratchMidSumW, qCount).also { scratchMidSumW = it }
-        val midVx = obtainFloatArray(scratchMidVx, qCount).also { scratchMidVx = it }
-        val midVy = obtainFloatArray(scratchMidVy, qCount).also { scratchMidVy = it }
         val midValid = obtainByteArray(scratchMidValid, qCount).also { scratchMidValid = it }
 
         java.util.Arrays.fill(sumVx, 0, qCount, 0f)
@@ -1080,23 +1196,17 @@ object TwixtorOpticalFlow {
             val row = gy * qw
             for (gx in 0 until qw) {
                 val idx = row + gx
-
-                // Forward splat from Frame A at time 0 -> time alpha
                 val vxF = fABxArr[idx]
                 val vyF = fAByArr[idx]
                 val cF = confFArr[idx]
                 val magF = hypot(vxF, vyF)
-                // Moving foreground limbs with strong forward-backward consistency dominate static background at overlap
                 val prioF = (cF * cF + 0.025f) * (1f + cF * min(magF, 48f) * 0.45f) * (0.35f + 0.65f * invAlpha)
                 splatVector(
                     tx = gx + (vxF * invCellW) * alpha,
                     ty = gy + (vyF * invCellH) * alpha,
-                    vx = vxF,
-                    vy = vyF,
-                    priority = prioF
+                    vx = vxF, vy = vyF, priority = prioF
                 )
 
-                // Backward splat from Frame B at time 1 -> time alpha (A->B motion is -fBA)
                 val vxB = fBAxArr[idx]
                 val vyB = fBAyArr[idx]
                 val cB = confBArr[idx]
@@ -1105,9 +1215,7 @@ object TwixtorOpticalFlow {
                 splatVector(
                     tx = gx + (vxB * invCellW) * invAlpha,
                     ty = gy + (vyB * invCellH) * invAlpha,
-                    vx = -vxB,
-                    vy = -vyB,
-                    priority = prioB
+                    vx = -vxB, vy = -vyB, priority = prioB
                 )
             }
         }
@@ -1127,7 +1235,6 @@ object TwixtorOpticalFlow {
             }
         }
 
-        // 2. Background-priority hole filling for disoccluded intermediate 4x4 cells
         if (missingCount > 0) {
             val fillVx = obtainFloatArray(scratchMidFillVx, qCount).also { scratchMidFillVx = it }
             val fillVy = obtainFloatArray(scratchMidFillVy, qCount).also { scratchMidFillVy = it }
@@ -1180,7 +1287,6 @@ object TwixtorOpticalFlow {
             }
         }
 
-        // Light 3x3 median pass on intermediate dense flow keeps limb silhouettes crisp and tearing-free
         if (qw >= 3 && qh >= 3) {
             val tmpX = obtainFloatArray(scratchFineTmpX, qCount).also { scratchFineTmpX = it }
             val tmpY = obtainFloatArray(scratchFineTmpY, qCount).also { scratchFineTmpY = it }
@@ -1190,11 +1296,96 @@ object TwixtorOpticalFlow {
             System.arraycopy(tmpY, 0, midVy, 0, qCount)
         }
 
+        // Compute per-cell geometric bidirectional visibility confidence maps (for GPU texture upload)
+        if (midVisA != null && midVisB != null) {
+            for (gy in 0 until qh) {
+                val row = gy * qw
+                for (gx in 0 until qw) {
+                    val idx = row + gx
+                    val vx = midVx[idx]
+                    val vy = midVy[idx]
+                    val aGx = gx - alpha * vx * invCellW
+                    val aGy = gy - alpha * vy * invCellH
+                    val bGx = gx + invAlpha * vx * invCellW
+                    val bGy = gy + invAlpha * vy * invCellH
+
+                    val fABxAtA = sampleFloatBilinearSafe(fABxArr, qw, qh, aGx, aGy)
+                    val fAByAtA = sampleFloatBilinearSafe(fAByArr, qw, qh, aGx, aGy)
+                    val fBAxAtB = sampleFloatBilinearSafe(fBAxArr, qw, qh, bGx, bGy)
+                    val fBAyAtB = sampleFloatBilinearSafe(fBAyArr, qw, qh, bGx, bGy)
+                    val cFAtA = sampleFloatBilinearSafe(confFArr, qw, qh, aGx, aGy).coerceIn(0f, 1f)
+                    val cBAtB = sampleFloatBilinearSafe(confBArr, qw, qh, bGx, bGy).coerceIn(0f, 1f)
+
+                    val speedPx = hypot(vx, vy)
+                    val visTol = 2.0f + speedPx * 0.22f
+                    val errA = hypot(fABxAtA - vx, fAByAtA - vy)
+                    val errB = hypot(-fBAxAtB - vx, -fBAyAtB - vy)
+                    val oobA = if (aGx < -0.5f || aGx > qw - 0.5f || aGy < -0.5f || aGy > qh - 0.5f) 0f else 1f
+                    val oobB = if (bGx < -0.5f || bGx > qw - 0.5f || bGy < -0.5f || bGy > qh - 0.5f) 0f else 1f
+
+                    midVisA[idx] = oobA * (0.30f + 0.70f * cFAtA) * (1f - (errA / visTol)).coerceIn(0f, 1f)
+                    midVisB[idx] = oobB * (0.30f + 0.70f * cBAtB) * (1f - (errB / visTol)).coerceIn(0f, 1f)
+                }
+            }
+        }
+    }
+
+    /**
+     * Projects cached bidirectional 4x4 dense flow fields (A->B and B->A) forward/backward to exact
+     * intermediate time [alpha] in [0, 1], then performs bidirectional bilinear pixel warping
+     * with combined geometric + photometric occlusion-aware de-ghosting and directional blur.
+     */
+    private fun warpBidirectionalLocked(
+        pxA: IntArray,
+        pxB: IntArray,
+        outPx: IntArray,
+        w: Int,
+        h: Int,
+        alpha: Float,
+        flow: FlowFieldEntry,
+        interpMode: TwixtorInterpMode,
+        motionSensitivity: Float,
+        motionBlurEnabled: Boolean,
+        motionBlurAmount: Float,
+        speedRatio: Float,
+        isProxyPreview: Boolean
+    ) {
+        val invAlpha = 1f - alpha
+        val qw = flow.qw
+        val qh = flow.qh
+        val qCount = qw * qh
+        val invCellW = 1f / flow.cellW.coerceAtLeast(1e-4f)
+        val invCellH = 1f / flow.cellH.coerceAtLeast(1e-4f)
+
+        val fABxArr = flow.flowABx
+        val fAByArr = flow.flowABy
+        val fBAxArr = flow.flowBAx
+        val fBAyArr = flow.flowBAy
+        val confFArr = flow.confF
+        val confBArr = flow.confB
+
+        val midVx = obtainFloatArray(scratchMidVx, qCount).also { scratchMidVx = it }
+        val midVy = obtainFloatArray(scratchMidVy, qCount).also { scratchMidVy = it }
+        projectIntermediateFlowLocked(
+            flow = flow,
+            alpha = alpha,
+            midVx = midVx,
+            midVy = midVy,
+            midVisA = null,
+            midVisB = null
+        )
+
         // 3. Per-pixel bidirectional warping + geometric & photometric occlusion-aware de-ghosting
-        val speedFactor = (0.50f + min(speedRatio.coerceAtLeast(0.1f), 2.5f) * 0.30f)
-        val shutterSpan = if (motionBlurEnabled) motionBlurAmount * 0.30f * speedFactor else 0f
-        val useMotionBlur = motionBlurEnabled && shutterSpan > 0.02f
-        val maxBlurPx = (max(w, h) * 0.020f).coerceIn(4f, 24f)
+        val sens = motionSensitivity.coerceIn(0f, 1f)
+        val warpScale = when (interpMode) {
+            TwixtorInterpMode.FRAME_BLEND -> 0f
+            TwixtorInterpMode.MOTION_WEIGHTED -> (0.20f + 0.56f * sens)
+            TwixtorInterpMode.OPTICAL_FLOW -> (0.22f + 0.78f * sens)
+        }
+        val velBoost = computeVelocityBlurMultiplier(speedRatio)
+        val shutterSpan = if (motionBlurEnabled) motionBlurAmount * 0.34f * velBoost else 0f
+        val useMotionBlur = motionBlurEnabled && shutterSpan > 0.015f
+        val maxBlurPx = (max(w, h) * 0.024f).coerceIn(6f, 32f)
 
         for (y in 0 until h) {
             val fy = y * invCellH - 0.5f
@@ -1202,9 +1393,11 @@ object TwixtorOpticalFlow {
             for (x in 0 until w) {
                 val fx = x * invCellW - 0.5f
 
-                // Bilinear sample dense intermediate motion vector at (x, y)
-                val vx = sampleFloatBilinearSafe(midVx, qw, qh, fx, fy)
-                val vy = sampleFloatBilinearSafe(midVy, qw, qh, fx, fy)
+                // Bilinear sample dense intermediate motion vector at (x, y), modulated by sensitivity / mode
+                val rawVx = sampleFloatBilinearSafe(midVx, qw, qh, fx, fy)
+                val rawVy = sampleFloatBilinearSafe(midVy, qw, qh, fx, fy)
+                val vx = rawVx * warpScale
+                val vy = rawVy * warpScale
 
                 // Bidirectional warp coordinates:
                 // Frame A warped forward by (alpha * MV) -> sample A at (x - alpha * vx, y - alpha * vy)
@@ -1225,7 +1418,7 @@ object TwixtorOpticalFlow {
                 val gB = (cB ushr 8) and 0xFF
                 val bB = cB and 0xFF
 
-                // Directional visibility check: verify whether A(ax,ay) and B(bx,by) truly share flow (vx,vy)
+                // Directional visibility check: verify whether A(ax,ay) and B(bx,by) truly share flow (rawVx,rawVy)
                 val aGx = ax * invCellW - 0.5f
                 val aGy = ay * invCellH - 0.5f
                 val bGx = bx * invCellW - 0.5f
@@ -1238,10 +1431,10 @@ object TwixtorOpticalFlow {
                 val cFAtA = sampleFloatBilinearSafe(confFArr, qw, qh, aGx, aGy).coerceIn(0f, 1f)
                 val cBAtB = sampleFloatBilinearSafe(confBArr, qw, qh, bGx, bGy).coerceIn(0f, 1f)
 
-                val speedPx = hypot(vx, vy)
+                val speedPx = hypot(rawVx, rawVy)
                 val visTol = 2.0f + speedPx * 0.22f
-                val errA = hypot(fABxAtA - vx, fAByAtA - vy)
-                val errB = hypot(-fBAxAtB - vx, -fBAyAtB - vy)
+                val errA = hypot(fABxAtA - rawVx, fAByAtA - rawVy)
+                val errB = hypot(-fBAxAtB - rawVx, -fBAyAtB - rawVy)
                 val oobA = if (ax < 0f || ax > w - 1f || ay < 0f || ay > h - 1f) 0f else 1f
                 val oobB = if (bx < 0f || bx > w - 1f || by < 0f || by > h - 1f) 0f else 1f
 
@@ -1254,7 +1447,16 @@ object TwixtorOpticalFlow {
                 val wA: Float
                 val wB: Float
                 val visDiff = visA - visB
-                when {
+                if (interpMode == TwixtorInterpMode.MOTION_WEIGHTED) {
+                    val baseA = invAlpha * (0.25f + 0.75f * visA)
+                    val baseB = alpha * (0.25f + 0.75f * visB)
+                    val penalty = ((photoErr - 0.14f) / 0.28f).coerceIn(0f, 1f)
+                    val sA = (baseA * (1f + penalty * visDiff * 2.4f)).coerceAtLeast(0.001f)
+                    val sB = (baseB * (1f - penalty * visDiff * 2.4f)).coerceAtLeast(0.001f)
+                    val sSum = sA + sB
+                    wA = sA / sSum
+                    wB = sB / sSum
+                } else when {
                     // Clear geometric occlusion / disocclusion: one frame sees the true surface, other is blocked
                     visA > 0.18f && visB < 0.08f -> {
                         wA = 1f; wB = 0f

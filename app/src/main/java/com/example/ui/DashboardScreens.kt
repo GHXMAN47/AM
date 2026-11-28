@@ -74,10 +74,19 @@ fun DashboardHostScreen(
     onToggleAutoSave: () -> Unit = {},
     onShowMessage: (String) -> Unit = {},
     onUseCloudVaultClipFromHome: (File, com.example.data.CloudClipItem) -> Unit = { _, _ -> },
-    onImportCreatorToolMedia: (File, Boolean, String) -> Unit = { _, _, _ -> }
+    onImportCreatorToolMedia: (File, Boolean, String) -> Unit = { _, _, _ -> },
+    onSignUpAccount: (String, String, (Result<String>) -> Unit) -> Unit = { _, _, cb -> cb(Result.failure(IllegalStateException("Unavailable"))) },
+    onLogInAccount: (String, String, (Result<String>) -> Unit) -> Unit = { _, _, cb -> cb(Result.failure(IllegalStateException("Unavailable"))) },
+    onContinueAsGuest: () -> Unit = {},
+    onSignOutAccount: () -> Unit = {},
+    onSyncAccountNow: ((Result<String>) -> Unit) -> Unit = { cb -> cb(Result.failure(IllegalStateException("Unavailable"))) },
+    onRecoverAccountFromCloudFolder: (String?, (Result<String>) -> Unit) -> Unit = { _, cb -> cb(Result.failure(IllegalStateException("Unavailable"))) },
+    onExportAccountBackupToUri: (android.net.Uri) -> Unit = {},
+    onRestoreAccountBackupFromUri: (android.net.Uri) -> Unit = {}
 ) {
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
+    val accountState by com.example.data.AccountManager.state.collectAsState()
 
     var showNewProjectSheet by remember { mutableStateOf(false) }
     var showFeedbackDialog by remember { mutableStateOf(false) }
@@ -180,6 +189,32 @@ fun DashboardHostScreen(
                         )
                     )
                     NavigationDrawerItem(
+                        label = { Text(accountState.currentAccount?.let { "Account (@${it.username})" } ?: "Account & Cloud Backup") },
+                        selected = false,
+                        onClick = {
+                            scope.launch { drawerState.close() }
+                            showProfileDialog = true
+                        },
+                        icon = { Icon(Icons.Outlined.ManageAccounts, contentDescription = null, tint = EmeraldAccent) },
+                        colors = NavigationDrawerItemDefaults.colors(
+                            unselectedContainerColor = Color.Transparent,
+                            unselectedTextColor = StudioTextPrimary
+                        )
+                    )
+                    NavigationDrawerItem(
+                        label = { Text("Send Feedback") },
+                        selected = false,
+                        onClick = {
+                            scope.launch { drawerState.close() }
+                            showFeedbackDialog = true
+                        },
+                        icon = { Icon(Icons.Outlined.Feedback, contentDescription = null, tint = StudioTextSecondary) },
+                        colors = NavigationDrawerItemDefaults.colors(
+                            unselectedContainerColor = Color.Transparent,
+                            unselectedTextColor = StudioTextPrimary
+                        )
+                    )
+                    NavigationDrawerItem(
                         label = { Text("Studio Settings") },
                         selected = false,
                         onClick = {
@@ -205,6 +240,7 @@ fun DashboardHostScreen(
                 DarkStudioTopBar(
                     darkVariant = state.darkStudioVariant,
                     isCloudVaultActive = state.dashboardTab == DashboardTab.CLOUD_VAULT,
+                    signedInUsername = accountState.currentAccount?.username,
                     onOpenDrawer = { scope.launch { drawerState.open() } },
                     onToggleTheme = onToggleTheme,
                     onOpenFeedback = { showFeedbackDialog = true },
@@ -304,11 +340,9 @@ fun DashboardHostScreen(
     }
 
     if (showFeedbackDialog) {
-        StudioFeedbackDialog(
+        UpgradedStudioFeedbackSheet(
             onDismiss = { showFeedbackDialog = false },
-            onSubmitted = { msg ->
-                onShowMessage(if (msg.isNotBlank()) "Feedback saved — thank you!" else "Thanks for using After Effects Studio!")
-            }
+            onSubmitted = { msg -> onShowMessage(msg) }
         )
     }
 
@@ -325,10 +359,19 @@ fun DashboardHostScreen(
     }
 
     if (showProfileDialog) {
-        StudioProfileDialog(
+        StudioAccountProfileSheet(
             state = state,
             onDismiss = { showProfileDialog = false },
-            onOpenProjects = { onSelectTab(DashboardTab.PROJECTS) }
+            onOpenProjects = { onSelectTab(DashboardTab.PROJECTS) },
+            onSignUp = onSignUpAccount,
+            onLogIn = onLogInAccount,
+            onContinueGuest = onContinueAsGuest,
+            onSignOut = onSignOutAccount,
+            onSyncNow = onSyncAccountNow,
+            onRecoverFromCloudFolder = onRecoverAccountFromCloudFolder,
+            onExportBackupToUri = onExportAccountBackupToUri,
+            onRestoreBackupFromUri = onRestoreAccountBackupFromUri,
+            onShowMessage = onShowMessage
         )
     }
 }

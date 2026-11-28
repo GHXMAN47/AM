@@ -572,9 +572,11 @@ class ExampleUnitTest {
     // Average speed across linear 50%..150% ramp is 100% -> ~5000ms
     assertTrue("Ramp adjusted duration should be ~5000ms (got $rampDur)", rampDur in 4800L..5200L)
 
-    // 6. Motion blur defaults ON & end-of-clip timestamp strictly clamps below mediaDurationMs (zero black end frame)
+    // 6. Motion blur defaults ON (0.35), Optical Flow mode & 70% Motion Sensitivity defaults, & end-of-clip timestamp clamping
     assertTrue("Motion blur must default ON", defaultMd.twixtorMotionBlur)
-    assertEquals(0.50f, defaultMd.twixtorMotionBlurAmount, 0.001f)
+    assertEquals(0.35f, defaultMd.twixtorMotionBlurAmount, 0.001f)
+    assertEquals(com.example.model.TwixtorInterpMode.OPTICAL_FLOW, defaultMd.twixtorInterpMode)
+    assertEquals(0.70f, defaultMd.twixtorMotionSensitivity, 0.001f)
     val endSample = com.example.engine.TwixtorVideoEngine.resolveSourceTimestamp(smoothSlowClip, 10_000L)
     assertTrue(
       "End-of-clip sourceTimeMs (${endSample.sourceTimeMs}) must stay strictly below mediaDurationMs (5000.0)",
@@ -3636,150 +3638,467 @@ class ExampleUnitTest {
       }
     }
 
-    // 2. Fixed "Text Explosion": Hold -> 360° per-character radial scatter + velocity/spin/scale variation + motion blur burst + fade-out
+    // 2. Rebuilt "Text Explosion": 40% crisp hold -> 60% quartic air-friction burst-then-drift (90..210dp, ±170° rotZ, ±25° tilt, 1.0->0.7 scale, (1-t)^1.4 fade)
     val explosionItem = lib.findById(lib.ID_TEXT_EXPLOSION)!!
     val explosionFx = explosionItem.buildEffects!!.invoke(1000L, 4000L).single()
     assertEquals(EffectCatalog.ID_TEXT_EXPLOSION, explosionFx.definitionId)
+    assertEquals("kinetic_burst_drift", explosionFx.extraData["presetProfile"])
     assertEquals(0f, explosionFx.eval("progress", 1000L, -1f), 0.01f)
-    assertEquals(0f, explosionFx.eval("progress", 1500L, -1f), 0.01f)
-    assertTrue("Burst should launch rapidly", explosionFx.eval("progress", 2150L, -1f) > 50f)
+    // Hold completely still through 40% of clip (1000 + 0.40 * 3000 = 2200ms)
+    assertEquals(0f, explosionFx.eval("progress", 2200L, -1f), 0.01f)
+    // Mid-explosion progress at 70% of clip (3100ms => t = 0.5)
+    assertEquals(50f, explosionFx.eval("progress", 3100L, -1f), 0.5f)
     assertEquals(100f, explosionFx.eval("progress", 4000L, -1f), 0.01f)
     assertEquals(360f, explosionFx.eval("spreadAngle", 2500L, 0f), 0.01f)
-    assertTrue("Radial motion blur burst must be enabled", explosionFx.evalBool("motionBlurTrail", 2500L, false))
-    assertFalse("Clean radial explosion must not flicker", explosionFx.evalBool("flickerEnable", 2500L, true))
+    assertFalse("Clean burst-then-drift must not use muddy trail", explosionFx.evalBool("motionBlurTrail", 2500L, true))
+    assertFalse("Clean burst-then-drift must not flicker", explosionFx.evalBool("flickerEnable", 2500L, true))
 
-    // Verify 360° scatter, randomized velocity, spin, scale variation & smooth fade across 8 characters
-    val holdPiece = TextExplosionRenderer.samplePiecePhysicsForTest(explosionFx, 0, 120f, 100f, 200f, 100f, 1200L)
+    val holdPiece = TextExplosionRenderer.samplePiecePhysicsForTest(explosionFx, 0, 120f, 100f, 200f, 100f, 2150L)
     assertEquals(0f, holdPiece.dx, 0.01f)
     assertEquals(0f, holdPiece.dy, 0.01f)
     assertEquals(1f, holdPiece.scale, 0.01f)
     assertEquals(1f, holdPiece.alphaMult, 0.01f)
 
-    val burstPieces = (0 until 8).map { idx ->
-      TextExplosionRenderer.samplePiecePhysicsForTest(explosionFx, idx, 80f + idx * 35f, 100f, 200f, 100f, 2050L)
+    // Verify 360° scatter clamped strictly in [90, 210], rotZ in [-170, 170], rotX/rotY clamped in [-25, 25], gentle scale shrink & smooth fade
+    val finalBurstPieces = (0 until 12).map { idx ->
+      TextExplosionRenderer.samplePiecePhysicsForTest(explosionFx, idx, 80f + idx * 24f, 100f, 200f, 100f, 3990L)
     }
-    assertTrue("Characters must scatter both left and right", burstPieces.any { it.dx < -30f } && burstPieces.any { it.dx > 30f })
-    assertTrue("Characters must scatter both up and down (360°)", burstPieces.any { it.dy < -25f } && burstPieces.any { it.dy > 25f })
-    assertTrue("Characters must have varied per-char scale", burstPieces.map { it.scale }.let { it.max() - it.min() } > 0.10f)
-    assertTrue("Characters must have varied per-char rotation", burstPieces.map { it.rotZ }.let { it.max() - it.min() } > 40f)
-    assertTrue("Characters must have non-zero radial velocity for motion blur burst", burstPieces.all { kotlin.math.hypot(it.vx, it.vy) > 5f })
+    assertTrue("Characters must scatter both left and right", finalBurstPieces.any { it.dx < -40f } && finalBurstPieces.any { it.dx > 40f })
+    assertTrue("Characters must scatter both up and down (360°)", finalBurstPieces.any { it.dy < -30f } && finalBurstPieces.any { it.dy > 30f })
+    finalBurstPieces.forEach { p ->
+      val r = kotlin.math.hypot(p.dx, p.dy)
+      assertTrue("Max scatter radius must stay strictly within 90..210dp (was $r)", r in 89.5f..210.5f)
+      assertTrue("rotZ must stay within [-170, +170] (was ${p.rotZ})", p.rotZ in -170.5f..170.5f)
+      assertTrue("rotX tilt must be clamped within [-25, +25] (was ${p.rotX})", p.rotX in -25.01f..25.01f)
+      assertTrue("rotY tilt must be clamped within [-25, +25] (was ${p.rotY})", p.rotY in -25.01f..25.01f)
+      assertTrue("Scale shrinks gently to ~0.70x (was ${p.scale})", p.scale in 0.69f..0.72f)
+    }
+    // Check quartic deceleration curve at t = 0.5 (3100ms): eased = 1 - 0.5^4 = 0.9375 -> scale ~ 1 - 0.30*0.9375 = 0.71875, alpha = 0.5^1.4 ~ 0.3789
+    val midBurst = TextExplosionRenderer.samplePiecePhysicsForTest(explosionFx, 0, 120f, 100f, 200f, 100f, 3100L)
+    assertEquals(0.71875f, midBurst.scale, 0.02f)
+    assertEquals(0.3789f, midBurst.alphaMult, 0.02f)
 
     val endPiece = TextExplosionRenderer.samplePiecePhysicsForTest(explosionFx, 0, 120f, 100f, 200f, 100f, 4000L)
     assertEquals(0f, endPiece.alphaMult, 0.01f)
 
-    // 3. "AE Pop & Flicker": left-to-right staggered scale pop + opacity fade-in + tracking settle + rhythmic opacity flicker
+    // 3. Rebuilt "AE Pop & Flicker": left-to-right staggered within first 35% + bottom-to-top rise (+54->0) + 0.25->1.12->1.0 pop + hard strobe flicker
     val popFlicker = lib.findById(lib.ID_AE_POP_FLICKER)!!.buildAnimators!!.invoke(1000L, 4000L)
-    assertEquals(2, popFlicker.animators.size)
+    assertEquals(1, popFlicker.animators.size)
     val startChar0 = com.example.model.TextAnimatorEvaluator.accumulateAnimators(
       animators = popFlicker.animators, charIndex = 0, totalChars = 8, charNoSpaceIndex = 0, totalCharsNoSpace = 8,
       wordIndex = 0, totalWords = 1, lineIndex = 0, totalLines = 1, timeMs = 1000L, baseColor = 0xFFFFFFFFL
     )
-    assertTrue("Char 0 starts popped down (0-20% scale)", startChar0.scaleX in 0.05f..0.22f)
+    assertEquals(54f, startChar0.posY, 0.5f)
+    assertEquals(0.25f, startChar0.scaleX, 0.02f)
     assertEquals(0f, startChar0.opacityMult, 0.02f)
-    assertTrue("Tracking starts expanded for subtle settle", startChar0.trackingAdd > 4f)
 
+    // Sample char 0 across its entry window (1000..2050ms = first 35%) to verify rise, overshoot to 1.12x, and hard strobe dips (15% / 30%)
+    val char0Entry = (1000L..2050L step 10L).map { t ->
+      com.example.model.TextAnimatorEvaluator.accumulateAnimators(
+        animators = popFlicker.animators, charIndex = 0, totalChars = 8, charNoSpaceIndex = 0, totalCharsNoSpace = 8,
+        wordIndex = 0, totalWords = 1, lineIndex = 0, totalLines = 1, timeMs = t, baseColor = 0xFFFFFFFFL
+      )
+    }
+    assertTrue("Char 0 must overshoot scale to ~1.12x during snappy pop", char0Entry.maxOf { it.scaleX } > 1.09f)
+    assertTrue("Hard strobe flicker must hit 100% peak", char0Entry.any { it.opacityMult >= 0.99f })
+    assertTrue("Hard strobe flicker must dip cleanly to ~15%", char0Entry.any { it.opacityMult in 0.14f..0.16f })
+    assertTrue("Hard strobe flicker must dip cleanly to ~30%", char0Entry.any { it.opacityMult in 0.29f..0.31f })
+
+    // Left-to-right stagger check
     val midChar0 = com.example.model.TextAnimatorEvaluator.accumulateAnimators(
       animators = popFlicker.animators, charIndex = 0, totalChars = 8, charNoSpaceIndex = 0, totalCharsNoSpace = 8,
-      wordIndex = 0, totalWords = 1, lineIndex = 0, totalLines = 1, timeMs = 1550L, baseColor = 0xFFFFFFFFL
+      wordIndex = 0, totalWords = 1, lineIndex = 0, totalLines = 1, timeMs = 1320L, baseColor = 0xFFFFFFFFL
     )
     val midChar7 = com.example.model.TextAnimatorEvaluator.accumulateAnimators(
       animators = popFlicker.animators, charIndex = 7, totalChars = 8, charNoSpaceIndex = 7, totalCharsNoSpace = 8,
-      wordIndex = 0, totalWords = 1, lineIndex = 0, totalLines = 1, timeMs = 1550L, baseColor = 0xFFFFFFFFL
+      wordIndex = 0, totalWords = 1, lineIndex = 0, totalLines = 1, timeMs = 1320L, baseColor = 0xFFFFFFFFL
     )
-    assertTrue("Left-to-right stagger: char 0 scales up ahead of char 7", midChar0.scaleX > midChar7.scaleX + 0.1f)
+    assertTrue("Left-to-right stagger: char 0 rises ahead of char 7", midChar0.posY < midChar7.posY - 15f)
 
-    val settledChar0 = com.example.model.TextAnimatorEvaluator.accumulateAnimators(
-      animators = popFlicker.animators, charIndex = 0, totalChars = 8, charNoSpaceIndex = 0, totalCharsNoSpace = 8,
-      wordIndex = 0, totalWords = 1, lineIndex = 0, totalLines = 1, timeMs = 3900L, baseColor = 0xFFFFFFFFL
+    // Locked solidly at 100% opacity, 1.0x scale, 0dp Y after 35% of clip (2050ms)
+    val settledChar7 = com.example.model.TextAnimatorEvaluator.accumulateAnimators(
+      animators = popFlicker.animators, charIndex = 7, totalChars = 8, charNoSpaceIndex = 7, totalCharsNoSpace = 8,
+      wordIndex = 0, totalWords = 1, lineIndex = 0, totalLines = 1, timeMs = 2100L, baseColor = 0xFFFFFFFFL
     )
-    assertEquals(1f, settledChar0.scaleX, 0.01f)
-    assertEquals(1f, settledChar0.opacityMult, 0.01f)
-    assertEquals(0f, settledChar0.trackingAdd, 0.01f)
+    assertEquals(0f, settledChar7.posY, 0.01f)
+    assertEquals(1f, settledChar7.scaleX, 0.01f)
+    assertEquals(1f, settledChar7.opacityMult, 0.01f)
 
-    // Rhythmic opacity flicker pulses during reveal/hold
-    val flickerSamples = (1300L..3200L step 40L).flatMap { t ->
-      (0 until 8).map { ci ->
-        com.example.model.TextAnimatorEvaluator.accumulateAnimators(
-          animators = listOf(popFlicker.animators[1]), charIndex = ci, totalChars = 8, charNoSpaceIndex = ci, totalCharsNoSpace = 8,
-          wordIndex = 0, totalWords = 1, lineIndex = 0, totalLines = 1, timeMs = t, baseColor = 0xFFFFFFFFL
-        ).opacityMult
-      }
-    }
-    assertTrue("Rhythmic flicker must dip opacity cleanly", flickerSamples.any { it < 0.35f })
-    assertTrue("Rhythmic flicker must pulse back to full opacity", flickerSamples.any { it > 0.95f })
-
-    // 4. "One-Word Vertical Blur Hue": 90° vertical directional blur entry/exit + continuous 0->360° Hue Shift + exit fade
+    // 4. Rebuilt "One-Word Vertical Blur Hue": 12-pass 90° vertical streak first/last 20% + vivid 2x 360° HSV colorizer on white text + 1.12->1.0 settle
     val oneWordItem = lib.findById(lib.ID_ONE_WORD_VERTICAL_BLUR_HUE)!!
     val oneWordFx = oneWordItem.buildEffects!!.invoke(1000L, 4000L)
     val dirBlur = oneWordFx.first { it.definitionId == EffectCatalog.ID_BLUR_DIRECTIONAL_BLUR }
     val hueShift = oneWordFx.first { it.definitionId == EffectCatalog.ID_CL_HUE_SHIFT }
+    assertEquals("one_word_vertical_blur_hue", dirBlur.extraData["presetProfile"])
+    assertEquals("1", hueShift.extraData["colorizeWhite"])
     assertEquals(90f, dirBlur.eval("angle", 1000L, 0f), 0.01f)
-    assertTrue("Strong vertical blur smear on entry", dirBlur.eval("strength", 1000L, 0f) >= 0.80f)
-    assertEquals(0f, dirBlur.eval("strength", 2500L, -1f), 0.01f)
-    assertTrue("Strong vertical blur smear on exit", dirBlur.eval("strength", 4000L, 0f) >= 0.80f)
+    assertEquals(1.0f, dirBlur.eval("strength", 1000L, 0f), 0.01f)
+    assertEquals(0f, dirBlur.eval("strength", 1600L, -1f), 0.01f) // 20% mark -> 0dp sharp
+    assertEquals(0f, dirBlur.eval("strength", 3400L, -1f), 0.01f) // 80% mark -> still sharp
+    assertEquals(1.0f, dirBlur.eval("strength", 4000L, 0f), 0.01f) // 100% -> full smear
     assertEquals(0f, hueShift.eval("hueShift", 1000L, -1f), 0.01f)
-    assertEquals(180f, hueShift.eval("hueShift", 2500L, -1f), 1.0f)
-    assertEquals(360f, hueShift.eval("hueShift", 4000L, -1f), 0.01f)
+    assertEquals(360f, hueShift.eval("hueShift", 2500L, -1f), 1.0f) // 2x full 360° cycle
+    assertEquals(720f, hueShift.eval("hueShift", 4000L, -1f), 0.01f)
     val oneWordAnim = oneWordItem.buildAnimators!!.invoke(1000L, 4000L)
-    val midOpacity = com.example.model.TextAnimatorEvaluator.accumulateAnimators(
+    val startOneWord = com.example.model.TextAnimatorEvaluator.accumulateAnimators(
       animators = oneWordAnim.animators, charIndex = 0, totalChars = 5, charNoSpaceIndex = 0, totalCharsNoSpace = 5,
-      wordIndex = 0, totalWords = 1, lineIndex = 0, totalLines = 1, timeMs = 2500L, baseColor = 0xFF38BDF8L
-    ).opacityMult
-    val exitOpacity = com.example.model.TextAnimatorEvaluator.accumulateAnimators(
+      wordIndex = 0, totalWords = 1, lineIndex = 0, totalLines = 1, timeMs = 1000L, baseColor = 0xFFFFFFFFL
+    )
+    assertEquals(1.12f, startOneWord.scaleX, 0.01f)
+    val midOneWord = com.example.model.TextAnimatorEvaluator.accumulateAnimators(
       animators = oneWordAnim.animators, charIndex = 0, totalChars = 5, charNoSpaceIndex = 0, totalCharsNoSpace = 5,
-      wordIndex = 0, totalWords = 1, lineIndex = 0, totalLines = 1, timeMs = 4000L, baseColor = 0xFF38BDF8L
-    ).opacityMult
-    assertEquals(1f, midOpacity, 0.01f)
-    assertEquals(0f, exitOpacity, 0.01f)
+      wordIndex = 0, totalWords = 1, lineIndex = 0, totalLines = 1, timeMs = 2500L, baseColor = 0xFFFFFFFFL
+    )
+    assertEquals(1.0f, midOneWord.scaleX, 0.01f)
+    assertEquals(1.0f, midOneWord.opacityMult, 0.01f)
+    val exitOneWord = com.example.model.TextAnimatorEvaluator.accumulateAnimators(
+      animators = oneWordAnim.animators, charIndex = 0, totalChars = 5, charNoSpaceIndex = 0, totalCharsNoSpace = 5,
+      wordIndex = 0, totalWords = 1, lineIndex = 0, totalLines = 1, timeMs = 4000L, baseColor = 0xFFFFFFFFL
+    )
+    assertEquals(0f, exitOneWord.opacityMult, 0.01f)
 
-    // 5. "Word Rise Blur Reveal": word-by-word Y-rise + blur-to-sharp + opacity in, clean blur + fade-out at end
+    // 5. Polished "Word Rise Blur Reveal": 40% word overlap within first 40% of clip, +50dp -> 0dp cubic ease-out, 14px -> 0px blur, clean exit blur + fade
     val wordRise = lib.findById(lib.ID_WORD_RISE_BLUR_REVEAL)!!.buildAnimators!!.invoke(1000L, 4000L)
     assertEquals(com.example.model.AnchorPointGrouping.WORD, wordRise.anchorGrouping)
     val w0Start = com.example.model.TextAnimatorEvaluator.accumulateAnimators(
       animators = wordRise.animators, charIndex = 0, totalChars = 15, charNoSpaceIndex = 0, totalCharsNoSpace = 13,
       wordIndex = 0, totalWords = 3, lineIndex = 0, totalLines = 1, timeMs = 1000L, baseColor = 0xFFFFFFFFL
     )
-    assertTrue("Word starts below baseline (positive Y)", w0Start.posY > 50f)
-    assertTrue("Word starts blurred", w0Start.blurPx >= 12f)
+    assertEquals(50f, w0Start.posY, 0.5f)
+    assertTrue("Word starts with soft blur in 12..16px", w0Start.blurPx in 12f..16f)
     assertEquals(0f, w0Start.opacityMult, 0.02f)
 
     val w0MidIn = com.example.model.TextAnimatorEvaluator.accumulateAnimators(
       animators = wordRise.animators, charIndex = 0, totalChars = 15, charNoSpaceIndex = 0, totalCharsNoSpace = 13,
-      wordIndex = 0, totalWords = 3, lineIndex = 0, totalLines = 1, timeMs = 1500L, baseColor = 0xFFFFFFFFL
+      wordIndex = 0, totalWords = 3, lineIndex = 0, totalLines = 1, timeMs = 1450L, baseColor = 0xFFFFFFFFL
     )
     val w2MidIn = com.example.model.TextAnimatorEvaluator.accumulateAnimators(
       animators = wordRise.animators, charIndex = 10, totalChars = 15, charNoSpaceIndex = 8, totalCharsNoSpace = 13,
-      wordIndex = 2, totalWords = 3, lineIndex = 0, totalLines = 1, timeMs = 1500L, baseColor = 0xFFFFFFFFL
+      wordIndex = 2, totalWords = 3, lineIndex = 0, totalLines = 1, timeMs = 1450L, baseColor = 0xFFFFFFFFL
     )
-    assertTrue("Word 0 rises ahead of Word 2", w0MidIn.posY < w2MidIn.posY - 10f)
-    assertTrue("Word 0 sharpens ahead of Word 2", w0MidIn.blurPx < w2MidIn.blurPx - 2f)
+    assertTrue("Word 0 rises ahead of Word 2", w0MidIn.posY < w2MidIn.posY - 15f)
+    assertTrue("Word 0 sharpens ahead of Word 2", w0MidIn.blurPx < w2MidIn.blurPx - 4f)
 
-    val w0Hold = com.example.model.TextAnimatorEvaluator.accumulateAnimators(
-      animators = wordRise.animators, charIndex = 0, totalChars = 15, charNoSpaceIndex = 0, totalCharsNoSpace = 13,
-      wordIndex = 0, totalWords = 3, lineIndex = 0, totalLines = 1, timeMs = 2800L, baseColor = 0xFFFFFFFFL
+    // Fully revealed at 40% of clip (2200ms)
+    val w2Done = com.example.model.TextAnimatorEvaluator.accumulateAnimators(
+      animators = wordRise.animators, charIndex = 10, totalChars = 15, charNoSpaceIndex = 8, totalCharsNoSpace = 13,
+      wordIndex = 2, totalWords = 3, lineIndex = 0, totalLines = 1, timeMs = 2200L, baseColor = 0xFFFFFFFFL
     )
-    assertEquals(0f, w0Hold.posY, 0.01f)
-    assertEquals(0f, w0Hold.blurPx, 0.01f)
-    assertEquals(1f, w0Hold.opacityMult, 0.01f)
+    assertEquals(0f, w2Done.posY, 0.01f)
+    assertEquals(0f, w2Done.blurPx, 0.01f)
+    assertEquals(1f, w2Done.opacityMult, 0.01f)
 
     val w0End = com.example.model.TextAnimatorEvaluator.accumulateAnimators(
       animators = wordRise.animators, charIndex = 0, totalChars = 15, charNoSpaceIndex = 0, totalCharsNoSpace = 13,
       wordIndex = 0, totalWords = 3, lineIndex = 0, totalLines = 1, timeMs = 4000L, baseColor = 0xFFFFFFFFL
     )
-    assertTrue("Clean exit blur at clip end", w0End.blurPx >= 15f)
+    assertTrue("Clean exit blur at clip end (12..16px)", w0End.blurPx in 12f..16f)
     assertEquals(0f, w0End.opacityMult, 0.01f)
 
-    // 6. "Turbulent Displace Text": readable strength, smooth scale, animated evolution & offset keyframes
+    // 6. Rebuilt "Turbulent Displace Text": 20x12 animated mesh liquid/heat-wave warp formula
     val turbFx = lib.findById(lib.ID_TURBULENT_DISPLACE_TEXT)!!.buildEffects!!.invoke(1000L, 4000L).single()
     assertEquals(EffectCatalog.ID_DW_TURBULENT_DISPLACE, turbFx.definitionId)
-    val strength = turbFx.eval("strength", 2500L, 0f)
-    assertTrue("Strength must be balanced for readable text ($strength)", strength in 0.04f..0.12f)
-    assertTrue("Scale must be smooth for liquid text wave", turbFx.eval("scale", 2500L, 0f) >= 1.2f)
-    val evoStart = turbFx.eval("evolution", 1000L, 0f)
-    val evoEnd = turbFx.eval("evolution", 4000L, 0f)
-    assertTrue("Evolution must animate cleanly across clip ($evoStart -> $evoEnd)", evoEnd - evoStart >= 3.0f)
-    val offYStart = turbFx.eval("offset_y", 1000L, 0f)
-    val offYEnd = turbFx.eval("offset_y", 4000L, 0f)
-    assertTrue("Offset Y must animate smoothly across clip", kotlin.math.abs(offYEnd - offYStart) >= 20f)
+    assertEquals("turbulent_displace_mesh_wave", turbFx.extraData["presetProfile"])
+    val (dx0, dy0) = com.example.engine.effects.DistortionWarpStandardRendererB.computeLiquidWaveDisplacement(100f, 80f, 0f)
+    val (dx1, dy1) = com.example.engine.effects.DistortionWarpStandardRendererB.computeLiquidWaveDisplacement(100f, 80f, 0.5f)
+    assertTrue("Wave displacement must animate continuously over time", kotlin.math.abs(dx1 - dx0) > 2f || kotlin.math.abs(dy1 - dy0) > 2f)
+    assertTrue("Wave displacement amplitude must stay bounded & organic", kotlin.math.abs(dx0) <= 22.1f && kotlin.math.abs(dy0) <= 22.1f)
+  }
+
+  @Test
+  fun audioDspEffects_noiseGateFiltersEqReverbPitchLimiter_andBuiltInSfxLibrary() {
+    val sr = 44_100
+    val frames = sr / 2 // 0.5s stereo
+
+    fun makeSineStereo(freqHz: Double, amp: Float): FloatArray {
+      val buf = FloatArray(frames * 2)
+      for (f in 0 until frames) {
+        val s = (kotlin.math.sin(2.0 * Math.PI * freqHz * f / sr) * amp).toFloat()
+        buf[f * 2] = s
+        buf[f * 2 + 1] = s
+      }
+      return buf
+    }
+
+    fun rmsEnergy(buf: FloatArray, startFrame: Int = frames / 4, endFrame: Int = frames): Float {
+      var sum = 0.0
+      var count = 0
+      for (f in startFrame until endFrame) {
+        val l = buf[f * 2].toDouble()
+        val r = buf[f * 2 + 1].toDouble()
+        sum += l * l + r * r
+        count += 2
+      }
+      return kotlin.math.sqrt(sum / count.coerceAtLeast(1)).toFloat()
+    }
+
+    // 1. Noise Gate silences quiet mic hiss (-55 dB) while passing loud voice (-6 dB)
+    val quietHiss = makeSineStereo(1000.0, 0.0018f) // ~ -55 dB
+    val loudVoice = makeSineStereo(1000.0, 0.5f)    // ~ -6 dB
+    val gateCfg = com.example.engine.AudioFxConfig(
+      noiseGateEnabled = true,
+      noiseGateThresholdDb = -30f,
+      noiseGateAttackMs = 5f,
+      noiseGateReleaseMs = 60f,
+      limiterEnabled = false
+    )
+    com.example.engine.AudioDspEffects.processStereoFloatInPlace(quietHiss, frames, sr, gateCfg)
+    com.example.engine.AudioDspEffects.processStereoFloatInPlace(loudVoice, frames, sr, gateCfg)
+    assertTrue("Quiet mic hiss must be silenced by Noise Gate", rmsEnergy(quietHiss) < 0.0002f)
+    assertTrue("Loud voice above threshold must pass cleanly", rmsEnergy(loudVoice) > 0.30f)
+
+    // 2. Low-Pass Filter attenuates 8kHz while passing 200Hz
+    val lpLow = makeSineStereo(200.0, 0.5f)
+    val lpHigh = makeSineStereo(8000.0, 0.5f)
+    val lpCfg = com.example.engine.AudioFxConfig(
+      filterType = com.example.engine.AudioFilterType.LOW_PASS,
+      filterCutoffHz = 600f,
+      filterResonance = 0.707f,
+      limiterEnabled = false
+    )
+    com.example.engine.AudioDspEffects.processStereoFloatInPlace(lpLow, frames, sr, lpCfg)
+    com.example.engine.AudioDspEffects.processStereoFloatInPlace(lpHigh, frames, sr, lpCfg)
+    assertTrue("Low-Pass must preserve 200Hz", rmsEnergy(lpLow) > 0.25f)
+    assertTrue("Low-Pass must strongly attenuate 8kHz", rmsEnergy(lpHigh) < 0.05f)
+
+    // 3. High-Pass Filter removes 60Hz rumble while preserving 3kHz voice brilliance
+    val hpLow = makeSineStereo(60.0, 0.5f)
+    val hpHigh = makeSineStereo(3000.0, 0.5f)
+    val hpCfg = com.example.engine.AudioFxConfig(
+      filterType = com.example.engine.AudioFilterType.HIGH_PASS,
+      filterCutoffHz = 400f,
+      filterResonance = 0.707f,
+      limiterEnabled = false
+    )
+    com.example.engine.AudioDspEffects.processStereoFloatInPlace(hpLow, frames, sr, hpCfg)
+    com.example.engine.AudioDspEffects.processStereoFloatInPlace(hpHigh, frames, sr, hpCfg)
+    assertTrue("High-Pass must attenuate 60Hz rumble", rmsEnergy(hpLow) < 0.05f)
+    assertTrue("High-Pass must preserve 3kHz", rmsEnergy(hpHigh) > 0.28f)
+
+    // 4. Band-Pass Radio/Telephone filter passes 1.4kHz mid-band and cuts 55Hz sub-bass
+    val radioSub = makeSineStereo(55.0, 0.5f)
+    val radioMid = makeSineStereo(1450.0, 0.5f)
+    val radioCfg = com.example.engine.AudioFxConfig.RADIO_TELEPHONE.copy(noiseGateEnabled = false, eqEnabled = false, volumeGainDb = 0f)
+    com.example.engine.AudioDspEffects.processStereoFloatInPlace(radioSub, frames, sr, radioCfg)
+    com.example.engine.AudioDspEffects.processStereoFloatInPlace(radioMid, frames, sr, radioCfg)
+    assertTrue("Radio filter must cut sub-bass rumble", rmsEnergy(radioSub) < rmsEnergy(radioMid) * 0.25f)
+
+    // 5. 3-Band EQ + Bass Boost, Reverb/Echo tail, Pitch Shift & Brickwall Limiter (no clipping/NaN)
+    val impulse = FloatArray(frames * 2)
+    for (f in 0 until 200) {
+      val s = (kotlin.math.sin(2.0 * Math.PI * 440.0 * f / sr) * 0.7f).toFloat()
+      impulse[f * 2] = s
+      impulse[f * 2 + 1] = s
+    }
+    val fxFull = com.example.engine.AudioFxConfig(
+      eqEnabled = true,
+      eqBassDb = 6f,
+      eqMidDb = 3f,
+      eqTrebleDb = 4f,
+      bassBoostDb = 6f,
+      reverbEnabled = true,
+      reverbRoomSize = 0.7f,
+      reverbWetDry = 0.5f,
+      echoDelayMs = 120f,
+      pitchSemitones = 4f,
+      volumeGainDb = 16f,
+      limiterEnabled = true
+    )
+    com.example.engine.AudioDspEffects.processStereoFloatInPlace(impulse, frames, sr, fxFull)
+    assertTrue("Reverb/Echo must create tail energy after impulse ends", rmsEnergy(impulse, frames / 2, frames) > 0.005f)
+    for (sample in impulse) {
+      assertFalse("DSP output must never contain NaN", sample.isNaN())
+      assertTrue("Brickwall limiter must keep all samples strictly within [-1, 1]", kotlin.math.abs(sample) <= 1.001f)
+    }
+
+    // 6. Built-in SFX Library covers all 4 categories with 14 synthesized 44.1kHz stereo WAV clips
+    val lib = com.example.engine.BuiltInSfxLibrary
+    assertTrue("Catalog must contain at least 14 SFX", lib.catalog.size >= 14)
+    assertTrue(lib.byCategory(com.example.engine.SfxCategory.TRANSITIONS).size >= 4)
+    assertTrue(lib.byCategory(com.example.engine.SfxCategory.IMPACTS).size >= 4)
+    assertTrue(lib.byCategory(com.example.engine.SfxCategory.UI_POP).size >= 4)
+    assertTrue(lib.byCategory(com.example.engine.SfxCategory.RISERS).size >= 2)
+    lib.catalog.forEach { sfx ->
+      val pcm = lib.synthesizeStereoPcm16(sfx.id)
+      assertTrue("${sfx.title} must synthesize stereo PCM frames", pcm.size >= 2048 && pcm.size % 2 == 0)
+      val peak = pcm.maxOf { kotlin.math.abs(it.toInt()) }
+      assertTrue("${sfx.title} must be non-silent (peak=$peak)", peak > 3000)
+      val peaks = lib.generatePreviewPeaks(sfx.id, 24)
+      assertEquals(24, peaks.size)
+    }
+  }
+
+  @Test
+  fun accountManager_pbkdf2HashingValidationBackupRecovery_andFeedbackCategories() {
+    val am = com.example.data.AccountManager
+
+    // 1. Username & Password validation
+    assertNotNull(am.validateUsername("ab"))
+    assertNotNull(am.validateUsername("bad user!"))
+    assertNull(am.validateUsername("alex_editor.99"))
+    assertNotNull(am.validatePassword("12345"))
+    assertNull(am.validatePassword("Str0ngPass!"))
+
+    // 2. PBKDF2-HMAC-SHA256 salted password hashing (unique salts + constant-time verification)
+    val (salt1, hash1) = am.hashPassword("MySecretPass42!")
+    val (salt2, hash2) = am.hashPassword("MySecretPass42!")
+    assertNotEquals("Each signup must generate a unique cryptographic salt", salt1, salt2)
+    assertNotEquals("Salted hashes must differ even for identical passwords", hash1, hash2)
+    assertTrue(am.verifyPassword("MySecretPass42!", salt1, hash1))
+    assertTrue(am.verifyPassword("MySecretPass42!", salt2, hash2))
+    assertFalse(am.verifyPassword("WrongPassword!", salt1, hash1))
+
+    // 3. Reinstall-safe AccountBackupBundle round-trip (preserves account credentials, linked projects & AudioFxConfig)
+    // 3. Safe backup filename sanitization (path-traversal resistant)
+    val safeName = am.backupFileNameForUsername("creator_pro")
+    assertEquals("ae_studio_backup_creator_pro.aeaccount.json", safeName)
+    assertFalse(am.backupFileNameForUsername("../../etc/passwd").contains("/"))
+    assertFalse(am.backupFileNameForUsername("../../etc/passwd").contains(".."))
+
+    // 4. Top Bar Feedback exact 3 category options
+    val categories = com.example.ui.StudioFeedbackCategory.entries.map { it.label }
+    assertEquals(
+      listOf("Bug", "Feedback", "Suggestion for effects and feature"),
+      categories
+    )
+  }
+
+  @Test
+  fun twixtorProUpgrade_velocityPresets_continuousIntegration_modesSensitivityAndVelocityBlur() {
+    val engine = com.example.engine.TwixtorVideoEngine
+
+    // 1. Speed % range covers 5%..400% (0.05x..4.00x) and scales duration accurately
+    assertEquals(0.05f, engine.MIN_TWIXTOR_SPEED, 0.0001f)
+    assertEquals(4.00f, engine.MAX_TWIXTOR_SPEED, 0.0001f)
+    assertEquals(40_000L, engine.computeAdjustedDurationMs(2_000L, 0L, 0.05f))
+    assertEquals(500L, engine.computeAdjustedDurationMs(2_000L, 0L, 4.00f))
+
+    // 2. All 3 1-Tap Twixtor Velocity Presets generate authentic Speed % curves with smooth Bezier transitions
+    val aeSpec = engine.buildTwixtorVelocityPreset(
+      com.example.engine.TwixtorVideoEngine.TwixtorVelocityPreset.AE_FAST_SLOW_FAST,
+      startMs = 1_000L,
+      clipDurationMs = 4_000L
+    )
+    assertTrue("AE Fast-Slow-Fast must enable velocity curve", aeSpec.useRamp)
+    assertEquals(com.example.model.TwixtorInterpMode.OPTICAL_FLOW, aeSpec.interpMode)
+    assertEquals(0.70f, aeSpec.motionSensitivity, 0.001f)
+    assertEquals(0.35f, aeSpec.motionBlurAmount, 0.001f)
+    assertEquals(250f, aeSpec.velocityCurve.evaluate(1_000L), 0.5f)
+    assertEquals(12f, aeSpec.velocityCurve.evaluate(3_000L), 0.5f)
+    assertEquals(220f, aeSpec.velocityCurve.evaluate(5_000L), 0.5f)
+
+    // Continuous velocity integral across 250% -> 12% -> 220% must be strictly monotonic with zero frame jumps
+    val stepUs = 1_000_000.0 / 60.0
+    var prevSrcUs = -1.0
+    var maxFastStepUs = 0.0
+    var minSlowStepUs = Double.MAX_VALUE
+    for (i in 0..240) {
+      val tUs = 1_000_000L + (i * stepUs).toLong()
+      val srcUs = engine.integrateSpeedPropertyUs(aeSpec.velocityCurve, 1_000_000L, tUs)
+      if (prevSrcUs >= 0.0) {
+        val delta = srcUs - prevSrcUs
+        assertTrue("Continuous velocity integration must never stall or jump backward (step $i delta=$delta)", delta > 1_000.0)
+        assertTrue("Continuous velocity integration must never jump abruptly (step $i delta=$delta)", delta < 48_000.0)
+        if (delta > maxFastStepUs) maxFastStepUs = delta
+        if (delta < minSlowStepUs) minSlowStepUs = delta
+      }
+      prevSrcUs = srcUs
+    }
+    assertTrue("Fast ramp-in should advance much faster than 12% slow-mo hold ($maxFastStepUs vs $minSlowStepUs)", maxFastStepUs > minSlowStepUs * 12.0)
+
+    val ultra15Spec = engine.buildTwixtorVelocityPreset(
+      com.example.engine.TwixtorVideoEngine.TwixtorVelocityPreset.ULTRA_SMOOTH_15,
+      startMs = 0L,
+      clipDurationMs = 3_000L
+    )
+    assertFalse("Ultra Smooth 15% uses constant 15% speed", ultra15Spec.useRamp)
+    assertEquals(0.15f, ultra15Spec.speed, 0.001f)
+    assertEquals(15f, ultra15Spec.velocityCurve.evaluate(1_500L), 0.1f)
+
+    val beatDropSpec = engine.buildTwixtorVelocityPreset(
+      com.example.engine.TwixtorVideoEngine.TwixtorVelocityPreset.BEAT_DROP_RAMP,
+      startMs = 0L,
+      clipDurationMs = 4_000L
+    )
+    assertTrue("Beat Drop Ramp must enable velocity curve", beatDropSpec.useRamp)
+    assertEquals(300f, beatDropSpec.velocityCurve.evaluate(0L), 0.5f)
+    assertEquals(10f, beatDropSpec.velocityCurve.evaluate(2_400L), 0.5f)
+
+    // 3. Velocity-scaled motion blur boost during fast ramps (> 1.05x) vs crisp subtle blend during slow-mo
+    val slowBlurMult = com.example.engine.TwixtorOpticalFlow.computeVelocityBlurMultiplier(0.15f)
+    val fastBlurMult = com.example.engine.TwixtorOpticalFlow.computeVelocityBlurMultiplier(2.50f)
+    assertTrue("Fast ramp velocity blur multiplier ($fastBlurMult) must exceed slow-mo ($slowBlurMult)", fastBlurMult > slowBlurMult * 1.8f)
+
+    assertTrue(
+      "Fast speed-ramp segments with Motion Blur Comp > 0 must run Twixtor synthesis",
+      engine.shouldRunTwixtorSynthesis(
+        effectiveSpeed = 2.50f,
+        smooth = true,
+        topazFpsBoost = false,
+        interpMode = com.example.model.TwixtorInterpMode.OPTICAL_FLOW,
+        motionBlurEnabled = true,
+        motionBlurAmount = 0.35f,
+        isRamped = true
+      )
+    )
+    assertFalse(
+      "Fast speed-ramp segments with Frame Blend mode should not run optical-flow blur pass",
+      engine.shouldRunTwixtorSynthesis(
+        effectiveSpeed = 2.50f,
+        smooth = true,
+        topazFpsBoost = false,
+        interpMode = com.example.model.TwixtorInterpMode.FRAME_BLEND,
+        motionBlurEnabled = true,
+        motionBlurAmount = 0.35f,
+        isRamped = true
+      )
+    )
+
+    // 4. All 3 Frame Interp Modes (OPTICAL_FLOW, MOTION_WEIGHTED, FRAME_BLEND) behave distinctly on moving object
+    val w = 128
+    val h = 96
+    val pxA = IntArray(w * h) { idx ->
+      val x = idx % w
+      val y = idx / w
+      if (x in 24..47 && y in 36..59) 0xFFFFFFFF.toInt() else 0xFF101218.toInt()
+    }
+    val pxB = IntArray(w * h) { idx ->
+      val x = idx % w
+      val y = idx / w
+      if (x in 40..63 && y in 36..59) 0xFFFFFFFF.toInt() else 0xFF101218.toInt()
+    }
+    fun lumaAt(px: IntArray, x: Int, y: Int): Int {
+      val c = px[y * w + x]
+      return (((c ushr 16) and 0xFF) + ((c ushr 8) and 0xFF) + (c and 0xFF)) / 3
+    }
+
+    val outOptical = IntArray(w * h)
+    val outWeighted = IntArray(w * h)
+    val outBlend = IntArray(w * h)
+    com.example.engine.TwixtorOpticalFlow.synthesizePixelsInto(
+      pxA, pxB, outOptical, w, h, alpha = 0.5f, pairCacheKey = null,
+      motionBlurEnabled = false, motionSensitivity = 0.70f,
+      interpMode = com.example.model.TwixtorInterpMode.OPTICAL_FLOW
+    )
+    com.example.engine.TwixtorOpticalFlow.synthesizePixelsInto(
+      pxA, pxB, outWeighted, w, h, alpha = 0.5f, pairCacheKey = null,
+      motionBlurEnabled = false, motionSensitivity = 0.70f,
+      interpMode = com.example.model.TwixtorInterpMode.MOTION_WEIGHTED
+    )
+    com.example.engine.TwixtorOpticalFlow.synthesizePixelsInto(
+      pxA, pxB, outBlend, w, h, alpha = 0.5f, pairCacheKey = null,
+      motionBlurEnabled = false, motionSensitivity = 0.70f,
+      interpMode = com.example.model.TwixtorInterpMode.FRAME_BLEND
+    )
+
+    // Frame Blend leaves a ~50% double-exposure ghost at old position x=26 (~135 luma), whereas Optical Flow eliminates it!
+    val blendOldGhost = lumaAt(outBlend, 26, 48)
+    val opticalOldGhost = lumaAt(outOptical, 26, 48)
+    val weightedCenter = lumaAt(outWeighted, 44, 48)
+    assertTrue("Frame Blend should cross-dissolve old position (~135 luma, got $blendOldGhost)", blendOldGhost in 115..155)
+    assertTrue("Optical Flow must eliminate double-exposure ghosting ($opticalOldGhost vs $blendOldGhost)", opticalOldGhost < 55)
+    assertTrue("Motion Weighted must preserve bright warped center (got $weightedCenter)", weightedCenter > 210)
   }
 }
+
+

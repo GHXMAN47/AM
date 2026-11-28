@@ -439,6 +439,7 @@ internal class EglSurfaceInputRenderer(
                 }
                 // Release GPU effect shaders & FBOs while our EGLContext is still current
                 GpuEffectsPipeline.releaseForCurrentContext()
+                TwixtorOpticalFlowGpuPipeline.releaseForCurrentContext()
                 com.example.engine.effects.ThreeDShapeRenderer.releaseForCurrentContext()
                 com.example.engine.effects.AiCleanEnhanceGpuPipeline.releaseForCurrentContext()
                 if (textureId != 0) {

@@ -49,7 +49,8 @@ object StudioPresetLibrary {
     private fun fx(
         id: String,
         params: Map<String, AnimatedProperty> = emptyMap(),
-        colors: Map<String, Long> = emptyMap()
+        colors: Map<String, Long> = emptyMap(),
+        extraData: Map<String, String> = emptyMap()
     ): EffectInstance {
         val base = EffectCatalog.findById(id)?.createInstance()
             ?: EffectInstance(definitionId = id)
@@ -61,14 +62,15 @@ object StudioPresetLibrary {
             enabled = true,
             params = mergedParams,
             colorValue = colors.values.firstOrNull() ?: base.colorValue,
-            colors = mergedColors
+            colors = mergedColors,
+            extraData = base.extraData + extraData
         )
     }
 
     /**
-     * Builds the clean "One-Word Vertical Blur Hue" effect stack:
-     * 1. Directional Blur (90° vertical smear on entry -> 0% sharp hold -> vertical smear on exit)
-     * 2. Hue Shift (smooth 0° -> 360° full-spectrum continuous hue rotation over clip duration)
+     * Builds the rebuilt "One-Word Vertical Blur Hue" effect stack:
+     * 1. Directional Blur (90° multi-sample vertical streak up to ±60dp in first 20% -> 0dp sharp -> last 20% smear)
+     * 2. Hue Shift (vivid HSV colorizer cycling (progress * 360 * 2) % 360 at S=0.85, V=1.0 even on white #FFFFFF text)
      * Zero glow, zero shadow, zero stroke.
      */
     internal fun buildOneWordVerticalBlurHueEffects(
@@ -78,18 +80,16 @@ object StudioPresetLibrary {
         val safeStart = layerStartMs.coerceAtLeast(0L)
         val dur = (layerEndMs - safeStart).coerceAtLeast(600L)
         val safeEnd = safeStart + dur
-        val inDur = (dur * 0.22f).toLong().coerceIn(140L, 420L)
-        val inEndMs = safeStart + inDur
-        val outDur = (dur * 0.22f).toLong().coerceIn(140L, 420L)
-        val outStartMs = (safeEnd - outDur).coerceAtLeast(inEndMs + 100L)
+        val inEndMs = safeStart + (dur * 0.20f).toLong().coerceAtLeast(120L)
+        val outStartMs = (safeEnd - (dur * 0.20f).toLong().coerceAtLeast(120L)).coerceAtLeast(inEndMs + 100L)
 
         val blurStrength = AnimatedProperty(
-            baseValue = 0.95f,
+            baseValue = 1.0f,
             keyframes = listOf(
-                Keyframe(timeMs = safeStart, value = 0.95f, easingToNext = EasingCurve.fromPreset(EasingPreset.EXPO_OUT)),
+                Keyframe(timeMs = safeStart, value = 1.0f, easingToNext = EasingCurve.fromPreset(EasingPreset.EXPO_OUT)),
                 Keyframe(timeMs = inEndMs, value = 0f, easingToNext = EasingCurve.fromPreset(EasingPreset.LINEAR)),
                 Keyframe(timeMs = outStartMs, value = 0f, easingToNext = EasingCurve.fromPreset(EasingPreset.EASE_IN)),
-                Keyframe(timeMs = safeEnd, value = 0.95f, easingToNext = EasingCurve.fromPreset(EasingPreset.LINEAR))
+                Keyframe(timeMs = safeEnd, value = 1.0f, easingToNext = EasingCurve.fromPreset(EasingPreset.LINEAR))
             )
         )
 
@@ -98,7 +98,8 @@ object StudioPresetLibrary {
             params = mapOf(
                 "strength" to blurStrength,
                 "angle" to AnimatedProperty(90f)
-            )
+            ),
+            extraData = mapOf("presetProfile" to "one_word_vertical_blur_hue")
         )
 
         val hueShift = fx(
@@ -108,9 +109,13 @@ object StudioPresetLibrary {
                     baseValue = 0f,
                     keyframes = listOf(
                         Keyframe(timeMs = safeStart, value = 0f, easingToNext = EasingCurve.fromPreset(EasingPreset.LINEAR)),
-                        Keyframe(timeMs = safeEnd, value = 360f, easingToNext = EasingCurve.fromPreset(EasingPreset.LINEAR))
+                        Keyframe(timeMs = safeEnd, value = 720f, easingToNext = EasingCurve.fromPreset(EasingPreset.LINEAR))
                     )
                 )
+            ),
+            extraData = mapOf(
+                "colorizeWhite" to "1",
+                "colorizeSat" to "0.85"
             )
         )
 
@@ -118,8 +123,8 @@ object StudioPresetLibrary {
     }
 
     /**
-     * Clean entry & exit opacity envelope paired with "One-Word Vertical Blur Hue"
-     * so the word snaps in cleanly and fades out smoothly during the exit vertical blur smear.
+     * Clean entry scale settle (1.12x -> 1.0x over first 20%) & exit opacity fade (last 20%)
+     * paired with "One-Word Vertical Blur Hue". Zero glow, zero shadow.
      */
     internal fun buildOneWordVerticalBlurHueAnimators(
         layerStartMs: Long,
@@ -128,15 +133,25 @@ object StudioPresetLibrary {
         val safeStart = layerStartMs.coerceAtLeast(0L)
         val dur = (layerEndMs - safeStart).coerceAtLeast(600L)
         val safeEnd = safeStart + dur
-        val inFadeMs = safeStart + (dur * 0.10f).toLong().coerceIn(70L, 200L)
-        val outStartMs = (safeEnd - (dur * 0.22f).toLong().coerceIn(140L, 420L)).coerceAtLeast(inFadeMs + 120L)
+        val inFadeMs = safeStart + (dur * 0.06f).toLong().coerceIn(50L, 140L)
+        val inEndMs = safeStart + (dur * 0.20f).toLong().coerceAtLeast(120L)
+        val outStartMs = (safeEnd - (dur * 0.20f).toLong().coerceAtLeast(120L)).coerceAtLeast(inEndMs + 100L)
+
+        val scaleProp = AnimatedProperty(
+            baseValue = 1.12f,
+            keyframes = listOf(
+                Keyframe(timeMs = safeStart, value = 1.12f, easingToNext = EasingCurve.fromPreset(EasingPreset.EASE_OUT)),
+                Keyframe(timeMs = inEndMs, value = 1.0f, easingToNext = EasingCurve.fromPreset(EasingPreset.LINEAR)),
+                Keyframe(timeMs = safeEnd, value = 1.0f, easingToNext = EasingCurve.fromPreset(EasingPreset.LINEAR))
+            )
+        )
 
         return TextPresetBuildResult(
             enablePerChar3D = false,
-            anchorGrouping = AnchorPointGrouping.WORD,
+            anchorGrouping = AnchorPointGrouping.ALL,
             animators = listOf(
                 TextAnimator(
-                    name = "Animator 1 (Entry & Exit Opacity)",
+                    name = "Animator 1 (Vertical Streak Settle & Exit Fade)",
                     enable3D = false,
                     rangeSelector = RangeSelector(
                         start = AnimatedProperty(0f),
@@ -147,11 +162,16 @@ object StudioPresetLibrary {
                         easeHigh = AnimatedProperty(0f),
                         easeLow = AnimatedProperty(0f)
                     ),
-                    enabledProperties = setOf(TextAnimatorPropertyType.OPACITY),
+                    enabledProperties = setOf(
+                        TextAnimatorPropertyType.SCALE,
+                        TextAnimatorPropertyType.OPACITY
+                    ),
+                    scaleX = scaleProp,
+                    scaleY = scaleProp,
                     opacity = AnimatedProperty(
-                        baseValue = 0f,
+                        baseValue = 0.35f,
                         keyframes = listOf(
-                            Keyframe(timeMs = safeStart, value = 0f, easingToNext = EasingCurve.fromPreset(EasingPreset.EASE_OUT)),
+                            Keyframe(timeMs = safeStart, value = 0.35f, easingToNext = EasingCurve.fromPreset(EasingPreset.EASE_OUT)),
                             Keyframe(timeMs = inFadeMs, value = 1f, easingToNext = EasingCurve.fromPreset(EasingPreset.LINEAR)),
                             Keyframe(timeMs = outStartMs, value = 1f, easingToNext = EasingCurve.fromPreset(EasingPreset.EASE_IN)),
                             Keyframe(timeMs = safeEnd, value = 0f, easingToNext = EasingCurve.fromPreset(EasingPreset.LINEAR))
@@ -163,10 +183,9 @@ object StudioPresetLibrary {
     }
 
     /**
-     * Builds the clean "Turbulent Displace Text" preset:
-     * Balanced readable strength, smooth broad scale, and continuous animated Evolution + Offset
-     * keyframes across the full clip duration for organic liquid/heat-wave typography.
-     * Zero glow, zero shadow, zero stroke.
+     * Builds the rebuilt "Turbulent Displace Text" preset:
+     * Renders through a real animated 20x12 Canvas.drawBitmapMesh() liquid/heat-wave displacement pipeline
+     * with silky organic motion across the entire clip duration. Zero glow, zero shadow, zero stroke.
      */
     internal fun buildTurbulentDisplaceTextEffects(
         layerStartMs: Long,
@@ -176,16 +195,16 @@ object StudioPresetLibrary {
         val dur = (layerEndMs - safeStart).coerceAtLeast(600L)
         val safeEnd = safeStart + dur
         val durSec = dur / 1000f
-        val targetEvolution = (durSec * 1.45f).coerceIn(3.5f, 18f)
-        val targetOffsetY = -(durSec * 16f).coerceIn(32f, 160f)
+        val targetEvolution = (durSec * 1.6f).coerceIn(3.5f, 18f)
+        val targetOffsetY = -(durSec * 18f).coerceIn(32f, 160f)
 
         val turbulentDisplace = fx(
             id = EffectCatalog.ID_DW_TURBULENT_DISPLACE,
             params = mapOf(
-                "strength" to AnimatedProperty(0.068f),
+                "strength" to AnimatedProperty(0.10f),
                 "scale" to AnimatedProperty(1.65f),
-                "stretch_x" to AnimatedProperty(1.20f),
-                "stretch_y" to AnimatedProperty(0.90f),
+                "stretch_x" to AnimatedProperty(1.0f),
+                "stretch_y" to AnimatedProperty(1.0f),
                 "octaves" to AnimatedProperty(2f),
                 "screenSpace" to AnimatedProperty(0f),
                 "evolution" to AnimatedProperty(
@@ -209,7 +228,8 @@ object StudioPresetLibrary {
                         Keyframe(timeMs = safeEnd, value = targetOffsetY, easingToNext = EasingCurve.fromPreset(EasingPreset.LINEAR))
                     )
                 )
-            )
+            ),
+            extraData = mapOf("presetProfile" to "turbulent_displace_mesh_wave")
         )
 
         return listOf(turbulentDisplace)
@@ -221,13 +241,13 @@ object StudioPresetLibrary {
                 id = ID_TEXT_EXPLOSION,
                 name = "Text Explosion",
                 category = StudioPresetCategory.TEXT_ANIMATOR,
-                subtitle = "Hold -> 360° per-character radial blast with randomized velocity, spin, scale variation, motion blur burst & smooth fade",
-                badge = "RADIAL BLAST",
+                subtitle = "40% crisp hold -> snappy 360° burst-then-drift (90–210dp), center spin, gentle shrink & smooth fade",
+                badge = "BURST DRIFT",
                 accentHex = 0xFF00E676,
                 stackSummary = listOf(
-                    "Text Explosion · Per-Character 360° Radial Blast",
-                    "Randomized Velocity + Per-Char Spin & Scale Variation",
-                    "Directional Motion Blur Burst + Smooth Fade-Out"
+                    "40% Crisp Hold -> 60% Quartic Air-Friction Drift",
+                    "360° Outward Scatter (90–210dp) + Center Spin (±170°)",
+                    "Gentle Shrink (1.0 -> 0.7x) + Smooth Fade-Out"
                 ),
                 buildEffects = { startMs, endMs ->
                     val inst = fx(EffectCatalog.ID_TEXT_EXPLOSION)
@@ -244,13 +264,13 @@ object StudioPresetLibrary {
                 id = ID_AE_POP_FLICKER,
                 name = "AE Pop & Flicker",
                 category = StudioPresetCategory.TEXT_ANIMATOR,
-                subtitle = "Staggered left-to-right per-character scale pop (12%->100%), tracking settle & crisp rhythmic opacity flicker",
+                subtitle = "Left-to-right bottom-to-top rise (+54dp->0dp), snappy scale pop (0.25x->1.12x->1.0x) & hard strobe flicker",
                 badge = "POP & FLICKER",
                 accentHex = 0xFF22D3EE,
                 stackSummary = listOf(
-                    "Per-Char Range Selector · Scale 12% -> 100% Ease-Out",
-                    "Opacity Fade-In + Subtle Tracking Settle",
-                    "Randomized Rhythmic Opacity Flicker Pulse"
+                    "Bottom-to-Top Cubic Ease-Out Rise (+54dp -> 0dp)",
+                    "Snappy Scale Pop (0.25x -> 1.12x -> 1.0x)",
+                    "Hard Strobe Flicker (0->100->15->100->30->100%)"
                 ),
                 buildAnimators = { startMs, endMs ->
                     TextPresetLibrary.buildAePopAndFlicker(startMs = startMs, endMs = endMs, nextIndex = 1)
@@ -260,13 +280,13 @@ object StudioPresetLibrary {
                 id = ID_ONE_WORD_VERTICAL_BLUR_HUE,
                 name = "One-Word Vertical Blur Hue",
                 category = StudioPresetCategory.TEXT_ANIMATOR,
-                subtitle = "Punchy 90° vertical blur smear on entry & exit fade-out paired with smooth 360° continuous Hue Shift",
+                subtitle = "Vivid continuous HSV color cycle (works on white text) + heavy 12-pass 90° vertical motion streak in & out",
                 badge = "LYRIC EDIT",
                 accentHex = 0xFFF472B6,
                 stackSummary = listOf(
-                    "Directional Blur (90° Vertical) · Entry & Exit Smear",
-                    "Hue Shift · Smooth 0° -> 360° Spectrum Cycle",
-                    "Clean Entry & Exit Opacity Envelope"
+                    "12-Pass 90° Vertical Streak (±60dp) · First & Last 20%",
+                    "Vivid HSV Colorizer (2x 360° Cycle on White Text)",
+                    "Subtle 1.12x -> 1.0x Entry Settle & Exit Fade"
                 ),
                 buildAnimators = { startMs, endMs ->
                     buildOneWordVerticalBlurHueAnimators(startMs, endMs)
@@ -279,13 +299,13 @@ object StudioPresetLibrary {
                 id = ID_WORD_RISE_BLUR_REVEAL,
                 name = "Word Rise Blur Reveal",
                 category = StudioPresetCategory.TEXT_ANIMATOR,
-                subtitle = "Word-by-word left-to-right smooth upward rise from soft blur to sharp focus with clean exit blur & fade-out",
+                subtitle = "Word-by-word 40% overlap cubic ease-out rise (+50dp->0dp) from soft blur (14px) to crisp focus + exit fade",
                 badge = "LYRIC REVEAL",
                 accentHex = 0xFF60A5FA,
                 stackSummary = listOf(
-                    "Per-Word Range Selector · Cubic Ease-Out Y-Rise",
-                    "Soft Blur -> 100% Sharp Focus + Opacity Fade-In",
-                    "Clean End-of-Clip Blur & Opacity Fade-Out"
+                    "Per-Word 40% Overlap · Cubic Ease-Out (+50dp -> 0dp)",
+                    "Soft Blur (14px -> 0px Sharp) + 0% -> 100% Fade-In",
+                    "Clean End-of-Clip Soft Blur & Fade-Out"
                 ),
                 buildAnimators = { startMs, endMs ->
                     TextPresetLibrary.buildWordRiseBlurReveal(startMs = startMs, endMs = endMs, nextIndex = 1)
@@ -295,12 +315,12 @@ object StudioPresetLibrary {
                 id = ID_TURBULENT_DISPLACE_TEXT,
                 name = "Turbulent Displace Text",
                 category = StudioPresetCategory.TEXT_ANIMATOR,
-                subtitle = "Clean readable liquid/heat-wave text ripple with balanced strength, smooth scale & animated evolution",
-                badge = "DISTORT",
+                subtitle = "Real animated 20x12 mesh liquid/heat-wave displacement warping smoothly across the full clip",
+                badge = "LIQUID WAVE",
                 accentHex = 0xFFFBBF24,
                 stackSummary = listOf(
-                    "Turbulent Displace · Readable Strength (0.068) & Smooth Scale",
-                    "Animated Evolution & Offset Keyframes Across Clip"
+                    "20x12 Animated Mesh Warp (Zero Per-Frame Allocations)",
+                    "Silky Dual-Axis Organic Liquid / Heat-Wave Motion"
                 ),
                 buildEffects = { startMs, endMs ->
                     buildTurbulentDisplaceTextEffects(startMs, endMs)

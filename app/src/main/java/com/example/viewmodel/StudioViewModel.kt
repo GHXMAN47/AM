@@ -87,6 +87,7 @@ enum class InspectorTab(val label: String) {
     BLENDING("Blending"),
     TEXT_ANIMATOR("Text Animator"),
     EFFECTS("Effects"),
+    AUDIO_FX("Audio FX"),
     CONTENT("Edit")
 }
 
@@ -264,6 +265,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     init {
         StudioPresetLibrary.init(application)
         CloudClipVaultManager.init(application)
+        AccountManager.init(application)
         viewModelScope.launch {
             repository.ensureStarterData()
         }
@@ -558,7 +560,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         val cleanName = name.trim().ifEmpty {
             ProjectNaming.nextSequentialProjectName(_uiState.value.projects.map { it.name })
         }
-        val project = Project(
+        val rawProject = Project(
             name = cleanName,
             aspectRatio = aspectRatio,
             resolution = resolution,
@@ -568,7 +570,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             durationMs = ProjectDuration.DEFAULT_EMPTY_PROJECT_DURATION_MS,
             layers = emptyList()
         )
-        viewModelScope.launch { repository.saveProject(project) }
+        val project = AccountManager.linkProjectToCurrentAccount(rawProject)
+        viewModelScope.launch {
+            repository.saveProject(project)
+            triggerSilentAccountBackupSync()
+        }
         openProject(project)
     }
 
@@ -805,11 +811,27 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    private var accountBackupSyncJob: Job? = null
+
+    private fun triggerSilentAccountBackupSync(delayMs: Long = 1800L) {
+        if (!AccountManager.state.value.isSignedIn) return
+        accountBackupSyncJob?.cancel()
+        accountBackupSyncJob = viewModelScope.launch {
+            if (delayMs > 0L) delay(delayMs)
+            val currentProjects = _uiState.value.projects
+            if (currentProjects.isNotEmpty()) {
+                AccountManager.syncAccountProjectsBackup(getApplication(), currentProjects)
+            }
+        }
+    }
+
     private fun scheduleDebouncedSave(project: Project, immediate: Boolean) {
         saveDebounceJob?.cancel()
         saveDebounceJob = viewModelScope.launch {
             if (!immediate) delay(360L)
-            repository.saveProject(project)
+            val linked = AccountManager.linkProjectToCurrentAccount(project)
+            repository.saveProject(linked)
+            triggerSilentAccountBackupSync()
         }
     }
 
@@ -1574,6 +1596,155 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun addBuiltInSfxLayer(item: BuiltInSfxItem, wavFile: File) {
+        val start = _uiState.value.playheadMs.coerceAtLeast(0L)
+        _uiState.update { it.copy(showAddLayerSheet = false) }
+        viewModelScope.launch {
+            val peaks = withContext(Dispatchers.Default) {
+                BuiltInSfxLibrary.generatePreviewPeaks(item.id)
+            }
+            val dur = item.durationMs.coerceAtLeast(150L)
+            val layer = LayerNode(
+                name = item.title,
+                type = LayerType.AUDIO,
+                startTimeMs = start,
+                endTimeMs = start + dur,
+                mediaData = MediaLayerData(
+                    uriString = Uri.fromFile(wavFile).toString(),
+                    displayName = "${item.title} (${item.category.label} SFX)",
+                    mediaDurationMs = dur,
+                    waveformSamples = peaks
+                )
+            )
+            mutateProject { p -> p.copy(layers = p.layers + layer) }
+            _uiState.update { it.copy(selectedLayerIds = setOf(layer.id)) }
+            showSnackbar("Inserted SFX \"${item.title}\"")
+        }
+    }
+
+    // ==================== ACCOUNT & REINSTALL-SAFE PROJECT RECOVERY ====================
+
+    fun signUpAccount(
+        username: String,
+        password: String,
+        onResult: (Result<String>) -> Unit
+    ) {
+        val appCtx = getApplication<Application>()
+        viewModelScope.launch {
+            val signUpRes = withContext(Dispatchers.Default) {
+                AccountManager.signUp(appCtx, username, password)
+            }
+            signUpRes.onSuccess { account ->
+                val linkedList = _uiState.value.projects.map { proj ->
+                    if (proj.ownerAccountId == null) {
+                        proj.copy(ownerAccountId = account.accountId, ownerUsername = account.username)
+                    } else proj
+                }
+                linkedList.forEach { repository.saveProject(it) }
+                val syncRes = AccountManager.syncAccountProjectsBackup(appCtx, linkedList)
+                val msg = syncRes.getOrElse { "Account @${account.username} created and linked to ${linkedList.size} projects." }
+                showSnackbar("Welcome @${account.username}!")
+                onResult(Result.success(msg))
+            }.onFailure { err ->
+                onResult(Result.failure(err))
+            }
+        }
+    }
+
+    fun logInAccount(
+        username: String,
+        password: String,
+        onResult: (Result<String>) -> Unit
+    ) {
+        val appCtx = getApplication<Application>()
+        viewModelScope.launch {
+            val loginRes = AccountManager.logInAndRecover(appCtx, username, password)
+            loginRes.onSuccess { restore ->
+                var restoredCount = 0
+                val existingIds = _uiState.value.projects.map { it.id }.toSet()
+                for (proj in restore.recoveredProjects) {
+                    repository.saveProject(proj)
+                    if (proj.id !in existingIds) restoredCount++
+                }
+                val msg = if (restore.recoveredProjects.isNotEmpty()) {
+                    "Signed in as @${restore.account.username} · Recovered ${restore.recoveredProjects.size} projects from ${restore.sourceLabel}."
+                } else {
+                    "Signed in as @${restore.account.username}."
+                }
+                showSnackbar(msg)
+                onResult(Result.success(msg))
+            }.onFailure { err ->
+                onResult(Result.failure(err))
+            }
+        }
+    }
+
+    fun continueAsGuestAccount() {
+        AccountManager.continueAsGuest(getApplication())
+        showSnackbar("Continuing as Guest")
+    }
+
+    fun signOutAccount() {
+        AccountManager.signOut(getApplication())
+        showSnackbar("Signed out")
+    }
+
+    fun syncAccountProjectsNow(onResult: (Result<String>) -> Unit) {
+        val appCtx = getApplication<Application>()
+        viewModelScope.launch {
+            val res = AccountManager.syncAccountProjectsBackup(appCtx, _uiState.value.projects)
+            res.onSuccess { showSnackbar(it) }
+            onResult(res)
+        }
+    }
+
+    fun recoverAccountFromCloudFolder(
+        usernameHint: String?,
+        onResult: (Result<String>) -> Unit
+    ) {
+        val appCtx = getApplication<Application>()
+        viewModelScope.launch {
+            val res = AccountManager.recoverFromLinkedCloudFolder(appCtx, usernameHint)
+            res.onSuccess { restore ->
+                for (proj in restore.recoveredProjects) {
+                    repository.saveProject(proj)
+                }
+                val msg = "Recovered ${restore.recoveredProjects.size} projects from ${restore.sourceLabel}."
+                showSnackbar(msg)
+                onResult(Result.success(msg))
+            }.onFailure { err ->
+                onResult(Result.failure(err))
+            }
+        }
+    }
+
+    fun exportAccountBackupToUri(targetUri: Uri) {
+        val appCtx = getApplication<Application>()
+        viewModelScope.launch {
+            val res = AccountManager.exportBackupToUri(appCtx, targetUri, _uiState.value.projects)
+            res.onSuccess { count ->
+                showSnackbar("Exported account backup ($count projects)")
+            }.onFailure { err ->
+                showSnackbar("Backup export failed: ${err.message ?: "Error"}")
+            }
+        }
+    }
+
+    fun restoreAccountBackupFromUri(sourceUri: Uri) {
+        val appCtx = getApplication<Application>()
+        viewModelScope.launch {
+            val res = AccountManager.restoreBackupFromUri(appCtx, sourceUri)
+            res.onSuccess { restore ->
+                for (proj in restore.recoveredProjects) {
+                    repository.saveProject(proj)
+                }
+                showSnackbar("Restored @${restore.account.username} (${restore.recoveredProjects.size} projects)")
+            }.onFailure { err ->
+                showSnackbar("Backup restore failed: ${err.message ?: "Invalid file"}")
+            }
+        }
+    }
+
     fun insertSavedElement(item: SavedElementItem) {
         val start = _uiState.value.playheadMs.coerceAtLeast(0L)
         val dur = (item.layer.endTimeMs - item.layer.startTimeMs).coerceAtLeast(1000L)
@@ -2291,10 +2462,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             StudioPresetLibrary.ID_TURBULENT_DISPLACE_TEXT -> "LIQUID WAVE"
             else -> "AFTER EFFECTS"
         }
-        val starterFillColor = when (preset.id) {
-            StudioPresetLibrary.ID_ONE_WORD_VERTICAL_BLUR_HUE -> 0xFF38BDF8L
-            else -> 0xFFFFFFFFL
-        }
+        val starterFillColor = 0xFFFFFFFFL
         val builtAnim = preset.buildAnimators?.invoke(0L, 5000L)
             ?: preset.textPresetId?.let { TextPresetLibrary.byId(it)?.builder(0L, 1) }
         val builtEffects = preset.buildEffects?.invoke(0L, 5000L).orEmpty()
@@ -2398,7 +2566,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     // ==================== VIDEO EDITING & SPEED / VELOCITY TOOLS ====================
 
     fun setVideoConstantSpeed(newSpeed: Float, adjustDuration: Boolean = true) {
-        val clamped = newSpeed.coerceIn(0.1f, 10f)
+        val clamped = newSpeed.coerceIn(0.05f, 10f)
         val layer = _uiState.value.primarySelectedLayer ?: return
         val md = layer.mediaData ?: return
         val proj = _uiState.value.activeProject ?: return
@@ -2659,33 +2827,99 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun applyTwixtorVelocityPreset(preset: TwixtorVideoEngine.TwixtorVelocityPreset) {
+        val layer = _uiState.value.primarySelectedLayer
+        if (layer == null || layer.type != LayerType.VIDEO || layer.mediaData == null) {
+            showSnackbar("Select a video clip on the timeline to apply ${preset.title}")
+            return
+        }
+        val currentDurMs = (layer.endTimeMs - layer.startTimeMs).coerceAtLeast(500L)
+        val spec = TwixtorVideoEngine.buildTwixtorVelocityPreset(
+            preset = preset,
+            startMs = layer.startTimeMs,
+            clipDurationMs = currentDurMs
+        )
+        applyTwixtorSettings(
+            speed = spec.speed,
+            smooth = true,
+            motionBlur = spec.motionBlurEnabled,
+            motionBlurAmount = spec.motionBlurAmount,
+            useRamp = spec.useRamp,
+            velocityCurve = spec.velocityCurve,
+            interpMode = spec.interpMode,
+            motionSensitivity = spec.motionSensitivity
+        )
+    }
+
     fun applyVelocityRampPreset(presetName: String) {
         val layer = _uiState.value.primarySelectedLayer ?: return
+        val md = layer.mediaData ?: return
         val s = layer.startTimeMs
         val d = (layer.endTimeMs - layer.startTimeMs).coerceAtLeast(400L)
-        val ease = EasingCurve(EasingPreset.EASE_IN_OUT, 0.42f, 0f, 0.58f, 1f)
-        fun kf(frac: Float, spd: Float) = Keyframe(timeMs = s + (d * frac).toLong(), value = spd, easingToNext = ease)
 
-        val kfs = when (presetName) {
-            "Montage" -> listOf(kf(0f, 0.4f), kf(0.22f, 3.8f), kf(0.45f, 0.35f), kf(0.72f, 4.2f), kf(1f, 0.5f))
-            "Hero" -> listOf(kf(0f, 3.5f), kf(0.30f, 0.25f), kf(0.70f, 0.25f), kf(1f, 3.8f))
-            "Bullet" -> listOf(kf(0f, 5.5f), kf(0.18f, 0.15f), kf(0.65f, 0.2f), kf(0.85f, 4.5f), kf(1f, 1.0f))
-            "Jump Cut" -> listOf(kf(0f, 1.0f), kf(0.32f, 6.5f), kf(0.42f, 0.4f), kf(0.75f, 6.5f), kf(1f, 1.0f))
-            "Flash In" -> listOf(kf(0f, 6.0f), kf(0.25f, 0.6f), kf(0.6f, 0.9f), kf(1f, 1.0f))
-            "Flash Out" -> listOf(kf(0f, 1.0f), kf(0.45f, 0.8f), kf(0.75f, 0.5f), kf(1f, 6.0f))
-            else -> listOf(kf(0f, 1f), kf(0.5f, 1f), kf(1f, 1f))
+        // Direct 1-tap Twixtor Pro presets
+        when (presetName) {
+            "AE Fast-Slow-Fast" -> {
+                applyTwixtorVelocityPreset(TwixtorVideoEngine.TwixtorVelocityPreset.AE_FAST_SLOW_FAST)
+                return
+            }
+            "Ultra Smooth 15%" -> {
+                applyTwixtorVelocityPreset(TwixtorVideoEngine.TwixtorVelocityPreset.ULTRA_SMOOTH_15)
+                return
+            }
+            "Beat Drop Ramp" -> {
+                applyTwixtorVelocityPreset(TwixtorVideoEngine.TwixtorVelocityPreset.BEAT_DROP_RAMP)
+                return
+            }
         }
-        updateSelectedLayer { l ->
-            val cur = l.mediaData ?: return@updateSelectedLayer l
-            l.copy(
-                mediaData = cur.copy(
-                    useVelocityCurve = true,
-                    timeRemapEnabled = false,
-                    velocityCurve = AnimatedProperty(baseValue = kfs.first().value, keyframes = kfs)
-                )
-            )
+
+        val ease = EasingCurve(EasingPreset.CUSTOM, 0.42f, 0f, 0.58f, 1f)
+        fun kf(frac: Float, pct: Float) = Keyframe(
+            timeMs = s + (d * frac).toLong(),
+            value = pct.coerceIn(5f, 400f),
+            easingToNext = ease
+        )
+
+        // All velocity curve values are strictly Speed % (5%..400%) matching TwixtorVideoEngine
+        val kfs = when (presetName) {
+            "Montage" -> listOf(kf(0f, 40f), kf(0.22f, 340f), kf(0.45f, 25f), kf(0.72f, 360f), kf(1f, 50f))
+            "Hero" -> listOf(kf(0f, 300f), kf(0.28f, 18f), kf(0.72f, 18f), kf(1f, 320f))
+            "Bullet" -> listOf(kf(0f, 380f), kf(0.18f, 12f), kf(0.68f, 15f), kf(0.86f, 340f), kf(1f, 100f))
+            "Jump Cut" -> listOf(kf(0f, 100f), kf(0.32f, 380f), kf(0.42f, 30f), kf(0.75f, 380f), kf(1f, 100f))
+            "Flash In" -> listOf(kf(0f, 380f), kf(0.25f, 45f), kf(0.60f, 85f), kf(1f, 100f))
+            "Flash Out" -> listOf(kf(0f, 100f), kf(0.45f, 80f), kf(0.75f, 40f), kf(1f, 380f))
+            else -> listOf(kf(0f, 100f), kf(0.5f, 100f), kf(1f, 100f))
+        }
+        val curve = AnimatedProperty(baseValue = kfs.first().value, keyframes = kfs)
+        val newDurMs = TwixtorVideoEngine.computeAdjustedDurationMs(
+            mediaDurationMs = md.mediaDurationMs,
+            trimOffsetMs = md.mediaTrimOffsetMs,
+            speed = md.speed,
+            useRamp = true,
+            velocityCurve = curve,
+            startMs = s,
+            currentDurMs = d
+        )
+        val newEndMs = s + newDurMs
+        mutateProject(recordUndo = true) { p ->
+            val updatedLayers = p.layers.map { l ->
+                if (l.id == layer.id) {
+                    val cur = l.mediaData ?: md
+                    l.copy(
+                        endTimeMs = newEndMs,
+                        mediaData = cur.copy(
+                            twixtorSmooth = true,
+                            useVelocityCurve = true,
+                            timeRemapEnabled = false,
+                            velocityCurve = curve
+                        )
+                    )
+                } else l
+            }
+            p.copy(durationMs = max(p.durationMs, newEndMs), layers = updatedLayers)
         }
         showSnackbar("Applied $presetName velocity ramp")
+        requestPreviewRender()
     }
 
     // ==================== 3-LEVEL FONT SYSTEM & PROJECT PACKAGES (XML / JSON) ====================
@@ -3527,9 +3761,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         speed: Float,
         smooth: Boolean,
         motionBlur: Boolean = true,
-        motionBlurAmount: Float = 0.50f,
+        motionBlurAmount: Float = 0.35f,
         useRamp: Boolean = false,
-        velocityCurve: AnimatedProperty = AnimatedProperty(speed * 100f)
+        velocityCurve: AnimatedProperty = AnimatedProperty(speed * 100f),
+        interpMode: TwixtorInterpMode = TwixtorInterpMode.OPTICAL_FLOW,
+        motionSensitivity: Float = 0.70f
     ) {
         val layer = _uiState.value.primarySelectedLayer
         if (layer == null || layer.type != LayerType.VIDEO || layer.mediaData == null) {
@@ -3537,8 +3773,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
         val md = layer.mediaData
-        val clampedSpeed = speed.coerceIn(0.10f, 4.00f)
+        val clampedSpeed = speed.coerceIn(TwixtorVideoEngine.MIN_TWIXTOR_SPEED, TwixtorVideoEngine.MAX_TWIXTOR_SPEED)
         val clampedMbAmount = motionBlurAmount.coerceIn(0f, 1f)
+        val clampedSensitivity = motionSensitivity.coerceIn(0f, 1f)
         val rampActive = useRamp && velocityCurve.isAnimated
         val currentDurMs = (layer.endTimeMs - layer.startTimeMs).coerceAtLeast(250L)
         val newDurMs = TwixtorVideoEngine.computeAdjustedDurationMs(
@@ -3562,6 +3799,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         mediaData = curMd.copy(
                             speed = clampedSpeed,
                             twixtorSmooth = smooth,
+                            twixtorInterpMode = interpMode,
+                            twixtorMotionSensitivity = clampedSensitivity,
                             twixtorMotionBlur = motionBlur,
                             twixtorMotionBlurAmount = clampedMbAmount,
                             useVelocityCurve = rampActive,
@@ -3582,12 +3821,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
         _uiState.update { it.copy(activeProToolModal = null, showProToolsDrawer = false) }
         val smoothLabel = when {
-            smooth && motionBlur -> "Smooth ON · Motion Blur ${(clampedMbAmount * 100f + 0.5f).toInt()}%"
-            smooth -> "Smooth ON"
-            else -> "Smooth OFF"
+            smooth && motionBlur -> "${interpMode.shortLabel} · MB ${(clampedMbAmount * 100f + 0.5f).toInt()}%"
+            smooth -> interpMode.shortLabel
+            else -> "Raw Frame"
         }
-        val speedLabel = if (rampActive) "Speed Ramp (${velocityCurve.keyframes.size} KF)" else "${"%.2f".format(clampedSpeed)}x"
-        showSnackbar("Twixtor applied: $speedLabel · $smoothLabel")
+        val speedLabel = if (rampActive) "Speed Ramp (${velocityCurve.keyframes.size} KF)" else "${(clampedSpeed * 100f).roundToInt()}%"
+        showSnackbar("Twixtor Pro applied: $speedLabel · $smoothLabel")
         requestPreviewRender()
     }
 
@@ -3595,9 +3834,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         speed: Float,
         smooth: Boolean,
         motionBlur: Boolean = true,
-        motionBlurAmount: Float = 0.50f,
+        motionBlurAmount: Float = 0.35f,
         useRamp: Boolean = false,
-        velocityCurve: AnimatedProperty = AnimatedProperty(speed * 100f)
+        velocityCurve: AnimatedProperty = AnimatedProperty(speed * 100f),
+        interpMode: TwixtorInterpMode = TwixtorInterpMode.OPTICAL_FLOW,
+        motionSensitivity: Float = 0.70f
     ) {
         applyTwixtorSettings(
             speed = speed,
@@ -3605,7 +3846,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             motionBlur = motionBlur,
             motionBlurAmount = motionBlurAmount,
             useRamp = useRamp,
-            velocityCurve = velocityCurve
+            velocityCurve = velocityCurve,
+            interpMode = interpMode,
+            motionSensitivity = motionSensitivity
         )
         val project = _uiState.value.activeProject ?: return
         startExport(

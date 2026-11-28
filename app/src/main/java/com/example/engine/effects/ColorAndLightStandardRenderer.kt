@@ -3,6 +3,8 @@ package com.example.engine.effects
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
 import android.graphics.Paint
 import android.graphics.PorterDuff
 import android.graphics.PorterDuffColorFilter
@@ -534,9 +536,35 @@ object ColorAndLightStandardRenderer {
         return out
     }
 
-    // 14. Hue Shift
+    // 14. Hue Shift (with optional vivid HSV colorization for white/low-saturation text)
     private fun renderHueShift(src: Bitmap, fx: EffectInstance, ctx: EffectRenderContext): Bitmap {
-        val deg = p(fx, "hueShift", ctx.timeMs, 0f) % 360f
+        val rawDeg = p(fx, "hueShift", ctx.timeMs, 0f)
+        val colorizeWhite = fx.extraData["colorizeWhite"] == "1"
+        if (colorizeWhite) {
+            val hue = ((rawDeg % 360f) + 360f) % 360f
+            val sat = fx.extraData["colorizeSat"]?.toFloatOrNull()?.coerceIn(0f, 1f) ?: 0.85f
+            val tintColor = Color.HSVToColor(floatArrayOf(hue, sat, 1.0f))
+            val tr = Color.red(tintColor) / 255f
+            val tg = Color.green(tintColor) / 255f
+            val tb = Color.blue(tintColor) / 255f
+            // Colorize pixel luminance directly with HSV(hue, 0.85, 1.0) in a single fast native pass
+            val cm = ColorMatrix(
+                floatArrayOf(
+                    0.299f * tr, 0.587f * tr, 0.114f * tr, 0f, 0f,
+                    0.299f * tg, 0.587f * tg, 0.114f * tg, 0f, 0f,
+                    0.299f * tb, 0.587f * tb, 0.114f * tb, 0f, 0f,
+                    0f, 0f, 0f, 1f, 0f
+                )
+            )
+            val out = ExportBufferPool.obtainBitmap(src.width, src.height, clearTransparent = true)
+            val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+                colorFilter = ColorMatrixColorFilter(cm)
+            }
+            Canvas(out).drawBitmap(src, 0f, 0f, paint)
+            return out
+        }
+
+        val deg = rawDeg % 360f
         if (abs(deg) < 0.1f) return src
         val shift = deg / 360f
         val w = src.width; val h = src.height; val n = w * h

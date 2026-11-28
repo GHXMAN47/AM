@@ -27,11 +27,13 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.engine.TwixtorVideoEngine
 import com.example.model.*
 import com.example.ui.theme.*
 import com.example.viewmodel.StudioViewModel
 import kotlin.math.abs
 import kotlin.math.hypot
+import kotlin.math.roundToInt
 
 /**
  * Complete Pro Video Editing & Speed/Velocity Toolset docked inside the Video Layer Inspector:
@@ -250,35 +252,39 @@ fun VideoToolsAndSpeedPanel(
 
         when (speedTab) {
             0 -> {
-                // Constant Speed Slider (0.1x .. 10.0x) + Quick Presets
+                // Constant Speed Slider (5% .. 400%+, 0.05x .. 4.00x) + Quick Presets
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("Playback Speed", style = MaterialTheme.typography.labelMedium, color = StudioTextSecondary)
-                    Text("%.2fx".format(md.speed), style = StudioTimecodeStyle, color = EmeraldAccent)
+                    Text("Speed %", style = MaterialTheme.typography.labelMedium, color = StudioTextSecondary)
+                    Text(
+                        "${(md.speed * 100f).roundToInt()}% (${"%.2f".format(md.speed)}x)",
+                        style = StudioTimecodeStyle,
+                        color = EmeraldAccent
+                    )
                 }
                 ProPrecisionSlider(
-                    value = md.speed.coerceIn(0.1f, 10f),
-                    onValueChange = { viewModel.setVideoConstantSpeed(it, adjustDuration = true) },
-                    valueRange = 0.1f..10f,
+                    value = (md.speed * 100f).coerceIn(5f, 400f),
+                    onValueChange = { pct -> viewModel.setVideoConstantSpeed(pct / 100f, adjustDuration = true) },
+                    valueRange = 5f..400f,
                     modifier = Modifier.testTag("slider_constant_speed")
                 )
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    items(listOf(0.25f, 0.5f, 0.75f, 1.0f, 1.5f, 2.0f, 4.0f, 8.0f)) { preset ->
-                        val sel = abs(md.speed - preset) < 0.03f
+                    items(listOf(0.12f, 0.15f, 0.25f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f)) { preset ->
+                        val sel = abs(md.speed - preset) < 0.02f
                         Surface(
                             color = if (sel) EmeraldAccentContainer else StudioPanel,
                             shape = RoundedCornerShape(6.dp),
                             border = BorderStroke(1.dp, if (sel) EmeraldAccent else StudioOutline),
                             modifier = Modifier
-                                .height(26.dp)
+                                .height(30.dp)
                                 .clickable { viewModel.setVideoConstantSpeed(preset, adjustDuration = true) }
                         ) {
                             Box(Modifier.padding(horizontal = 9.dp), contentAlignment = Alignment.Center) {
                                 Text(
-                                    "${preset}x",
+                                    "${(preset * 100f).roundToInt()}%",
                                     style = StudioNumericStyle,
                                     color = if (sel) EmeraldAccent else StudioTextSecondary
                                 )
@@ -289,21 +295,50 @@ fun VideoToolsAndSpeedPanel(
             }
 
             1 -> {
-                // Interactive 60fps Velocity / Speed Ramp Curve Graph
+                // Interactive AE-Style Twixtor Speed Ramp Graph (5% .. 400% with Bezier ease-in-out)
                 VelocityRampCurveGraph(
                     layer = layer,
                     playheadMs = playheadMs,
                     velocityProp = md.velocityCurve,
                     onUpdateVelocityProp = { updated ->
                         viewModel.updateSelectedLayer { l ->
-                            l.copy(mediaData = l.mediaData?.copy(useVelocityCurve = true, velocityCurve = updated))
+                            l.copy(
+                                mediaData = l.mediaData?.copy(
+                                    twixtorSmooth = true,
+                                    useVelocityCurve = true,
+                                    velocityCurve = updated
+                                )
+                            )
                         }
                     },
                     onScrubTo = { viewModel.setPlayhead(it, snapToBookmarks = false) }
                 )
 
-                // Instant Velocity Presets: Montage, Hero, Bullet, Jump Cut, Flash In, Flash Out
-                Text("VELOCITY PRESETS", style = MaterialTheme.typography.labelSmall, color = StudioTextSecondary)
+                // 1-Tap Twixtor Velocity Presets + Classic Velocity Curves
+                Text("1-TAP TWIXTOR VELOCITY PRESETS", style = MaterialTheme.typography.labelSmall, color = EmeraldAccent)
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    items(TwixtorVideoEngine.TwixtorVelocityPreset.entries) { preset ->
+                        Surface(
+                            color = EmeraldAccentContainer.copy(alpha = 0.45f),
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, EmeraldAccent.copy(alpha = 0.65f)),
+                            modifier = Modifier
+                                .heightIn(min = 38.dp)
+                                .clickable { viewModel.applyTwixtorVelocityPreset(preset) }
+                                .testTag("btn_twixtor_inspector_preset_${preset.id}")
+                        ) {
+                            Column(
+                                Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                verticalArrangement = Arrangement.spacedBy(1.dp)
+                            ) {
+                                Text(preset.title, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, color = StudioTextPrimary)
+                                Text(preset.badge, style = StudioTimecodeStyle.copy(fontSize = 9.5.sp), color = EmeraldAccent)
+                            }
+                        }
+                    }
+                }
+
+                Text("ADDITIONAL CURVE PRESETS", style = MaterialTheme.typography.labelSmall, color = StudioTextSecondary)
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     items(listOf("Montage", "Hero", "Bullet", "Jump Cut", "Flash In", "Flash Out")) { presetName ->
                         Surface(
@@ -311,7 +346,7 @@ fun VideoToolsAndSpeedPanel(
                             shape = RoundedCornerShape(7.dp),
                             border = BorderStroke(1.dp, StudioOutline),
                             modifier = Modifier
-                                .height(28.dp)
+                                .height(30.dp)
                                 .clickable { viewModel.applyVelocityRampPreset(presetName) }
                                 .testTag("btn_velocity_preset_${presetName.lowercase().replace(' ', '_')}")
                         ) {
@@ -369,6 +404,116 @@ fun VideoToolsAndSpeedPanel(
                     },
                     testTagPrefix = "video_time_remap"
                 )
+            }
+        }
+
+        // Inline Twixtor Pro Optical-Flow Inspector Controls (accessible directly from Video Inspector)
+        Surface(
+            color = StudioPanel,
+            shape = RoundedCornerShape(10.dp),
+            border = BorderStroke(1.dp, StudioOutline),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            "TWIXTOR PRO OPTICAL FLOW",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = EmeraldAccent
+                        )
+                        Text(
+                            if (md.twixtorSmooth) "${md.twixtorInterpMode.label} · 60fps" else "Raw Frame Nearest (Off)",
+                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
+                            color = StudioTextMuted
+                        )
+                    }
+                    Switch(
+                        checked = md.twixtorSmooth,
+                        onCheckedChange = { enabled ->
+                            viewModel.updateSelectedLayer { l ->
+                                l.copy(mediaData = l.mediaData?.copy(twixtorSmooth = enabled))
+                            }
+                        },
+                        modifier = Modifier.testTag("inspector_twixtor_smooth_switch")
+                    )
+                }
+
+                if (md.twixtorSmooth) {
+                    Text("Frame Interp Mode", style = MaterialTheme.typography.labelSmall, color = StudioTextSecondary)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                        TwixtorInterpMode.entries.forEach { mode ->
+                            val selected = md.twixtorInterpMode == mode
+                            Surface(
+                                color = if (selected) EmeraldAccentContainer else StudioBackground,
+                                shape = RoundedCornerShape(7.dp),
+                                border = BorderStroke(1.dp, if (selected) EmeraldAccent else StudioOutline),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 36.dp)
+                                    .clickable {
+                                        viewModel.updateSelectedLayer { l ->
+                                            l.copy(mediaData = l.mediaData?.copy(twixtorInterpMode = mode))
+                                        }
+                                    }
+                                    .testTag("inspector_twixtor_mode_${mode.name.lowercase()}")
+                            ) {
+                                Box(Modifier.padding(horizontal = 4.dp), contentAlignment = Alignment.Center) {
+                                    Text(
+                                        mode.shortLabel,
+                                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.5.sp),
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                        color = if (selected) EmeraldAccent else StudioTextSecondary,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("Motion Sensitivity", style = MaterialTheme.typography.labelSmall, color = StudioTextSecondary)
+                        Text("${(md.twixtorMotionSensitivity * 100f).roundToInt()}%", style = StudioNumericStyle, color = EmeraldAccent)
+                    }
+                    ProPrecisionSlider(
+                        value = md.twixtorMotionSensitivity * 100f,
+                        onValueChange = { pct ->
+                            viewModel.updateSelectedLayer(recordUndo = false) { l ->
+                                l.copy(mediaData = l.mediaData?.copy(twixtorMotionSensitivity = (pct / 100f).coerceIn(0f, 1f)))
+                            }
+                        },
+                        valueRange = 0f..100f,
+                        modifier = Modifier.testTag("inspector_twixtor_sensitivity_slider")
+                    )
+
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("Motion Blur Comp", style = MaterialTheme.typography.labelSmall, color = StudioTextSecondary)
+                        Text("%.2f".format(md.twixtorMotionBlurAmount), style = StudioNumericStyle, color = EmeraldAccent)
+                    }
+                    ProPrecisionSlider(
+                        value = md.twixtorMotionBlurAmount,
+                        onValueChange = { amt ->
+                            viewModel.updateSelectedLayer(recordUndo = false) { l ->
+                                l.copy(
+                                    mediaData = l.mediaData?.copy(
+                                        twixtorMotionBlur = amt > 0.01f,
+                                        twixtorMotionBlurAmount = amt.coerceIn(0f, 1f)
+                                    )
+                                )
+                            }
+                        },
+                        valueRange = 0f..1f,
+                        modifier = Modifier.testTag("inspector_twixtor_blur_comp_slider")
+                    )
+                }
             }
         }
 
@@ -468,6 +613,29 @@ fun VideoToolsAndSpeedPanel(
                         valueRange = 0f..3000f
                     )
                 }
+            }
+
+            OutlinedButton(
+                onClick = { viewModel.setInspectorTab(com.example.viewmodel.InspectorTab.AUDIO_FX) },
+                border = BorderStroke(1.dp, EmeraldAccent.copy(alpha = 0.6f)),
+                colors = ButtonDefaults.outlinedButtonColors(
+                    containerColor = EmeraldAccentContainer.copy(alpha = 0.35f),
+                    contentColor = EmeraldAccent
+                ),
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .testTag("video_open_audio_fx_btn")
+            ) {
+                Icon(Icons.Default.GraphicEq, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = if (md.audioFx.hasActiveDsp()) "Audio FX (Active) · Noise Gate, EQ, Filters & Reverb"
+                    else "Audio FX · Noise Gate, Filters, EQ & Reverb",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Bold
+                )
             }
         }
 
@@ -590,14 +758,14 @@ private fun VideoActionChip(
 }
 
 /**
- * Interactive 60fps Velocity / Speed Ramp Curve Graph:
+ * Interactive AE-Style 60fps Twixtor Velocity / Speed Ramp Curve Graph:
  * - X axis = layer timeline (startTimeMs .. endTimeMs)
- * - Y axis = playback speed multiplier (0.1x slow-mo at bottom .. 10.0x hyper-fast at top, 1.0x reference line)
+ * - Y axis = playback Speed % (5% ultra slow-mo at bottom .. 400% fast-forward at top, 100% reference line)
+ * - Smooth Bezier cubic ease-in-out interpolation between speed keyframes
  * - Drag any keyframe diamond smoothly in X/Y using pointerInput(Unit) + rememberUpdatedState
- * - Add/Delete point at playhead + Smooth Bezier toggle.
  */
 @Composable
-private fun VelocityRampCurveGraph(
+internal fun VelocityRampCurveGraph(
     layer: LayerNode,
     playheadMs: Long,
     velocityProp: AnimatedProperty,
@@ -606,12 +774,14 @@ private fun VelocityRampCurveGraph(
 ) {
     val startMs = layer.startTimeMs
     val durMs = (layer.endTimeMs - layer.startTimeMs).coerceAtLeast(250L)
-    val sortedKfs = remember(velocityProp) {
+    val smoothBezier = remember { EasingCurve(EasingPreset.CUSTOM, 0.42f, 0f, 0.58f, 1f) }
+    val sortedKfs = remember(velocityProp, startMs, durMs) {
         if (velocityProp.keyframes.isEmpty()) {
+            val basePct = velocityProp.baseValue.coerceIn(5f, 400f)
             listOf(
-                Keyframe(timeMs = startMs, value = 1f),
-                Keyframe(timeMs = startMs + durMs / 2, value = 1f),
-                Keyframe(timeMs = layer.endTimeMs, value = 1f)
+                Keyframe(timeMs = startMs, value = basePct, easingToNext = smoothBezier),
+                Keyframe(timeMs = startMs + durMs / 2, value = basePct, easingToNext = smoothBezier),
+                Keyframe(timeMs = layer.endTimeMs, value = basePct, easingToNext = smoothBezier)
             )
         } else {
             velocityProp.keyframes.sortedBy { it.timeMs }
@@ -625,24 +795,28 @@ private fun VelocityRampCurveGraph(
     val latestStart by rememberUpdatedState(startMs)
     val latestDur by rememberUpdatedState(durMs)
 
-    val currentSpeed = velocityProp.evaluate(playheadMs).coerceIn(0.1f, 10f)
+    val evalProp = remember(sortedKfs, velocityProp.baseValue) {
+        AnimatedProperty(baseValue = velocityProp.baseValue.coerceIn(5f, 400f), keyframes = sortedKfs)
+    }
+    val currentSpeedPct = evalProp.evaluate(playheadMs).coerceIn(5f, 400f)
 
-    // Logarithmic-feeling Y mapping so 0.1x..1.0x has generous precision alongside 1x..10x
-    fun speedToNormY(spd: Float): Float {
-        val c = spd.coerceIn(0.1f, 10f)
-        return if (c <= 1f) {
-            ((c - 0.1f) / 0.9f) * 0.42f
+    // Piecewise perceptual Y mapping: 5%..100% occupies lower 46% for ultra-precise slow-mo editing,
+    // 100%..400% occupies upper 54% for fast speed ramps!
+    fun speedPctToNormY(pct: Float): Float {
+        val c = pct.coerceIn(5f, 400f)
+        return if (c <= 100f) {
+            ((c - 5f) / 95f) * 0.46f
         } else {
-            0.42f + ((c - 1f) / 9f) * 0.58f
+            0.46f + ((c - 100f) / 300f) * 0.54f
         }
     }
 
-    fun normYToSpeed(ny: Float): Float {
+    fun normYToSpeedPct(ny: Float): Float {
         val c = ny.coerceIn(0f, 1f)
-        return if (c <= 0.42f) {
-            0.1f + (c / 0.42f) * 0.9f
+        return if (c <= 0.46f) {
+            5f + (c / 0.46f) * 95f
         } else {
-            1f + ((c - 0.42f) / 0.58f) * 9f
+            100f + ((c - 0.46f) / 0.54f) * 300f
         }
     }
 
@@ -653,7 +827,7 @@ private fun VelocityRampCurveGraph(
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Text(
-                "Velocity @ Playhead: ${(currentSpeed * 100).toInt()}% (%.2fx)".format(currentSpeed),
+                "Speed @ Playhead: ${currentSpeedPct.roundToInt()}% (${"%.2f".format(currentSpeedPct / 100f)}x)",
                 style = StudioTimecodeStyle,
                 color = EmeraldAccent
             )
@@ -663,11 +837,16 @@ private fun VelocityRampCurveGraph(
                     shape = RoundedCornerShape(6.dp),
                     border = BorderStroke(1.dp, StudioOutline),
                     modifier = Modifier
-                        .height(24.dp)
+                        .height(26.dp)
                         .clickable {
                             val clampedT = playheadMs.coerceIn(startMs, layer.endTimeMs)
-                            val updated = velocityProp.setValueAt(clampedT, currentSpeed)
-                            onUpdateVelocityProp(updated)
+                            val updated = evalProp.setValueAt(clampedT, currentSpeedPct)
+                            val smoothed = updated.copy(
+                                keyframes = updated.keyframes.map { kf ->
+                                    if (kf.easingToNext.preset == EasingPreset.LINEAR) kf.copy(easingToNext = smoothBezier) else kf
+                                }
+                            )
+                            onUpdateVelocityProp(smoothed)
                         }
                         .testTag("btn_add_velocity_node")
                 ) {
@@ -686,11 +865,11 @@ private fun VelocityRampCurveGraph(
                         shape = RoundedCornerShape(6.dp),
                         border = BorderStroke(1.dp, StudioDanger.copy(alpha = 0.6f)),
                         modifier = Modifier
-                            .height(24.dp)
+                            .height(26.dp)
                             .clickable {
                                 val next = sortedKfs.filterNot { it.id == selectedKfId }
                                 selectedKfId = null
-                                onUpdateVelocityProp(velocityProp.copy(keyframes = next))
+                                onUpdateVelocityProp(evalProp.copy(keyframes = next))
                             }
                     ) {
                         Box(Modifier.padding(horizontal = 7.dp), contentAlignment = Alignment.Center) {
@@ -717,15 +896,14 @@ private fun VelocityRampCurveGraph(
                         val tMs = latestStart + (fracX * latestDur).toLong()
                         latestOnScrub(tMs)
 
-                        // Select nearby node if tapped close to one
                         val hit = latestKfs.minByOrNull { kf ->
                             val kx = pad + ((kf.timeMs - latestStart).toFloat() / latestDur).coerceIn(0f, 1f) * w
-                            val ky = pad + (1f - speedToNormY(kf.value)) * h
+                            val ky = pad + (1f - speedPctToNormY(kf.value)) * h
                             hypot(pos.x - kx, pos.y - ky)
                         }
                         if (hit != null) {
                             val kx = pad + ((hit.timeMs - latestStart).toFloat() / latestDur).coerceIn(0f, 1f) * w
-                            val ky = pad + (1f - speedToNormY(hit.value)) * h
+                            val ky = pad + (1f - speedPctToNormY(hit.value)) * h
                             selectedKfId = if (hypot(pos.x - kx, pos.y - ky) <= 28.dp.toPx()) hit.id else null
                         }
                     }
@@ -739,12 +917,12 @@ private fun VelocityRampCurveGraph(
                             val h = (size.height - pad * 2f).coerceAtLeast(1f)
                             val hit = latestKfs.minByOrNull { kf ->
                                 val kx = pad + ((kf.timeMs - latestStart).toFloat() / latestDur).coerceIn(0f, 1f) * w
-                                val ky = pad + (1f - speedToNormY(kf.value)) * h
+                                val ky = pad + (1f - speedPctToNormY(kf.value)) * h
                                 hypot(pos.x - kx, pos.y - ky)
                             }
                             if (hit != null) {
                                 val kx = pad + ((hit.timeMs - latestStart).toFloat() / latestDur).coerceIn(0f, 1f) * w
-                                val ky = pad + (1f - speedToNormY(hit.value)) * h
+                                val ky = pad + (1f - speedPctToNormY(hit.value)) * h
                                 if (hypot(pos.x - kx, pos.y - ky) <= 34.dp.toPx()) {
                                     draggingId = hit.id
                                     selectedKfId = hit.id
@@ -762,12 +940,12 @@ private fun VelocityRampCurveGraph(
                             val fracX = ((change.position.x - pad) / w).coerceIn(0f, 1f)
                             val normY = (1f - (change.position.y - pad) / h).coerceIn(0f, 1f)
                             val newTime = latestStart + (fracX * latestDur).toLong()
-                            val newSpeed = normYToSpeed(normY)
+                            val newSpeedPct = normYToSpeedPct(normY).roundToInt().toFloat().coerceIn(5f, 400f)
 
                             val updatedList = latestKfs.map { kf ->
-                                if (kf.id == id) kf.copy(timeMs = newTime, value = newSpeed) else kf
+                                if (kf.id == id) kf.copy(timeMs = newTime, value = newSpeedPct) else kf
                             }.sortedBy { it.timeMs }
-                            latestOnUpdate(AnimatedProperty(baseValue = newSpeed, keyframes = updatedList))
+                            latestOnUpdate(AnimatedProperty(baseValue = updatedList.first().value, keyframes = updatedList))
                             latestOnScrub(newTime)
                         }
                     )
@@ -779,17 +957,17 @@ private fun VelocityRampCurveGraph(
                 val w = (size.width - pad * 2f).coerceAtLeast(1f)
                 val h = (size.height - pad * 2f).coerceAtLeast(1f)
 
-                // Horizontal grid lines (0.1x, 1.0x reference, 5.0x, 10.0x)
-                val ref1xY = pad + (1f - speedToNormY(1f)) * h
+                // Horizontal grid lines (25%, 100% dashed reference, 250%)
+                val ref100Y = pad + (1f - speedPctToNormY(100f)) * h
                 drawLine(
                     color = StudioOutline,
-                    start = Offset(pad, ref1xY),
-                    end = Offset(pad + w, ref1xY),
+                    start = Offset(pad, ref100Y),
+                    end = Offset(pad + w, ref100Y),
                     strokeWidth = 1.dp.toPx(),
                     pathEffect = PathEffect.dashPathEffect(floatArrayOf(8f, 6f))
                 )
-                listOf(0.5f, 2f, 5f).forEach { spd ->
-                    val gy = pad + (1f - speedToNormY(spd)) * h
+                listOf(25f, 250f).forEach { pct ->
+                    val gy = pad + (1f - speedPctToNormY(pct)) * h
                     drawLine(
                         color = StudioOutlineSubtle,
                         start = Offset(pad, gy),
@@ -798,17 +976,16 @@ private fun VelocityRampCurveGraph(
                     )
                 }
 
-                // Sample smooth evaluated curve across graph
-                val evalProp = AnimatedProperty(1f, sortedKfs)
+                // Sample smooth Bezier evaluated curve across graph
                 val curvePath = Path()
                 val fillPath = Path()
-                val steps = 60
+                val steps = 72
                 for (i in 0..steps) {
                     val f = i / steps.toFloat()
                     val t = startMs + (f * durMs).toLong()
-                    val spd = evalProp.evaluate(t).coerceIn(0.1f, 10f)
+                    val pct = evalProp.evaluate(t).coerceIn(5f, 400f)
                     val px = pad + f * w
-                    val py = pad + (1f - speedToNormY(spd)) * h
+                    val py = pad + (1f - speedPctToNormY(pct)) * h
                     if (i == 0) {
                         curvePath.moveTo(px, py)
                         fillPath.moveTo(px, pad + h)
@@ -848,7 +1025,7 @@ private fun VelocityRampCurveGraph(
                 // Draggable keyframe diamond handles
                 sortedKfs.forEach { kf ->
                     val kx = pad + ((kf.timeMs - startMs).toFloat() / durMs).coerceIn(0f, 1f) * w
-                    val ky = pad + (1f - speedToNormY(kf.value)) * h
+                    val ky = pad + (1f - speedPctToNormY(kf.value)) * h
                     val isSel = kf.id == selectedKfId
                     val r = if (isSel) 7.5.dp.toPx() else 6.dp.toPx()
                     val diamond = Path().apply {
@@ -866,21 +1043,21 @@ private fun VelocityRampCurveGraph(
                 }
             }
 
-            // Corner speed scale labels
+            // Corner speed % scale labels
             Text(
-                "10x",
+                "400%",
                 style = StudioNumericStyle.copy(fontSize = 9.sp),
                 color = StudioTextMuted,
                 modifier = Modifier.align(Alignment.TopStart).padding(4.dp)
             )
             Text(
-                "1.0x",
+                "100%",
                 style = StudioNumericStyle.copy(fontSize = 9.sp),
                 color = StudioTextMuted,
-                modifier = Modifier.align(Alignment.CenterStart).padding(start = 4.dp, top = 12.dp)
+                modifier = Modifier.align(Alignment.CenterStart).padding(start = 4.dp, top = 8.dp)
             )
             Text(
-                "0.1x",
+                "5%",
                 style = StudioNumericStyle.copy(fontSize = 9.sp),
                 color = StudioTextMuted,
                 modifier = Modifier.align(Alignment.BottomStart).padding(4.dp)

@@ -295,7 +295,15 @@ fun AfterEffectsAppRoot(
                     },
                     onImportCreatorToolMedia = { localFile, isAudio, title ->
                         viewModel.importCreatorToolMediaToTimeline(localFile, isAudio, title)
-                    }
+                    },
+                    onSignUpAccount = { u, p, cb -> viewModel.signUpAccount(u, p, cb) },
+                    onLogInAccount = { u, p, cb -> viewModel.logInAccount(u, p, cb) },
+                    onContinueAsGuest = { viewModel.continueAsGuestAccount() },
+                    onSignOutAccount = { viewModel.signOutAccount() },
+                    onSyncAccountNow = { cb -> viewModel.syncAccountProjectsNow(cb) },
+                    onRecoverAccountFromCloudFolder = { hint, cb -> viewModel.recoverAccountFromCloudFolder(hint, cb) },
+                    onExportAccountBackupToUri = { uri -> viewModel.exportAccountBackupToUri(uri) },
+                    onRestoreAccountBackupFromUri = { uri -> viewModel.restoreAccountBackupFromUri(uri) }
                 )
 
                 StudioDestination.CREATE_PROJECT -> CreateProjectScreen(

@@ -437,6 +437,68 @@ object TextAnimatorEvaluator {
                 RangeBasedOn.LINES -> lineIndex to totalLines
             }
             val w = evaluateRangeWeight(anim.rangeSelector, idx, total, timeMs)
+
+            // Specialized kinetic curve: "AE Pop & Flicker" (Bottom-to-Top Cubic Ease-Out Rise +
+            // Snappy 0.25x -> 1.12x -> 1.0x Scale Pop + Hard Strobe Flicker 0%->100%->15%->100%->30%->100%)
+            if (anim.name.contains("AE Pop & Flicker", ignoreCase = true)) {
+                val t = (1f - w).coerceIn(0f, 1f)
+                if (t < 0.9999f) {
+                    val riseEased = 1f - (1f - t).pow(3)
+                    py += anim.posY.evaluate(timeMs) * (1f - riseEased)
+
+                    val minScX = anim.scaleX.evaluate(timeMs).coerceIn(0.05f, 1f)
+                    val minScY = anim.scaleY.evaluate(timeMs).coerceIn(0.05f, 1f)
+                    val popNorm = when {
+                        t <= 0.0001f -> 0f
+                        t < 0.52f -> {
+                            val u = (t / 0.52f).coerceIn(0f, 1f)
+                            val e = 1f - (1f - u).pow(3)
+                            // Maps 0.25 -> 1.12x at overshoot peak (0.25 + 0.75 * 1.16 = 1.12)
+                            e * 1.16f
+                        }
+                        else -> {
+                            val u = ((t - 0.52f) / 0.48f).coerceIn(0f, 1f)
+                            val smooth = u * u * (3f - 2f * u)
+                            1.16f + (1.0f - 1.16f) * smooth
+                        }
+                    }
+                    sx *= minScX + (1f - minScX) * popNorm
+                    sy *= minScY + (1f - minScY) * popNorm
+
+                    val strobeAlpha = when {
+                        t <= 0.04f -> 0.00f
+                        t < 0.22f -> 1.00f
+                        t < 0.36f -> 0.15f
+                        t < 0.54f -> 1.00f
+                        t < 0.68f -> 0.30f
+                        else -> 1.00f
+                    }
+                    op *= strobeAlpha
+                }
+                continue
+            }
+
+            // Specialized kinetic curve: "Word Rise In" (Exact 40% word-by-word overlap +
+            // Smooth cubic ease-out +50dp -> 0dp rise + 14px -> 0px blur + 0% -> 100% opacity)
+            if (anim.name.contains("Word Rise In", ignoreCase = true)) {
+                val u = (anim.rangeSelector.offset.evaluate(timeMs) / 100f).coerceIn(0f, 1f)
+                val overlap = 0.40f
+                val stepFrac = 1f - overlap // 0.60f => 40% overlap between consecutive words
+                val wordSpan = 1f / (1f + stepFrac * (total - 1).coerceAtLeast(0))
+                val wordStart = idx * wordSpan * stepFrac
+                val localT = ((u - wordStart) / wordSpan).coerceIn(0f, 1f)
+                if (localT < 0.9999f) {
+                    val eased = 1f - (1f - localT).pow(3)
+                    val rem = 1f - eased
+                    py += anim.posY.evaluate(timeMs) * rem
+                    val bVal = anim.blur.evaluate(timeMs).coerceAtLeast(0f) * rem
+                    blX += bVal
+                    blY += bVal
+                    op *= eased
+                }
+                continue
+            }
+
             if (w <= 0.0005f) continue
 
             val props = anim.enabledProperties

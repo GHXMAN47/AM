@@ -1,6 +1,9 @@
 package com.example.engine.effects
 
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Paint
+import com.example.engine.ExportBufferPool
 import com.example.engine.effects.ColorAndLightMath.clamp01
 import com.example.engine.effects.ColorAndLightMath.luma709
 import com.example.engine.effects.ColorAndLightMath.packArgb
@@ -36,6 +39,22 @@ import kotlin.math.sqrt
 internal object DistortionWarpStandardRendererB {
 
     private const val TWO_PI = (PI * 2.0).toFloat()
+    internal const val WAVE_MESH_COLS = 20
+    internal const val WAVE_MESH_ROWS = 12
+    private val waveMeshLock = Any()
+    private val waveMeshVerts = FloatArray((WAVE_MESH_COLS + 1) * (WAVE_MESH_ROWS + 1) * 2)
+    private val waveMeshPaint: Paint by lazy { Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG) }
+
+    /**
+     * Exact organic liquid/heat-wave mesh displacement formula for "Turbulent Displace Text":
+     * dx = sin(y * 0.04 + time * 4.5) * 14 + cos(x * 0.03 - time * 3.0) * 8
+     * dy = cos(x * 0.04 + time * 4.0) * 14 + sin(y * 0.03 + time * 3.5) * 8
+     */
+    internal fun computeLiquidWaveDisplacement(x: Float, y: Float, timeSec: Float): Pair<Float, Float> {
+        val dx = sin(y * 0.04f + timeSec * 4.5f) * 14f + cos(x * 0.03f - timeSec * 3.0f) * 8f
+        val dy = cos(x * 0.04f + timeSec * 4.0f) * 14f + sin(y * 0.03f + timeSec * 3.5f) * 8f
+        return dx to dy
+    }
 
     fun registerAll(register: (String, EffectRenderer) -> Unit) {
         register(EffectCatalog.ID_DW_OMINO_GLASS, EffectRenderer(::renderOminoGlass))
@@ -533,11 +552,52 @@ internal object DistortionWarpStandardRendererB {
         }
     }
 
-    // 26. Turbulent Displace (Standard Alight Motion)
+    // 26. Turbulent Displace (Standard Alight Motion + Fast 20x12 Animated Mesh Liquid Wave Preset)
     private fun renderTurbulentDisplace(src: Bitmap, fx: EffectInstance, ctx: EffectRenderContext): Bitmap {
         val t = ctx.timeMs
         val strength = fx.eval("strength", t, 0.150f)
         if (abs(strength) < 0.0005f) return src
+
+        if (fx.extraData["presetProfile"] == "turbulent_displace_mesh_wave") {
+            val w = src.width
+            val h = src.height
+            if (w < 4 || h < 4) return src
+            val timeSec = ((t - (ctx.layer?.startTimeMs ?: 0L)).coerceAtLeast(0L)) / 1000f
+            val ampMult = (strength / 0.10f).coerceIn(0f, 3.0f)
+            val scaleToProj = ctx.scaleToProject.coerceAtLeast(0.25f)
+            val invScale = 1f / scaleToProj
+            val out = ExportBufferPool.obtainBitmap(w, h, clearTransparent = true)
+            val canvas = Canvas(out)
+
+            synchronized(waveMeshLock) {
+                var idx = 0
+                val stepX = w.toFloat() / WAVE_MESH_COLS
+                val stepY = h.toFloat() / WAVE_MESH_ROWS
+                for (row in 0..WAVE_MESH_ROWS) {
+                    val py = row * stepY
+                    val logicalY = py * invScale
+                    for (col in 0..WAVE_MESH_COLS) {
+                        val px = col * stepX
+                        val logicalX = px * invScale
+                        val (dxLog, dyLog) = computeLiquidWaveDisplacement(logicalX, logicalY, timeSec)
+                        waveMeshVerts[idx++] = px + dxLog * ampMult * scaleToProj
+                        waveMeshVerts[idx++] = py + dyLog * ampMult * scaleToProj
+                    }
+                }
+                canvas.drawBitmapMesh(
+                    src,
+                    WAVE_MESH_COLS,
+                    WAVE_MESH_ROWS,
+                    waveMeshVerts,
+                    0,
+                    null,
+                    0,
+                    waveMeshPaint
+                )
+            }
+            return out
+        }
+
         val (offX, offY) = fx.evalPoint2D("offset", t, 0f, 0f)
         val (parX, parY) = fx.evalPoint2D("parallax", t, 0f, 0f)
         val evolution = fx.eval("evolution", t, 0f)
