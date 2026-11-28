@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <mutex>
@@ -14,6 +15,27 @@
 #include "gpu.h"
 #include "layer.h"
 #include "net.h"
+
+#if defined(__ANDROID__) && defined(_LIBCPP_VERSION) && _LIBCPP_VERSION < 200000
+namespace std {
+inline namespace __ndk1 {
+__attribute__((visibility("default")))
+size_t __hash_memory(const void* ptr, size_t size) noexcept {
+    constexpr uint64_t kOffsetBasis = 14695981039346656037ULL;
+    constexpr uint64_t kPrime = 1099511628211ULL;
+    uint64_t hash = kOffsetBasis;
+    if (ptr != nullptr && size > 0) {
+        const auto* bytes = static_cast<const uint8_t*>(ptr);
+        for (size_t i = 0; i < size; ++i) {
+            hash ^= static_cast<uint64_t>(bytes[i]);
+            hash *= kPrime;
+        }
+    }
+    return static_cast<size_t>(hash);
+}
+} // namespace __ndk1
+} // namespace std
+#endif
 
 #define RIFE_TAG "RifeTwixtorJNI"
 #define RIFE_LOGI(...) __android_log_print(ANDROID_LOG_INFO, RIFE_TAG, __VA_ARGS__)
