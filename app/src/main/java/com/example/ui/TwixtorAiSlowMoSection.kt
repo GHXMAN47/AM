@@ -244,9 +244,16 @@ fun TwixtorAiSlowMoSection(
     }
 
     val isBusy = isRenderingPreview || isExportingFull
-    val activeBadge = detectedBackend?.shortBadge ?: "DETECTING"
-    val isRifeActive = detectedBackend == TwixtorInterpolationBackend.RIFE_NCNN_VULKAN ||
-        detectedBackend == TwixtorInterpolationBackend.RIFE_NCNN_CPU
+    val activeStatusBadge = detectedBackend?.statusBadge
+        ?: com.example.engine.RifeAiInterpolator.statusBadgeText
+    val isRifeVulkan = detectedBackend == TwixtorInterpolationBackend.RIFE_NCNN_VULKAN
+    val isRifeCpu = detectedBackend == TwixtorInterpolationBackend.RIFE_NCNN_CPU
+    val isRifeActive = isRifeVulkan || isRifeCpu
+    val badgeAccent = when {
+        isRifeVulkan -> EmeraldAccent
+        isRifeCpu -> Color(0xFF38BDF8)
+        else -> StudioWarning
+    }
 
     Surface(
         color = StudioBackground,
@@ -262,47 +269,55 @@ fun TwixtorAiSlowMoSection(
                 .padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            // Header + Active Engine Badge (RIFE Vulkan vs OpenCV DIS Fallback)
+            // Header
             Row(
-                modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.AutoAwesome,
+                    contentDescription = null,
+                    tint = EmeraldAccent,
+                    modifier = Modifier.size(18.dp)
+                )
+                Text(
+                    text = stringResource(R.string.twixtor_ai_section_title),
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = StudioTextPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            // Live AI Engine Status Badge ("AI Engine: RIFE v4.6 (Vulkan)", "AI Engine: RIFE v4.6 (CPU)", or "Engine: Fallback")
+            Surface(
+                color = if (isRifeActive) EmeraldAccentContainer else StudioPanelElevated,
+                shape = RoundedCornerShape(8.dp),
+                border = BorderStroke(0.9.dp, badgeAccent.copy(alpha = 0.75f)),
+                modifier = Modifier.fillMaxWidth()
             ) {
                 Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier.weight(1f)
+                    horizontalArrangement = Arrangement.spacedBy(7.dp)
                 ) {
-                    Icon(
-                        imageVector = Icons.Outlined.AutoAwesome,
-                        contentDescription = null,
-                        tint = EmeraldAccent,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Text(
-                        text = stringResource(R.string.twixtor_ai_section_title),
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.Bold,
-                        color = StudioTextPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-                Surface(
-                    color = if (isRifeActive) EmeraldAccentContainer else StudioPanelElevated,
-                    shape = RoundedCornerShape(6.dp),
-                    border = BorderStroke(
-                        width = 0.75.dp,
-                        color = if (isRifeActive) EmeraldAccent else Color(0xFF38BDF8).copy(alpha = 0.7f)
-                    )
-                ) {
-                    Text(
-                        text = activeBadge,
-                        style = StudioTimecodeStyle.copy(fontSize = 9.5.sp, fontWeight = FontWeight.Bold),
-                        color = if (isRifeActive) EmeraldAccent else Color(0xFF38BDF8),
+                    Box(
                         modifier = Modifier
-                            .padding(horizontal = 7.dp, vertical = 3.dp)
-                            .testTag("twixtor_ai_backend_badge")
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(badgeAccent)
+                    )
+                    Text(
+                        text = activeStatusBadge,
+                        style = StudioTimecodeStyle.copy(fontSize = 11.sp, fontWeight = FontWeight.Bold),
+                        color = badgeAccent,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.testTag("twixtor_ai_backend_badge")
                     )
                 }
             }

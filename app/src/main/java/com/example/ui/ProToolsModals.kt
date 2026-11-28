@@ -1344,10 +1344,12 @@ private fun TwixtorModalDialog(
                                     shape = RoundedCornerShape(5.dp)
                                 ) {
                                     Text(
-                                        text = if (smooth) "GPU FLOW · 60 FPS" else "RAW",
-                                        style = StudioTimecodeStyle.copy(fontSize = 9.sp, fontWeight = FontWeight.Bold),
+                                        text = if (smooth) com.example.engine.RifeAiInterpolator.statusBadgeText else "RAW",
+                                        style = StudioTimecodeStyle.copy(fontSize = 8.5.sp, fontWeight = FontWeight.Bold),
                                         color = if (smooth) EmeraldAccent else StudioTextMuted,
-                                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
                                     )
                                 }
                             }

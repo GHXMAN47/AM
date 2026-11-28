@@ -4312,40 +4312,62 @@ class ExampleUnitTest {
 
     assertTrue(com.example.engine.TwixtorAiFrameInterpolator.computeSubframeAlphas(100).isEmpty())
 
-    // 2. Low-resolution preview dimensions vs full-quality export dimensions (both 16-aligned)
+    // 2. Proxy preview dimensions (max 480px) vs full-quality export dimensions (up to 1080p, 16-aligned)
+    assertEquals(480, com.example.engine.TwixtorSlowMoPipeline.DEFAULT_PREVIEW_MAX_DIM)
     val (prevW, prevH) = com.example.engine.TwixtorSlowMoPipeline.computePreviewDimensions(1920, 1080)
-    assertTrue("Preview width should be <= 368 (got $prevW)", prevW <= 368)
+    assertTrue("Preview width should be <= 480 (got $prevW)", prevW <= 480)
     assertEquals(0, prevW % 16)
     assertEquals(0, prevH % 16)
 
     val (expW, expH) = com.example.engine.TwixtorSlowMoPipeline.computeExportDimensions(1920, 1080)
     assertEquals(1920, expW)
     assertEquals(1088, expH) // 16-pixel macroblock aligned full quality
-    assertTrue("Full export must exceed low-res preview width", expW > prevW * 4)
+    assertTrue("Full export must exceed proxy preview width", expW >= prevW * 4)
 
-    // 3. Native RIFE JNI & OpenCV DIS loaders must never crash when native libs are absent on JVM
-    assertFalse(com.example.engine.RifeNcnnBridge.isAvailable)
+    // 3. Exact live status badge labels & safe JVM fallback without UnsatisfiedLinkError
+    assertEquals("AI Engine: RIFE v4.6 (Vulkan)", com.example.engine.RifeAiInterpolator.EngineStatus.RIFE_VULKAN.badgeText)
+    assertEquals("AI Engine: RIFE v4.6 (CPU)", com.example.engine.RifeAiInterpolator.EngineStatus.RIFE_CPU.badgeText)
+    assertEquals("Engine: Fallback", com.example.engine.RifeAiInterpolator.EngineStatus.FALLBACK.badgeText)
+    assertFalse(com.example.engine.RifeAiInterpolator.isReady)
+    assertEquals("Engine: Fallback", com.example.engine.RifeAiInterpolator.statusBadgeText)
     assertFalse(com.example.engine.OpenCvDisInterpolator.ensureOpenCvLoaded())
 
-    // 4. Verify all required NDK C++/JNI + CMake files exist with matching JNI bindings
+    // 4. Verify NDK CMakeLists.txt & rife_jni.cpp contain exact RIFE v4.6 requirements
     val cppDir = java.io.File("src/main/cpp")
     val cmakeFile = java.io.File(cppDir, "CMakeLists.txt")
-    val headerFile = java.io.File(cppDir, "rife_ncnn.h")
-    val implFile = java.io.File(cppDir, "rife_ncnn.cpp")
     val jniFile = java.io.File(cppDir, "rife_jni.cpp")
     assertTrue("CMakeLists.txt must exist", cmakeFile.exists())
-    assertTrue("rife_ncnn.h must exist", headerFile.exists())
-    assertTrue("rife_ncnn.cpp must exist", implFile.exists())
     assertTrue("rife_jni.cpp must exist", jniFile.exists())
 
-    val jniText = jniFile.readText(Charsets.UTF_8)
-    assertTrue(jniText.contains("Java_com_example_engine_RifeNcnnBridge_nativeInit"))
-    assertTrue(jniText.contains("Java_com_example_engine_RifeNcnnBridge_nativeInterpolateBitmaps"))
-    assertTrue(jniText.contains("Java_com_example_engine_RifeNcnnBridge_nativeDestroy"))
+    val cmakeText = cmakeFile.readText(Charsets.UTF_8)
+    assertTrue(cmakeText.contains("ncnn-android-vulkan/\${ANDROID_ABI}/lib/cmake/ncnn"))
+    assertTrue(cmakeText.contains("find_package(ncnn REQUIRED)"))
+    assertTrue(cmakeText.contains("rife_twixtor"))
 
-    val implText = implFile.readText(Charsets.UTF_8)
-    assertTrue(implText.contains("use_vulkan_compute"))
-    assertTrue(implText.contains("rife.Warp"))
+    val jniText = jniFile.readText(Charsets.UTF_8)
+    assertTrue(jniText.contains("register_custom_layer(\"rife.Warp\", Warp_layer_creator)"))
+    assertTrue(jniText.contains("support_vulkan = false"))
+    assertTrue(jniText.contains("rife-v4.6/flownet.param"))
+    assertTrue(jniText.contains("rife-v4.6/flownet.bin"))
+    assertTrue(jniText.contains("use_vulkan_compute"))
+    assertTrue(jniText.contains("Java_com_example_engine_RifeAiInterpolator_nativeInit"))
+    assertTrue(jniText.contains("Java_com_example_engine_RifeAiInterpolator_nativeInterpolate"))
+    assertTrue(jniText.contains("Java_com_example_engine_RifeAiInterpolator_nativeRelease"))
+    assertTrue(jniText.contains("ex.input(\"in0\""))
+    assertTrue(jniText.contains("ex.input(\"in1\""))
+    assertTrue(jniText.contains("ex.input(\"in2\""))
+    assertTrue(jniText.contains("ex.extract(\"out0\""))
+
+    // 5. Verify GitHub Actions workflow auto-downloads NCNN Vulkan SDK + RIFE v4.6 model before build
+    val workflowFile = java.io.File("../.github/workflows/build-apk.yml")
+    assertTrue("GitHub Actions workflow must exist", workflowFile.exists())
+    val workflowText = workflowFile.readText(Charsets.UTF_8)
+    assertTrue(workflowText.contains("Download NCNN Vulkan SDK and RIFE v4.6 Model"))
+    assertTrue(workflowText.contains("https://api.github.com/repos/Tencent/ncnn/releases/latest"))
+    assertTrue(workflowText.contains("https://api.github.com/repos/nihui/rife-ncnn-vulkan/releases/latest"))
+    assertTrue(workflowText.contains("app/src/main/cpp/ncnn-android-vulkan/arm64-v8a"))
+    assertTrue(workflowText.contains("app/src/main/assets/rife-v4.6/flownet.param"))
+    assertTrue(workflowText.contains("app/src/main/assets/rife-v4.6/flownet.bin"))
   }
 }
 

@@ -45,7 +45,7 @@ import kotlin.math.roundToInt
 object TwixtorSlowMoPipeline {
 
     private const val TAG = "TwixtorSlowMoPipeline"
-    const val DEFAULT_PREVIEW_MAX_DIM = 360
+    const val DEFAULT_PREVIEW_MAX_DIM = 480
     const val DEFAULT_PREVIEW_MAX_SOURCE_SEC = 5.0f
     const val DEFAULT_EXPORT_MAX_DIM = 1920
 
@@ -375,10 +375,10 @@ object TwixtorSlowMoPipeline {
             eglInput = EglSurfaceInputRenderer(inputSurface, encW, encH)
             muxer = MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
 
-            // Exactly 3 reusable Bitmaps for the entire render — ZERO per-frame Bitmap allocations!
-            prevCopyBmp = Bitmap.createBitmap(encW, encH, Bitmap.Config.ARGB_8888)
-            currCopyBmp = Bitmap.createBitmap(encW, encH, Bitmap.Config.ARGB_8888)
-            synthOutBmp = Bitmap.createBitmap(encW, encH, Bitmap.Config.ARGB_8888)
+            // Exactly 3 pooled reusable Bitmaps for the entire render — ZERO per-frame Bitmap allocations!
+            prevCopyBmp = TwixtorOpticalFlow.obtainPooledBitmap(encW, encH)
+            currCopyBmp = TwixtorOpticalFlow.obtainPooledBitmap(encW, encH)
+            synthOutBmp = TwixtorOpticalFlow.obtainPooledBitmap(encW, encH)
 
             val firstFrame = decoder.decodeNextFrame()
                 ?: return SlowMoRenderResult(
@@ -517,9 +517,9 @@ object TwixtorSlowMoPipeline {
             }
             runCatching { decoder?.release() }
             runCatching { interpolator?.release() }
-            runCatching { prevCopyBmp?.recycle() }
-            runCatching { currCopyBmp?.recycle() }
-            runCatching { synthOutBmp?.recycle() }
+            runCatching { TwixtorOpticalFlow.recycleOrPoolBitmap(prevCopyBmp) }
+            runCatching { TwixtorOpticalFlow.recycleOrPoolBitmap(currCopyBmp) }
+            runCatching { TwixtorOpticalFlow.recycleOrPoolBitmap(synthOutBmp) }
         }
     }
 

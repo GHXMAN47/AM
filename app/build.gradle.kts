@@ -14,8 +14,10 @@ val hasAndroidSdkNdk: Boolean = androidSdkDirPath != null &&
   File(androidSdkDirPath, "ndk").listFiles()?.any { it.isDirectory } == true
 val hasAndroidSdkCmake: Boolean = androidSdkDirPath != null &&
   File(androidSdkDirPath, "cmake").listFiles()?.any { it.isDirectory } == true
+val isGitHubActionsCi: Boolean = System.getenv("GITHUB_ACTIONS")?.equals("true", ignoreCase = true) == true
 val enableNativeRifeBuild: Boolean =
-  (providers.gradleProperty("enableNativeRife").orNull?.toBooleanStrictOrNull() == true) ||
+  isGitHubActionsCi ||
+    (providers.gradleProperty("enableNativeRife").orNull?.toBooleanStrictOrNull() == true) ||
     (hasAndroidSdkNdk && hasAndroidSdkCmake)
 
 android {
@@ -35,13 +37,13 @@ android {
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
     ndk {
-      abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
+      abiFilters += listOf("arm64-v8a")
     }
 
     if (enableNativeRifeBuild) {
       externalNativeBuild {
         cmake {
-          cppFlags += listOf("-std=c++17", "-O3", "-fexceptions", "-frtti")
+          cppFlags += "-std=c++17 -O3 -frtti -fexceptions"
           arguments += listOf("-DANDROID_STL=c++_shared", "-DANDROID_PLATFORM=android-24")
         }
       }
@@ -93,7 +95,6 @@ android {
     externalNativeBuild {
       cmake {
         path = file("src/main/cpp/CMakeLists.txt")
-        version = "3.22.1"
       }
     }
   }

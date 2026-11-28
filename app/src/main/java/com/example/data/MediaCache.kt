@@ -296,6 +296,31 @@ class MediaCache(private val context: Context) {
                     val keyA = "$uriString:${slotA.frameNumber}:${slotA.ptsUs}"
                     val keyB = "$uriString:${validB.frameNumber}:${validB.ptsUs}"
                     val pairCacheKey = "$uriString:${slotA.ptsUs}:${validB.ptsUs}"
+
+                    // Primary AI Engine: Offline RIFE v4.6 (ncnn Vulkan / CPU) on pooled reusable Bitmaps.
+                    // Preview runs at <= 480px proxy; Export runs at high quality up to 1080p.
+                    // If RIFE is unavailable or fails on any frame, falls through cleanly to the GPU shader.
+                    if (interpMode != TwixtorInterpMode.FRAME_BLEND && !needBlurPass) {
+                        val bmpA = slotA.bitmap
+                        val bmpB = validB.bitmap
+                        val maxSide = max(slotA.width, slotA.height)
+                        if (bmpA != null && bmpB != null && !bmpA.isRecycled && !bmpB.isRecycled && maxSide <= 1920) {
+                            if (com.example.engine.RifeAiInterpolator.init(context)) {
+                                val rifeOut = TwixtorOpticalFlow.obtainPooledBitmap(slotA.width, slotA.height)
+                                val rifeOk = com.example.engine.RifeAiInterpolator.interpolate(
+                                    frameABitmap = bmpA,
+                                    frameBBitmap = bmpB,
+                                    timestep = alpha,
+                                    outBitmap = rifeOut
+                                )
+                                if (rifeOk) {
+                                    return@withBracketingSlots rifeOut
+                                }
+                                TwixtorOpticalFlow.recycleOrPoolBitmap(rifeOut)
+                            }
+                        }
+                    }
+
                     TwixtorOpticalFlow.synthesizeFromPixels(
                         pxA = slotA.pixels,
                         pxB = validB.pixels,

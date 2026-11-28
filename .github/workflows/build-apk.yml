@@ -53,6 +53,67 @@ jobs:
         with:
           gradle-version: '9.3.1'
 
+      - name: Download NCNN Vulkan SDK and RIFE v4.6 Model
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+
+          AUTH_HEADER=()
+          if [ -n "${GH_TOKEN:-}" ]; then
+            AUTH_HEADER=(-H "Authorization: Bearer ${GH_TOKEN}")
+          fi
+
+          echo "Querying latest Tencent/ncnn release for android-vulkan.zip..."
+          NCNN_URL="$(curl -fsSL -H "Accept: application/vnd.github+json" "${AUTH_HEADER[@]}" \
+            https://api.github.com/repos/Tencent/ncnn/releases/latest | \
+            jq -r '.assets[] | select(.name | endswith("android-vulkan.zip")) | .browser_download_url' | head -n 1)"
+          if [ -z "$NCNN_URL" ]; then
+            echo "ERROR: Could not find android-vulkan.zip in latest Tencent/ncnn release"
+            exit 1
+          fi
+          echo "Downloading NCNN Vulkan SDK from $NCNN_URL..."
+          curl -fsSL -L "$NCNN_URL" -o "$TMP_DIR/ncnn-android-vulkan.zip"
+          unzip -q "$TMP_DIR/ncnn-android-vulkan.zip" -d "$TMP_DIR/ncnn_extract"
+
+          ARM64_DIR="$(find "$TMP_DIR/ncnn_extract" -type d -name "arm64-v8a" | head -n 1)"
+          if [ -z "$ARM64_DIR" ] || [ ! -f "$ARM64_DIR/lib/cmake/ncnn/ncnnConfig.cmake" ]; then
+            echo "ERROR: arm64-v8a ncnn CMake package not found after unzip"
+            exit 1
+          fi
+          rm -rf app/src/main/cpp/ncnn-android-vulkan/arm64-v8a
+          mkdir -p app/src/main/cpp/ncnn-android-vulkan
+          cp -r "$ARM64_DIR" app/src/main/cpp/ncnn-android-vulkan/arm64-v8a
+          echo "Installed NCNN Vulkan arm64-v8a SDK at app/src/main/cpp/ncnn-android-vulkan/arm64-v8a"
+
+          echo "Querying latest nihui/rife-ncnn-vulkan release for ubuntu.zip..."
+          RIFE_URL="$(curl -fsSL -H "Accept: application/vnd.github+json" "${AUTH_HEADER[@]}" \
+            https://api.github.com/repos/nihui/rife-ncnn-vulkan/releases/latest | \
+            jq -r '.assets[] | select(.name | endswith("ubuntu.zip")) | .browser_download_url' | head -n 1)"
+          if [ -z "$RIFE_URL" ]; then
+            echo "ERROR: Could not find ubuntu.zip in latest nihui/rife-ncnn-vulkan release"
+            exit 1
+          fi
+          echo "Downloading RIFE v4.6 model archive from $RIFE_URL..."
+          curl -fsSL -L "$RIFE_URL" -o "$TMP_DIR/rife-ubuntu.zip"
+          unzip -q "$TMP_DIR/rife-ubuntu.zip" -d "$TMP_DIR/rife_extract"
+
+          FLOWNET_PARAM="$(find "$TMP_DIR/rife_extract" -type f -path "*/rife-v4.6/flownet.param" | head -n 1)"
+          FLOWNET_BIN="$(find "$TMP_DIR/rife_extract" -type f -path "*/rife-v4.6/flownet.bin" | head -n 1)"
+          if [ -z "$FLOWNET_PARAM" ] || [ -z "$FLOWNET_BIN" ]; then
+            echo "ERROR: rife-v4.6/flownet.param or flownet.bin not found in archive"
+            exit 1
+          fi
+          mkdir -p app/src/main/assets/rife-v4.6
+          cp "$FLOWNET_PARAM" app/src/main/assets/rife-v4.6/flownet.param
+          cp "$FLOWNET_BIN" app/src/main/assets/rife-v4.6/flownet.bin
+          ls -lh app/src/main/cpp/ncnn-android-vulkan/arm64-v8a/lib/cmake/ncnn/ncnnConfig.cmake \
+                 app/src/main/assets/rife-v4.6/flownet.param \
+                 app/src/main/assets/rife-v4.6/flownet.bin
+
       - name: Build Debug APK with auto-incrementing versionCode
         env:
           VERSION_CODE: ${{ github.run_number }}
