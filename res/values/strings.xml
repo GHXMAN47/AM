@@ -2,7 +2,7 @@
 <resources>
     <string name="androidx_compose_foundation_autofill">Autofill</string>
     <string name="androidx_startup">androidx.startup</string>
-    <string name="app_name">Aether Motion</string>
+    <string name="app_name">After Effects 2</string>
     <string name="close_sheet">Close sheet</string>
     <string name="common_google_play_services_enable_button">Enable</string>
     <string name="common_google_play_services_enable_text">"%1$s won't work unless you enable Google Play services."</string>
