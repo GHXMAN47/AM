@@ -1,0 +1,65 @@
+.class public final synthetic Lbm9;
+.super Ljava/lang/Object;
+.source "r8-map-id-de8c886a61956bb6bf94812ce12b922224c4a63c5d035ba48c9f5ec89afa2f18"
+
+# interfaces
+.implements Lnt4;
+
+
+# instance fields
+.field public final synthetic a:Lnm9;
+
+
+# direct methods
+.method public synthetic constructor <init>(Lnm9;)V
+    .locals 0
+
+    .line 1
+    invoke-direct {p0}, Ljava/lang/Object;-><init>()V
+
+    .line 2
+    .line 3
+    .line 4
+    iput-object p1, p0, Lbm9;->a:Lnm9;
+
+    .line 5
+    .line 6
+    return-void
+.end method
+
+
+# virtual methods
+.method public final b()F
+    .locals 0
+
+    .line 1
+    iget-object p0, p0, Lbm9;->a:Lnm9;
+
+    .line 2
+    .line 3
+    iget-object p0, p0, Lnm9;->a:Lb10;
+
+    .line 4
+    .line 5
+    invoke-virtual {p0}, Lb10;->d()Ljava/lang/Object;
+
+    .line 6
+    .line 7
+    .line 8
+    move-result-object p0
+
+    .line 9
+    check-cast p0, Ljava/lang/Number;
+
+    .line 10
+    .line 11
+    invoke-virtual {p0}, Ljava/lang/Number;->floatValue()F
+
+    .line 12
+    .line 13
+    .line 14
+    move-result p0
+
+    .line 15
+    return p0
+.end method

@@ -1,0 +1,93 @@
+.class public final Lnk4;
+.super Ljava/lang/Object;
+.source "r8-map-id-de8c886a61956bb6bf94812ce12b922224c4a63c5d035ba48c9f5ec89afa2f18"
+
+
+# instance fields
+.field public final a:Landroid/content/Context;
+
+.field public final b:Lcom/novaeditor/effects/EffectRegistry;
+
+.field public final c:Ly87;
+
+.field public final d:Lfj4;
+
+
+# direct methods
+.method public constructor <init>(Ly87;Landroid/content/Context;Lcom/novaeditor/effects/EffectRegistry;)V
+    .locals 0
+
+    .line 1
+    invoke-virtual {p2}, Ljava/lang/Object;->getClass()Ljava/lang/Class;
+
+    .line 2
+    .line 3
+    .line 4
+    invoke-virtual {p3}, Ljava/lang/Object;->getClass()Ljava/lang/Class;
+
+    .line 5
+    .line 6
+    .line 7
+    invoke-virtual {p1}, Ljava/lang/Object;->getClass()Ljava/lang/Class;
+
+    .line 8
+    .line 9
+    .line 10
+    invoke-direct {p0}, Ljava/lang/Object;-><init>()V
+
+    .line 11
+    .line 12
+    .line 13
+    iput-object p2, p0, Lnk4;->a:Landroid/content/Context;
+
+    .line 14
+    .line 15
+    iput-object p3, p0, Lnk4;->b:Lcom/novaeditor/effects/EffectRegistry;
+
+    .line 16
+    .line 17
+    iput-object p1, p0, Lnk4;->c:Ly87;
+
+    .line 18
+    .line 19
+    new-instance p1, Lg70;
+
+    .line 20
+    .line 21
+    const/16 p2, 0x11
+
+    .line 22
+    .line 23
+    invoke-direct {p1, p2}, Lg70;-><init>(I)V
+
+    .line 24
+    .line 25
+    .line 26
+    invoke-static {p1}, Ljava/util/concurrent/Executors;->newSingleThreadExecutor(Ljava/util/concurrent/ThreadFactory;)Ljava/util/concurrent/ExecutorService;
+
+    .line 27
+    .line 28
+    .line 29
+    move-result-object p1
+
+    .line 30
+    invoke-virtual {p1}, Ljava/lang/Object;->getClass()Ljava/lang/Class;
+
+    .line 31
+    .line 32
+    .line 33
+    new-instance p2, Lfj4;
+
+    .line 34
+    .line 35
+    invoke-direct {p2, p1}, Lfj4;-><init>(Ljava/util/concurrent/Executor;)V
+
+    .line 36
+    .line 37
+    .line 38
+    iput-object p2, p0, Lnk4;->d:Lfj4;
+
+    .line 39
+    .line 40
+    return-void
+.end method
