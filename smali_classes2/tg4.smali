@@ -13447,7 +13447,7 @@
 
     .line 135
     .line 136
-    const-string v10, "Nova Editor"
+    const-string v10, "Aether Editor"
 
     .line 137
     .line 138

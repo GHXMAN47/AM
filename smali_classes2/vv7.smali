@@ -1332,7 +1332,7 @@
 
     .line 598
     .line 599
-    const-string v5, "NOVA EDITOR"
+    const-string v5, "AETHER EDITOR"
 
     .line 600
     .line 601
@@ -1532,7 +1532,7 @@
 
     .line 698
     .line 699
-    const-string v6, "por NovaVision"
+    const-string v6, "por Aether"
 
     .line 700
     .line 701
