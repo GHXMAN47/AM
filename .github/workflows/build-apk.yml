@@ -8,6 +8,15 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: build-after-effects-2
+  cancel-in-progress: false
+
+env:
+  APP_PACKAGE: com.aftereffects.two
+  APP_LABEL: After Effects 2
+  APK_NAME: After_Effects_2.apk
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -21,17 +30,67 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
+      - name: Locate Android build tools
+        run: |
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          BUILD_TOOLS="$(ls -d "$SDK"/build-tools/* 2>/dev/null | sort -V | tail -n 1)"
+          if [ -z "$BUILD_TOOLS" ] || [ ! -x "$BUILD_TOOLS/apksigner" ] || [ ! -x "$BUILD_TOOLS/zipalign" ]; then
+            echo "Android build-tools missing under $SDK; installing build-tools;35.0.0"
+            yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+            "$SDK/cmdline-tools/latest/bin/sdkmanager" "build-tools;35.0.0" >/dev/null
+            BUILD_TOOLS="$SDK/build-tools/35.0.0"
+          fi
+          test -x "$BUILD_TOOLS/apksigner"
+          test -x "$BUILD_TOOLS/zipalign"
+          test -x "$BUILD_TOOLS/aapt2"
+          echo "BUILD_TOOLS=$BUILD_TOOLS" >> "$GITHUB_ENV"
+
       - name: Build APK with apktool
         run: |
           mkdir -p dist
           wget -q https://github.com/iBotPeaches/Apktool/releases/download/v2.9.3/apktool_2.9.3.jar -O /tmp/apktool.jar
-          java -Xmx4g -jar /tmp/apktool.jar b . -o dist/After_Effects_2-unsigned.apk
+          java -Xmx4g -jar /tmp/apktool.jar b . -o "dist/${APK_NAME%.apk}-unsigned.apk"
 
-      - name: Sign APK
+      # uber-apk-signer 1.3.0 ships a fixed debug.keystore. Reusing exactly that
+      # key keeps every release upgrade-compatible with the already-installed
+      # com.aftereffects.two builds (the alias/password below are non-secret).
+      - name: Align and sign APK
         run: |
           wget -q https://github.com/patrickfav/uber-apk-signer/releases/download/v1.3.0/uber-apk-signer-1.3.0.jar -O /tmp/signer.jar
-          java -Xmx4g -jar /tmp/signer.jar -a dist/After_Effects_2-unsigned.apk -o /tmp/signed_out
-          mv /tmp/signed_out/*.apk dist/After_Effects_2.apk
+          mkdir -p /tmp/keystore
+          unzip -o -j -q /tmp/signer.jar debug.keystore -d /tmp/keystore
+          KEYSTORE=/tmp/keystore/debug.keystore
+          test -f "$KEYSTORE"
+
+          "$BUILD_TOOLS/zipalign" -p -f 4 "dist/${APK_NAME%.apk}-unsigned.apk" "dist/${APK_NAME%.apk}-aligned.apk"
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks "$KEYSTORE" \
+            --ks-key-alias androiddebugkey \
+            --ks-pass pass:android \
+            --key-pass pass:android \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --out "dist/$APK_NAME" \
+            "dist/${APK_NAME%.apk}-aligned.apk"
+          "$BUILD_TOOLS/apksigner" verify --verbose --print-certs "dist/$APK_NAME"
+
+      - name: Verify package, label, authorities, and signature
+        run: |
+          BADGING="$("$BUILD_TOOLS/aapt2" dump badging "dist/$APK_NAME")"
+          printf '%s\n' "$BADGING" | head -n 3
+          grep -Fq "package: name='$APP_PACKAGE'" <<< "$BADGING"
+          grep -Fq "application-label:'$APP_LABEL'" <<< "$BADGING"
+
+          TREES="$("$BUILD_TOOLS/aapt2" dump xmltree --file AndroidManifest.xml "dist/$APK_NAME")"
+          grep -Fq "com.aftereffects.two.fileprovider" <<< "$TREES"
+          grep -Fq "com.aftereffects.two.androidx-startup" <<< "$TREES"
+          if grep -Eq "requiredSplitTypes|com\.(novavision\.editor|aether\.motion)" <<< "$TREES"; then
+            echo "Manifest still contains legacy package names or split requirements" >&2
+            exit 1
+          fi
+
+          "$BUILD_TOOLS/apksigner" verify "dist/$APK_NAME"
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
@@ -40,9 +99,36 @@ jobs:
           path: dist/After_Effects_2.apk
           if-no-files-found: error
 
+      - name: Refresh rolling release tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api -X PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/latest-build" \
+            -f sha="$GITHUB_SHA" -F force=true >/dev/null 2>&1 || true
+
+      - name: Remove stale release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view latest-build >/dev/null 2>&1; then
+            gh release delete-asset latest-build Aether_Motion.apk --yes || true
+          fi
+
       - name: Publish to Releases
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest-build
-          name: After Effects 2 (Latest Build)
+          target_commitish: ${{ github.sha }}
+          name: After Effects 2 (latest build)
+          body: |
+            ### After Effects 2
+
+            - Package: `com.aftereffects.two` (installs side-by-side with Nova `com.novavision.editor`)
+            - Label: **After Effects 2**
+            - Version: `0.1127.2` (versionCode `1148`)
+            - Zip-aligned and signed for direct sideloading.
+
+            Built from `${{ github.sha }}` by workflow run #${{ github.run_number }}.
           files: dist/After_Effects_2.apk
+          fail_on_unmatched_files: true
+          make_latest: true
